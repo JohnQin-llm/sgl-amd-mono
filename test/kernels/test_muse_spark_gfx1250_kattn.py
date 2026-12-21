@@ -269,6 +269,26 @@ def test_kattn_peaked_attention(lens, peaks):
     test_kattn_matches_the_verify_attention(8, len(lens), 0, 0, lens, peaks)
 
 
+@pytest.mark.parametrize("kind", ["", "sliding"])
+@pytest.mark.parametrize("prefix", list(range(2040, 2049)))
+def test_kattn_window_edge(prefix, kind):
+    """A sliding layer's window edge (2047 keys a row: key ctx + qpos - 2046 .. ctx + qpos) with the step's 8 rows
+    after ``prefix`` keys: a peak at key 0, which the window drops for a row exactly when ctx + qpos >= 2047."""
+    test_kattn_matches_the_verify_attention(8, 1, 2047, 0, [prefix + 8], [0], kind=kind)
+
+
+@pytest.mark.parametrize("window", [0, 2047])
+@pytest.mark.parametrize("part", [0, 256])
+@pytest.mark.parametrize(
+    "prefixes",
+    [[0, 56, 57, 63, 64, 184, 185, 191], [192, 1016, 1017, 1023, 1024]],
+)
+def test_kattn_page_and_partition_edges(prefixes, part, window):
+    """Steps whose 8 rows straddle a 16-key page, a chunk or (``part`` 256: one chunk a partition) a partition
+    edge, a request each prefix, in one step."""
+    test_kattn_matches_the_verify_attention(8, len(prefixes), window, part, [p + 8 for p in prefixes])
+
+
 @pytest.mark.parametrize(
     "rows,ql", [(8, 8), (16, 8), (32, 8), (64, 8), (16, 1), (12, 1)]
 )
@@ -279,10 +299,11 @@ def test_widths_compile(rows, ql):
     compile_only(build_kattn(KAttnBuild(tokens=rows, q_len=ql)))
 
 
-@pytest.mark.parametrize("lens", [[95000], [95000, 60000]])
-def test_kattn_scratch_reuse_with_new_inputs(lens):
-    """Launches that alternate two queries through one scratch, as a step's layers
-    do: a merge must read only this launch's partials. (A partition's flag once
+@pytest.mark.parametrize("one_q", [False, True])
+@pytest.mark.parametrize("lens", [[95000], [95000, 60000], [32768]])
+def test_kattn_scratch_reuse_with_new_inputs(lens, one_q):
+    """Launches that alternate two queries through one scratch (``one_q``: and one q buffer), as a step's
+    layers do: a merge must read only this launch's partials. (A partition's flag once
     stood for every task of its row tiles: at ~95k keys a partition's two tasks
     ran in different rounds and the merge read the other tasks' rows of the
     previous launch; repeating one input could not show it.)"""
@@ -330,8 +351,14 @@ def test_kattn_scratch_reuse_with_new_inputs(lens):
     launch = build_kattn(KAttnBuild(tokens=S, q_len=ql))
     scale_bits = struct.unpack("i", struct.pack("f", SOFTMAX_SCALE))[0]
     prefix_lens = (seq_lens - ql).contiguous()
+    qbuf = torch.empty_like(qs[0])
     for step in range(12):
         q, ref = qs[step % 2], refs[step % 2]
+        if one_q:
+            # (one q buffer rewritten by an earlier launch, as K1 does every layer: the plain q loads must not
+            # see the last launch's rows)
+            qbuf.copy_(q)
+            q = qbuf
         o.fill_(float("nan"))
         launch(
             q.data_ptr(), o.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),

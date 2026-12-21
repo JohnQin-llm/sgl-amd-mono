@@ -42,6 +42,7 @@ running.
 """
 
 import os
+import types
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -50,6 +51,7 @@ from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import llvm
 from flydsl._mlir.dialects import rocdl as rocdl_raw
 from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import math as fmath
 from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.arch import WAVE
@@ -61,6 +63,7 @@ from sgl_amd_mono.common.ops import (
     bf16_pair,
     bf16_round,
     butterfly,
+    clock,
     hw_exp2,
     hw_rsq,
     permlane_swap,
@@ -71,6 +74,7 @@ from sgl_amd_mono.common.ops import (
     xshfl,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
+from sgl_amd_mono.common.sync import _spin as sync_spin
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     HEAD_DIM,
     LOCAL_KV_HEADS,
@@ -80,9 +84,15 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     RMS_EPS,
     WINDOW,
 )
+from flydsl._mlir import ir as mlir_ir
+from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_BLOCKS as W_TRACE_BLOCKS
+from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_LAYERS as W_TRACE_LAYERS
+from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_SLOTS as W_TRACE_SLOTS
+from sgl_amd_mono.muse_spark.gfx1250.device import WTRACE0, WTRACE_BIDS, WTRACE_POINTS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     FLAG_STRIDE,
     OG_ONCE,
+    async_copy16,
     lds_dma_16,
     poll_flags,
     release_stores,
@@ -238,6 +248,65 @@ def fp8_words_to_bf16(words):
     return fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16)
 
 
+def fp8_words_to_bf16_pk8(words):
+    """``fp8_words_to_bf16`` through ``v_cvt_scale_pk8_bf16_fp8`` (gfx1250: eight E4M3 bytes of two words a
+    conversion, scale 2^0, exact; the same bits as the byte-wise form)."""
+    parts = []
+    for i in range_constexpr(0, len(words), 2):
+        src = fx.Vector.from_elements([fx.Int32(words[i]), fx.Int32(words[i + 1])], fx.Int32)
+        parts.append(
+            fx.Vector(
+                llvm.call_intrinsic(
+                    T.vec(8, T.bf16),
+                    "llvm.amdgcn.cvt.scale.pk8.bf16.fp8",
+                    [as_ir_value(src), as_ir_value(fx.Int32(127)), as_ir_value(fx.Int32(0))],
+                    [],
+                    [],
+                )
+            )
+        )
+    out = parts[0]
+    for i in range_constexpr(1, len(parts)):
+        out = out.shuffle(parts[i], list(range(8 * (i + 1))))
+    return out
+
+
+def lstamp(c, idx: int):
+    """(trace builds) stamp ``idx`` once this thread's loads in flight landed: the prologue's phases."""
+    if const_expr(c.get("trace_on", False)):
+        rocdl.s_wait_loadcnt(0)
+        stamp(c, idx)
+
+
+@flyc.jit
+def wvalue(c, point: int, val):
+    """(trace builds) per-wave value ``val`` (an int64) of the ``WTRACE_BIDS`` CTAs at ``wstamp``'s slot of ``point``."""
+    if const_expr(not c.get("trace_on", False) or not WTRACE_BIDS):
+        return
+    assert 0 <= point < WTRACE_POINTS
+    layer = c.get("layer")
+    if const_expr(layer is None):
+        base = c["bid"] * W_TRACE_SLOTS
+    else:
+        base = (layer % W_TRACE_LAYERS) * (W_TRACE_BLOCKS * W_TRACE_SLOTS) + c["bid"] * W_TRACE_SLOTS
+    bid = c["bid"]
+    hit = bid == WTRACE_BIDS[0]
+    for b in WTRACE_BIDS[1:]:
+        hit = hit | (bid == b)
+    if hit & (c["lane"] == 0):
+        addr = c["trace"].value + fx.Int64((base + WTRACE0 + point * WAVES + c["wave"]) * 8)
+        ptr = llvm.IntToPtrOp(mlir_ir.Type.parse("!llvm.ptr<1>"), as_ir_value(addr)).result
+        llvm.StoreOp(as_ir_value(val), ptr, alignment=8)
+
+
+def tree_sum(v, n):
+    """The sum of an n-float vector (n a power of two) as a pairwise tree: halves added as vectors (packed adds)."""
+    for i in range_constexpr(n.bit_length() - 2):
+        h = n >> (i + 1)
+        v = v.shuffle(v, list(range(h))) + v.shuffle(v, list(range(h, 2 * h)))
+    return fx.Float32(v[0]) + fx.Float32(v[1])
+
+
 def tr8_offset(lane):
     """The byte a lane addresses in a 16 x 16 fp8 tile (16 B a row) for
     ``ds_load_tr8_b64``: lane l then holds column l % 16 of rows 8 (l / 16) .. + 7."""
@@ -251,26 +320,37 @@ def comb_floats(nt: int) -> int:
     return WAVES * nt * 16 * COMB_ROW
 
 
-def kattn_lds(nt: int, kv5d: bool = False):
+def kattn_lds(nt: int, kv5d: bool = False, rd: int = 0, rg: int = 0):
     """K-attn's LDS as two aliasing views (a union of them, built by the launch): a
     task's Q tiles, then either each wave's K / V ring and page ids (the chunk loop)
     or the key splits' merge tree / grouped merge records (after it). ``kv5d``: the
-    bf16 5D cache's ring slots and page ids."""
+    bf16 5D cache's ring slots and page ids. ``rd``: the ring's depth (0: ``RING_DEPTH``)."""
     slot_words, n_ids = (SLOT5_WORDS, IDS5) if kv5d else (SLOT_WORDS, IDS)
+    rd = rd or RING_DEPTH
+    nq = 2 * nt if rg == 2 else nt  # the task's row tiles (RG2: both row groups'); the tree: the same floats
 
     @fx.struct
     class Loop:
         qs: fx.Array[
-            fx.BFloat16, nt * 16 * Q_PITCH, 16
+            fx.BFloat16, nq * 16 * Q_PITCH, 16
         ]  # the task's Q rows (its row tiles)
         ring: fx.Array[
-            fx.Int32, WAVES * RING_DEPTH * slot_words, 16
+            fx.Int32, WAVES * rd * slot_words, 16
         ]  # each wave's K / V chunks (DMA ring)
         ids: fx.Array[fx.Int32, n_ids, 16]  # the task's page ids, a block of chunks
 
+    if rg == 2:
+
+        @fx.struct
+        class Loop:  # noqa: F811 (RG2: + a pair-sync word a wave)
+            qs: fx.Array[fx.BFloat16, nq * 16 * Q_PITCH, 16]
+            ring: fx.Array[fx.Int32, WAVES * rd * slot_words, 16]
+            ids: fx.Array[fx.Int32, n_ids, 16]
+            psync: fx.Array[fx.Int32, WAVES, 16]
+
     @fx.struct
     class Tree:
-        qs: fx.Array[fx.BFloat16, nt * 16 * Q_PITCH, 16]
+        qs: fx.Array[fx.BFloat16, nq * 16 * Q_PITCH, 16]
         comb: fx.Array[fx.Float32, comb_floats(nt), 16]
 
     return Loop, Tree
@@ -278,7 +358,10 @@ def kattn_lds(nt: int, kv5d: bool = False):
 
 def lds_views(loop, tree):
     """``c`` entries of the two ``kattn_lds`` views (``.peek()`` of union members)."""
-    return {"qs": loop.qs.ptr, "ring": loop.ring.ptr, "ids": loop.ids.ptr, "comb": tree.comb.ptr}  # fmt: skip
+    out = {"qs": loop.qs.ptr, "ring": loop.ring.ptr, "ids": loop.ids.ptr, "comb": tree.comb.ptr}  # fmt: skip
+    if hasattr(loop, "psync"):
+        out["psync"] = loop.psync.ptr
+    return out
 
 
 # The step's attention plan: [layer kind: full, sliding][the partition in keys, then a request's partition count
@@ -371,12 +454,67 @@ def run_kattn(c, o_flag=None):
     ROWS = QL * GQA  # rows a (request, KV head): 64 or 8
     ROW_TILES = (ROWS + 15) // 16  # 4 or 1
     NT = c["NT"]  # row tiles a task (the build's; 4 spills registers, 2 fits)
+    # the chunk loop's variant bits (``KAttnBuild.lv``): 1 the fp8 upcast 8 bytes an instruction
+    # (v_cvt_scale_pk8_bf16_fp8, same bits); 2 the softmax scale folded into the exponent's FMA (the row max on
+    # the unscaled scores, scaled once: exp2(fma(s, c, -m)) instead of exp2(round(s c) - m))
+    LV = c.get("LV", 0)
+    up8 = fp8_words_to_bf16_pk8 if LV & 1 else fp8_words_to_bf16
+    SFMA = bool(LV & 2)
+    # 4: a lane's row sum of a chunk as a pairwise tree (packed adds) instead of the serial chain; 8: an edge
+    # chunk's key tests against one per-lane bound a row tile (constant key offsets: no per-key index math)
+    TSUM, KBOUND = bool(LV & 4), bool(LV & 8)
+    # 16: the K / V copies key-major: a copy's 32 lanes take 8 keys x their head's 64 B (four 16 B dim chunks a key,
+    # contiguous) instead of 16 keys x 32 B, into the same LDS places (per-lane LDS addresses): half the cache lines
+    # a copy touches (NHD), a quarter (head-major: 512 B contiguous)
+    KMAJ = bool(LV & 16)
+    # 32: Q into LDS by an async copy issued ahead of the first K / V copies, waited by count (the plain load's
+    # s_wait_loadcnt before its LDS store also waited for the K / V copies issued after it: ~2 us at entry)
+    QDMA = bool(LV & 32) and not c.get("kv5d", False)
+    # 1024: K and V of a chunk copied apart: chunk cc + 2's K goes out as soon as chunk cc's K is read (before the
+    # softmax), its V at the chunk's end; the waits take K and V apart (fp8, depth 2, not RG2): more copies in flight
+    # while a wave computes
+    KEARLY = (
+        bool(LV & 1024) and KMAJ and not c.get("kv5d", False) and (c.get("RD", 0) or RING_DEPTH) == 2
+        and c.get("RG", 0) != 2
+    )
+    # bits 17-19 (A/B): the fp8 KV copies' temporal hint (gfx12 CPol TH, 0: the default; 1 NT, 3 LU, 4 NT_RT, 5 RT_NT,
+    # ...): a long full layer's KV sweep evicts the stages after it from L2 / the memory-side cache
+    KV_TH = (LV >> 17) & 7
+    # diagnostics only (wrong results; timing bounds): 64 no K / V copies (the math on stale LDS), 128 no math
+    # (the K / V copies and their waits alone)
+    D_NODMA, D_NOMATH = bool(LV & 64), bool(LV & 128)
+    D_HALF = bool(LV & 256)  # (diagnostic) only the first row tiles' tasks copy K / V: the KV read once
+    D_NOV = bool(LV & 512)  # (diagnostic) K copies only (no V): half the copies and bytes a wave
+    # (diagnostics) 2048 no merge jobs; 4096 no key-split merge in LDS nor partial stores (the flags still go up);
+    # 8192 no PV (no V reads, upcasts, PV WMMAs)
+    D_NOMERGE, D_NOCOMB, D_NOPV = bool(LV & 2048), bool(LV & 4096), bool(LV & 8192)
+    # 16384 / 32768: a merge job takes half / a quarter of a row tile's rows (2x / 4x the merge jobs, each CTA
+    # reading 1/2 / 1/4 of the partial bytes: a job's reads are bound by its CU's load rate). The attention-only
+    # launch only: a merged launch's o flag stays one a row tile
+    # (KAttnBuild.msplit drives a merged launch's split: K2 polls msplit o flags a row tile; the lv bits are the
+    # attention-only launch's)
+    MQ = max(4 if LV & 32768 else (2 if LV & 16384 else 1), c.get("MSPLIT", 1))
+    assert MQ in (1, 2, 4) and (o_flag is None or MQ == c.get("MSPLIT", 1)), MQ
+    RQ = 16 // MQ  # rows a merge job
+    # (KAttnBuild.og_tag, a merged launch with OG_ONCE) the merge's og words also go out as tagged pairs into K2's
+    # k2_og region (og dword i <-> pair i), and its o flag is a hint raised after them with no release: K2 waits
+    # for the flags, then polls the pairs (the plain og stores stay for the readers after the launch)
+    OGT = bool(c.get("OG_TAG", False)) and o_flag is not None and OG_ONCE
+    # (KAttnBuild.orep, a merged launch) the o flag raised in OREP copies (lanes 0 .. OREP - 1 of wave 0), copy k
+    # (S / QL) H ROW_TILES MQ flags after copy k - 1: K2's CTA b polls copy b % OREP
+    OREP = c.get("OREP", 1) if o_flag is not None else 1
+    assert OREP in (1, 2, 4, 8, 16, 32), OREP
+    if const_expr(OGT):
+        og_reg, put_words = c["og"], c["put_words"]
+
     # the SLIDING-ONLY build (``c["KIND"] == "sliding"``, QL 8, at most 7 requests): the window is on, a
     # (request, head)'s span is <= 9 chunks, so a task is ONE chunk (part = 1 chunk: the step's span x
     # 4 tasks <= 256) and every merge is direct (<= 9 partitions): the full layers' paths (multi-chunk
     # ring, lazy rescale over chunks, unmasked chunks, grouped merges, window == 0) are compiled out.
     # The same values and the same order: bit-exact to the general build on a sliding layer.
-    TASK_TILES = ROW_TILES // NT
+    RG2 = c.get("RG", 0) == 2  # (the row-group build: below)
+    NTT = 2 * NT if RG2 else NT  # row tiles a task
+    TASK_TILES = ROW_TILES // NTT
     SL = (
         c.get("KIND", "") == "sliding"
         and QL * GQA == 64
@@ -389,9 +527,34 @@ def run_kattn(c, o_flag=None):
         c.get("KIND", "") == "sliding"
         and (WINDOW + QL + CHUNK - 1) // CHUNK + 1 <= DIRECT_FOLD
     )
+    # 65536: TAGGED PARTIALS (a sliding build: every merge direct, <= DIRECT_FOLD partitions whether the step or the
+    # plan launch counts them; other builds ignore the bit): a task's partial words go out as (word, launch tag)
+    # pairs, with no store wait, release and partition flag; the merge polls the partial records themselves (no
+    # flag round trip). The partial region holds them at twice the float offsets (a sliding layer's few
+    # partitions fit)
+    TGP = bool(LV & 65536) and SL_KIND
+    mb_tag = c["put"].__self__.tag if TGP else None  # (TGP) the launch's mailbox tag
     # the FULL-ONLY build (``c["KIND"] == "full"``): window == 0 (no window term, no first-chunk edge: a
     # full layer's first chunk is masked by nothing), the job mapping in whole groups of 8 partitions
     FL = c.get("KIND", "") == "full" and QL * GQA == 64
+    # the ROW-GROUP build (``KAttnBuild.rg`` 2; full-only, fp8 NHD / head-major): a task is every row tile of a
+    # (request, head, partition), its waves two row groups (waves 0-7 tiles 0-1, waves 8-15 tiles 2-3) x 8 key splits
+    # of 64 keys a chunk: wave (g, s) copies the 32 keys 64 s + 32 g of a chunk, and both waves of key split s take
+    # both halves (a workgroup barrier a chunk hands them over). The KV is copied once a head (the two row-pair
+    # tasks of the default build each copy it), the same values and the same order of every row's keys otherwise.
+    if const_expr(RG2):
+        assert FL and not c.get("kv5d", False) and ROW_TILES == 4 and NT == 2 and not c.get("plan_in", False), NT
+    KS_N = WAVES // 2 if RG2 else WAVES  # key splits a task
+    # 131072 (RG2): the chunk hand-over between the two waves of a key split (wave w and w ^ 8) by a pair barrier
+    # in LDS (each wave's arrival word, the partner's polled) instead of the workgroup barrier: the pairs run apart
+    PX = RG2 and bool(LV & 131072)
+    PX_POLLS = 1 << 22  # (PX) the pair wait's poll bound (~0.1 s of s_sleep 1)
+    if const_expr(PX):
+        psync = c["psync"]
+        if tid < WAVES:
+            fx.ptr_store(fx.Int32(-1), psync + tid)
+        lds_barrier()
+    HALVES = 2 if RG2 else 1  # 32-key slices a wave a chunk
     l16 = lane % 16
     g2 = lane // 16  # the lane's half of the wave
     V8B = fx.Vector.make_type(8, fx.BFloat16)
@@ -403,7 +566,12 @@ def run_kattn(c, o_flag=None):
     )  # bf16 KV, 64-key pages, the vectorized_5d layout (else fp8 NHD, 16-key pages)
     PPC_, IDS_, SLOT_ = (PPC5, IDS5, SLOT5_WORDS) if KV5 else (PPC, IDS, SLOT_WORDS)
     RING_WAIT_ = (0 if RING_WAIT == 0 else DMA5_PER_CHUNK) if KV5 else RING_WAIT
-    wring = ring + wave * (RING_DEPTH * SLOT_)  # this wave's K / V ring
+    if const_expr(D_NOV):
+        RING_WAIT_ = RING_WAIT // 2
+    # the ring's depth (``KAttnBuild.rd``; 0: RING_DEPTH): chunks a wave keeps in flight + 1 (fp8 NHD only)
+    RD = c.get("RD", 0) or RING_DEPTH
+    assert RD == RING_DEPTH or not KV5, RD
+    wring = ring + wave * (RD * SLOT_)  # this wave's K / V ring
     table_stride, extra, window, part_in = (
         a["table_stride"],
         a["extra"],
@@ -411,6 +579,11 @@ def run_kattn(c, o_flag=None):
         a["part_in"],
     )
     lens64 = a["lens64"]
+    # q from an earlier launch (K1 alone, or the previous merged launch's K1): plain loads, so each XCD's L2
+    # serves the CTAs that share a (request, head)'s rows (every partition's task loads them: at a 32K full layer
+    # 32 CTAs a 4 KB slice, ~8 us through device-scope loads); q from this launch (``q_dev``, the layer loop):
+    # device scope
+    Q_CM = CM_DEV if c.get("q_dev", False) else 0
     qk_scale = a["scale_bits"].bitcast(fx.Float32) * fx.Float32(LOG2E)
     KV_ROWS = c.get(
         "kv_rows", 0
@@ -438,6 +611,8 @@ def run_kattn(c, o_flag=None):
         + extra
         for rr in range(R)
     ]
+
+    lstamp(c, 6)  # the request lengths landed
 
     def seq_len_of(r):
         """Request r's keys."""
@@ -472,12 +647,10 @@ def run_kattn(c, o_flag=None):
         pk = (window > 0).select(
             fx.Int32(PLAN_WORDS), fx.Int32(0)
         )  # the layer kind's words
+        # (plain loads: the plan launch is an earlier launch. Device-scope loads of these few words by every
+        # thread of every CTA serialize on one line: ~1 ms at entry, measured at a 32K full layer)
         pv = [
-            fx.Int32(
-                bo.buffer_load(
-                    r_plan, pk + j, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
-                )
-            )
+            fx.Int32(bo.buffer_load(r_plan, pk + j, vec_width=1, dtype=T.i32))
             for j in range(R + 1)
         ]
         part = pv[0]
@@ -551,12 +724,17 @@ def run_kattn(c, o_flag=None):
         head h) over partition p: a task's own (its first tile's), not the
         partition's: the tasks of a partition's row tiles finish apart (a merge
         that took the first one's flag read the other tiles' rows of the last layer)."""
-        return ((r * LOCAL_KV_HEADS + h) * ROW_TILES + (rt // NT) * NT) * MAX_PARTS + p
+        return ((r * LOCAL_KV_HEADS + h) * ROW_TILES + (rt // NTT) * NTT) * MAX_PARTS + p
 
     def part_blk(r, h, p, rt):
         """Float index of (request r, head h, partition p, row tile rt)'s partial block:
         4 x [16 rows][16 dims] O chunks, then 16 x (m, l) pairs at BLK_ML."""
         return (((r * LOCAL_KV_HEADS + h) * DIRECT_MAX + p) * ROW_TILES + rt) * BLK
+
+    def part_blk_t(r, h, p, rt):
+        """(TGP) the float index of a tagged partial block (its words at twice it: DIRECT_MAX / 2 partitions a
+        (request, head) fill the region)."""
+        return (((r * LOCAL_KV_HEADS + h) * (DIRECT_MAX // 2) + p) * ROW_TILES + rt) * BLK
 
     part_floats = R * LOCAL_KV_HEADS * DIRECT_MAX * ROW_TILES * BLK
 
@@ -646,7 +824,10 @@ def run_kattn(c, o_flag=None):
         K / V load and one V^T staging a chunk serve every tile of the task."""
         keys = seq_len_of(r)
         ctx = keys - QL
-        ks = wave  # this wave's key split
+        ks, rg = wave, 0  # this wave's key split, (RG2) its row group: row tiles rt0 + NT rg ..
+        if const_expr(RG2):
+            ks, rg = wave % KS_N, wave // KS_N
+        dks = (2 * ks + rg) if RG2 else ks  # the 32-key slice of a chunk this wave copies
         lo, hi = chunk_range(keys, 0)
         c_lo = fx.max(lo, lo + p * (part // CHUNK))
         c_hi = fx.min(hi, lo + (p + 1) * (part // CHUNK))
@@ -718,7 +899,7 @@ def run_kattn(c, o_flag=None):
                     bo.buffer_load(
                         r_pt,
                         (c_lo < c_hi if SL_KIND else use_reg).select(
-                            r * table_stride + cc_0 * PPC + 2 * ks + kt, oob_pt
+                            r * table_stride + cc_0 * PPC + 2 * dks + kt, oob_pt
                         ),
                         vec_width=1,
                         dtype=T.i32,
@@ -726,21 +907,32 @@ def run_kattn(c, o_flag=None):
                 )
                 for kt in range(KEY_TILES)
             ]
-        q_thr = tid % (NT * 16 * HEAD_DIM // 8)
+        lstamp(c, 7)  # the task's page ids landed
+        q_thr = tid % (NTT * 16 * HEAD_DIM // 8)
         i_t = q_thr // (16 * HEAD_DIM // 8)
         q_row = (q_thr % (16 * HEAD_DIM // 8)) // (HEAD_DIM // 8)
         q_d0 = (q_thr % (HEAD_DIM // 8)) * 8
         q_r = fx.min((rt0 + i_t) * 16 + q_row, ROWS - 1)
-        qv = fx.Vector(
-            bo.buffer_load(
-                r_q,
-                ((r * QL + q_r // GQA) * Q_K + (h * GQA + q_r % GQA) * HEAD_DIM + q_d0)
-                // 2,
-                vec_width=4,
-                dtype=T.i32,
-                cache_modifier=CM_DEV,
-            )  # fmt: skip
-        )
+        qv = None
+        if const_expr(QDMA):
+            if tid < NTT * 16 * HEAD_DIM // 8:
+                q_el = (r * QL + q_r // GQA) * Q_K + (h * GQA + q_r % GQA) * HEAD_DIM + q_d0
+                async_copy16(
+                    fx.Int64(a["q"]) + fx.Int64(q_el * 2),
+                    fx.Int32(llvm.ptrtoint(T.i32, qs.llvm_ptr)) + ((i_t * 16 + q_row) * Q_PITCH + q_d0) * 2,
+                    Q_CM,
+                )
+        else:
+            qv = fx.Vector(
+                bo.buffer_load(
+                    r_q,
+                    ((r * QL + q_r // GQA) * Q_K + (h * GQA + q_r % GQA) * HEAD_DIM + q_d0)
+                    // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=Q_CM,
+                )  # fmt: skip
+            )
 
         # The chunk loop helpers (defined before Q staging so issue_head fires both
         # initial K/V chunks ahead of the Q -> LDS barrier!)
@@ -749,7 +941,7 @@ def run_kattn(c, o_flag=None):
             tr8_offset(lane) // 4
         )  # this lane's word in a V 16 x 16 tile (8 B aligned)
 
-        def dma_fp8(slot, kt, pg):
+        def dma_fp8(slot, kt, pg, part=3):
             row0 = fx.Int64(pg) * (16 * LOCAL_KV_HEADS * HEAD_DIM)
             kstride = LOCAL_KV_HEADS * HEAD_DIM
             hoff = h * HEAD_DIM
@@ -771,15 +963,33 @@ def run_kattn(c, o_flag=None):
                     row0 = hs.select(hs0, row0)
                     kstride = hs.select(fx.Int32(HEAD_DIM), fx.Int32(kstride))
                     hoff = hs.select(fx.Int32(0), hoff)
+            if const_expr(KMAJ and not D_NOV):
+                k_l = fx.Int32(llvm.ptrtoint(T.i32, (slot + kt * PAGE_WORDS).llvm_ptr))
+                v_l = fx.Int32(
+                    llvm.ptrtoint(T.i32, (slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW)).llvm_ptr)
+                )
+                for j in range_constexpr(DMA_PER_PAGE):
+                    blk = j * WAVE + lane
+                    key_, dcq = blk // 4, blk % 4
+                    voff = fx.Int64(fx.Int32(key_ * kstride + hoff + dcq * 16))
+                    lofs = (dcq * 16 + key_) * 16  # the [dim chunk][key][16 B] place of (key, dim chunk)
+                    if const_expr(part & 1):
+                        async_copy16(k_base + row0 + voff, k_l + lofs, KV_TH)
+                    if const_expr(part & 2):
+                        async_copy16(v_base + row0 + voff, v_l + lofs, KV_TH)
+                return
+            assert part == 3, part
             for j in range_constexpr(DMA_PER_PAGE):
                 blk = j * WAVE + lane
                 voff = (blk % 16) * kstride + hoff + (blk // 16) * 16
-                lds_dma_16(k_base + row0, slot + (kt * PAGE_WORDS + j * WAVE * 4), voff)
-                lds_dma_16(
-                    v_base + row0,
-                    slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW + j * WAVE * 4),
-                    voff,
-                )
+                lds_dma_16(k_base + row0, slot + (kt * PAGE_WORDS + j * WAVE * 4), voff, KV_TH)
+                if const_expr(not D_NOV):
+                    lds_dma_16(
+                        v_base + row0,
+                        slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW + j * WAVE * 4),
+                        voff,
+                        KV_TH,
+                    )
 
         def get_pg5(cc, b_lo):
             if const_expr(SL):
@@ -796,8 +1006,24 @@ def run_kattn(c, o_flag=None):
                 pg_out = fx.ptr_load(ids + ((cc - b_lo) * PPC5 + ks // 2))
             return pg_out
 
-        def issue(cc, sl, b_lo):
-            """Chunk cc's pages -> ring slot sl."""
+        def issue(cc, sl, b_lo, part=3):
+            """Chunk cc's pages -> ring slot sl (``part``: 1 K, 2 V, 3 both; KEARLY: K, then V)."""
+            if const_expr(KEARLY and part == 3):
+                issue(cc, sl, b_lo, 1)
+                issue(cc, sl, b_lo, 2)
+                return
+            if const_expr(D_NODMA):
+                return
+            if const_expr(D_HALF):
+                if rt0 == 0:
+                    for kt in range_constexpr(KEY_TILES):
+                        pg_r = fx.Int32(0)
+                        if use_reg:
+                            pg_r = read_lane_i32(rgv[kt], fx.min(cc - b_lo, fx.Int32(WAVE - 1)))
+                        else:
+                            pg_r = fx.ptr_load(ids + ((cc - b_lo) * PPC + 2 * dks + kt))
+                        dma_fp8(wring + sl * SLOT_, kt, pg_r)
+                return
             slot = wring + sl * SLOT_
             if const_expr(KV5):
                 issue_pg(get_pg5(cc, b_lo), h, sl)
@@ -811,8 +1037,8 @@ def run_kattn(c, o_flag=None):
                 elif use_reg:
                     pg_r = read_lane_i32(rgv[kt], fx.min(cc - b_lo, fx.Int32(WAVE - 1)))
                 else:
-                    pg_r = fx.ptr_load(ids + ((cc - b_lo) * PPC + 2 * ks + kt))
-                dma_fp8(slot, kt, pg_r)
+                    pg_r = fx.ptr_load(ids + ((cc - b_lo) * PPC + 2 * dks + kt))
+                dma_fp8(slot, kt, pg_r, part)
 
         def stage_block(b_lo):
             lds_barrier()
@@ -821,9 +1047,18 @@ def run_kattn(c, o_flag=None):
 
         def issue_head(b_lo, b_last):
             issue(b_lo, 0, b_lo)
-            if const_expr(not SL):
-                if b_lo < b_last:
-                    issue(b_lo + 1, 1, b_lo)
+            if const_expr(RG2):
+                for k_ in range_constexpr(1, RD - 1):
+                    if b_lo + k_ <= b_last:
+                        issue(b_lo + k_, k_, b_lo)
+            elif const_expr(not SL):
+                if const_expr(RD == 2):
+                    if b_lo < b_last:
+                        issue(b_lo + 1, 1, b_lo)
+                else:
+                    for k_ in range_constexpr(1, RD):
+                        if b_lo + k_ <= b_last:
+                            issue(b_lo + k_, k_, b_lo)
 
         n_blk = 1 if SL else (c_hi - c_lo + IDS_CHUNKS - 1) // IDS_CHUNKS
         if const_expr(SL):
@@ -843,7 +1078,20 @@ def run_kattn(c, o_flag=None):
                             stage_block(c_lo)
                     issue_head(c_lo, fx.min(c_lo + IDS_CHUNKS, c_hi) - 1)
 
-        if tid < NT * 16 * HEAD_DIM // 8:
+        lstamp(c, 8)  # Q landed (the first chunks' copies issued)
+        if const_expr(QDMA):
+            # the Q copy went out first: wait until at most the head's K / V copies are in flight
+            n_head = RD - 1 if RG2 else RD
+            n_iss = fx.Int32(1)
+            if const_expr(not SL):
+                n_iss = (n_blk > 0).select(
+                    fx.min(fx.min(c_lo + IDS_CHUNKS, c_hi) - c_lo, fx.Int32(n_head)), fx.Int32(0)
+                )
+            wait_lds_dma(n_head * RING_WAIT_)
+            for k_ in range_constexpr(n_head - 1, -1, -1):
+                if n_iss <= k_:
+                    wait_lds_dma(k_ * RING_WAIT_)
+        elif tid < NTT * 16 * HEAD_DIM // 8:
             fx.ptr_store(
                 qv.bitcast(fx.BFloat16), qs + ((i_t * 16 + q_row) * Q_PITCH + q_d0)
             )
@@ -857,10 +1105,27 @@ def run_kattn(c, o_flag=None):
             hi = fx.Vector(fx.ptr_load(p0 + 8, result_type=V8B))
             return lo.shuffle(hi, list(range(16)))
 
-        qa = [[q_op(it, step) for step in range(2)] for it in range(NT)]
-        r_lane = [(rt0 + it) * 16 + l16 for it in range(NT)]
+        qa = [[q_op(rg * NT + it if RG2 else it, step) for step in range(2)] for it in range(NT)]
+        r_lane = [(rt0 + (rg * NT + it if RG2 else it)) * 16 + l16 for it in range(NT)]
         qpos = [fx.min(fx.min(r_lane[it], ROWS - 1) // GQA, QL - 1) for it in range(NT)]
-        row_live = [r_lane[it] < ROWS for it in range(NT)]
+        # (a variant build, ``lv`` != 0: every row of a tile is a real row when ROWS is a multiple of 16, no liveness
+        # test at all; the default keeps the tests: its ISA stays the baseline's)
+        ALL_LIVE = ROWS % 16 == 0 and LV != 0
+        row_live = [None if ALL_LIVE else (r_lane[it] < ROWS) for it in range(NT)]
+
+        def live(it, *conds):
+            """Row tile ``it``'s row liveness and ``conds``, folded left in that order (None: always); a cond
+            given as a function is built at its turn (the default build's IR order: its ISA stays the baseline's)."""
+            m_ = None if ALL_LIVE else row_live[it]
+            for c_ in conds:
+                c_ = c_() if isinstance(c_, types.FunctionType) else c_
+                m_ = c_ if m_ is None else (m_ & c_)
+            return m_
+
+        def keep(it, x, *conds):
+            """x where row tile ``it``'s row is live and ``conds`` hold, else the masked score."""
+            m_ = live(it, *conds)
+            return x if m_ is None else m_.select(x, fx.Float32(NEG))
         m_ref = [
             fx.Float32(NEG) for _ in range(NT)
         ]  # the row's reference max (its running max, lazily)
@@ -887,6 +1152,17 @@ def run_kattn(c, o_flag=None):
             return (j // 8) * TILE + 8 * g2 + j % 8
 
         stamp(c, 3)
+        # (trace builds) this wave's time in the chunk head's ring waits and in the tail's issues (100 MHz ticks)
+        # (only the WTRACE_BIDS CTAs read the clock: a clock read costs tens of ns and the reads queue)
+        WACC = bool(c.get("trace_on", False)) and bool(WTRACE_BIDS)
+        wacc = fx.Int64(0)
+        iacc = fx.Int64(0)
+        w_hit = False
+        if const_expr(WACC):
+            w_hit = bid == WTRACE_BIDS[0]
+            for b_ in WTRACE_BIDS[1:]:
+                w_hit = w_hit | (bid == b_)
+        t_l0 = clock() if WACC else fx.Int64(0)
         for b in range(0, n_blk):
             b_lo = c_lo + b * IDS_CHUNKS
             b_hi = b_lo + 1 if SL else fx.min(b_lo + IDS_CHUNKS, c_hi)
@@ -896,11 +1172,46 @@ def run_kattn(c, o_flag=None):
                     stage_block(b_lo)
                     issue_head(b_lo, b_last)
             for cc in range(b_lo, b_hi):  # (sliding-only: one chunk, b_hi = b_lo + 1)
-                sl = (cc - b_lo) % 2
-                slot = wring + sl * SLOT_
-                key0 = cc * CHUNK + ks * KEYS_PER_WAVE
+                sl = (cc - b_lo) % RD
+                if const_expr(not RG2):
+                    # (ahead of the ring wait, as in the reference loop: its instruction order and ISA)
+                    slot = wring + sl * SLOT_
+                    key0 = cc * CHUNK + ks * KEYS_PER_WAVE
+                t_w0 = fx.Int64(0)
+                if const_expr(WACC):
+                    if w_hit:
+                        t_w0 = clock()
                 # chunk cc's K landed (split K/V on KV5: V(cc) stays in flight during QK^T + softmax!)
-                if const_expr(SL):
+                if const_expr(RG2):
+                    # this wave's copies of chunk cc landed (at most RD - 2 later chunks in flight: the next one
+                    # goes out below), then the barrier: every wave's did, and every wave is done with chunk cc - 1,
+                    # whose slots take chunk cc + RD - 1
+                    if const_expr(RD == 2):
+                        wait_lds_dma(0)
+                    else:
+                        wait_lds_dma((RD - 2) * RING_WAIT_)
+                        for k_ in range_constexpr(RD - 3, -1, -1):
+                            if b_last - cc <= k_:
+                                wait_lds_dma(k_ * RING_WAIT_)
+                    if const_expr(PX):
+                        # arrival (job, chunk) as one increasing word; the partner's at least as far
+                        arr = job * 65536 + (cc - c_lo + 1)
+                        rocdl.s_wait_dscnt(0)
+                        if lane == 0:
+                            fx.ptr_store(arr, psync + wave)
+                        pv = fx.Int32(fx.ptr_load(psync + (wave ^ 8)))
+                        # (bounded: an unguarded LDS wait must never spin a launch forever; past the bound the
+                        # chunk runs on, its result wrong: the gates show it)
+                        n_px = fx.Int32(0)
+                        while (pv < arr) & (n_px < PX_POLLS):
+                            rocdl.s_sleep(1)
+                            pv = fx.Int32(fx.ptr_load(psync + (wave ^ 8)))
+                            n_px = n_px + 1
+                    else:
+                        lds_barrier()
+                    if cc + RD - 1 <= b_last:
+                        issue(cc + RD - 1, (sl + RD - 1) % RD, b_lo)
+                elif const_expr(SL):
                     wait_lds_dma(0)  # (the task's one chunk)
                 elif const_expr(KV5 and RING_WAIT != 0):
                     if cc < b_last:
@@ -909,275 +1220,400 @@ def run_kattn(c, o_flag=None):
                         )  # [V(cc), K(cc+1), V(cc+1)] stay in flight
                     else:
                         wait_lds_dma(HALF_DMA5)  # [V(cc)] stays in flight
-                elif cc < b_last:
-                    wait_lds_dma(RING_WAIT_)
-                else:
-                    wait_lds_dma(0)
-                # the chunk's K operands (tile kt, step: key l16, dims 32 step + 16 g2 ..)
-                kb = []
-                for kt in range_constexpr(KEY_TILES):
-                    for step in range_constexpr(2):
-                        if const_expr(KV5):
-                            # key 16 kt + l16 of the wave's 32, dim chunks 4 step + 2 g2 and the next: 16 bf16
-                            dcb, key = 4 * step + 2 * g2, kt * TILE + l16
-                            w0 = fx.Vector(
-                                fx.ptr_load(
-                                    slot + (dcb * KEYS_PER_WAVE + key) * 4,
-                                    result_type=V4I,
-                                )
-                            )
-                            w1 = fx.Vector(
-                                fx.ptr_load(
-                                    slot + ((dcb + 1) * KEYS_PER_WAVE + key) * 4,
-                                    result_type=V4I,
-                                )
-                            )
-                            kb.append(
-                                w0.shuffle(w1, list(range(8))).bitcast(fx.BFloat16)
-                            )
-                        else:
-                            widx = (
-                                slot
-                                + kt * PAGE_WORDS
-                                + ((2 * step + g2) * 256 + l16 * 16) // 4
-                            )
-                            w = fx.Vector(fx.ptr_load(widx, result_type=V4I))
-                            kb.append(fp8_words_to_bf16([w[e] for e in range(4)]))
-                # ---- S^T: tile (it, kt): row l16, keys 8 g2 + e of key tile kt; scaled and masked
-                edge = (
-                    (cc == c_last) if FL else ((cc == c_last) | (cc == lo))
-                )  # a chunk that may hold masked keys
-                sc = []  # [it][kt * 8 + e]
-                mx = []
-                for it in range_constexpr(NT):
-                    sts = []
-                    for kt in range_constexpr(KEY_TILES):
-                        st = fx.Vector.filled(8, 0.0, fx.Float32)
-                        for step in range_constexpr(2):
-                            st = wmma_bf16(kb[kt * 2 + step], qa[it][step], st)
-                        sts.append(st)
-                    raw = [fx.Float32(sts[j // 8][j % 8]) * qk_scale for j in range(NV)]
-                    if const_expr(SL):
-                        # (the one chunk is an edge chunk: masked; the window is on)
-                        vals = [
-                            (
-                                row_live[it]
-                                & (key0 + key_of(j) < ctx + qpos[it] + 1)
-                                & ((ctx + qpos[it] - (key0 + key_of(j))) < window)
-                            ).select(raw[j], fx.Float32(NEG))
-                            for j in range(NV)
-                        ]
+                elif const_expr(KEARLY):
+                    # K(cc) landed: V(cc), and K(cc + 1), V(cc + 1) when there, stay in flight
+                    wait_lds_dma(3 * (RING_WAIT_ // 2))
+                    if cc >= b_last:
+                        wait_lds_dma(RING_WAIT_ // 2)
+                elif const_expr(RD == 2):
+                    if cc < b_last:
+                        wait_lds_dma(RING_WAIT_)
                     else:
-                        vals = [
-                            row_live[it].select(raw[j], fx.Float32(NEG))
-                            for j in range(NV)
-                        ]
-                        if edge:  # (wave-uniform: only a chunk that may hold masked keys tests them)
-                            if const_expr(FL):
+                        wait_lds_dma(0)
+                else:
+                    # chunks cc + 1 .. min(cc + RD - 1, b_last) may stay in flight (the waits only tighten)
+                    wait_lds_dma((RD - 1) * RING_WAIT_)
+                    for k_ in range_constexpr(RD - 2, -1, -1):
+                        if b_last - cc <= k_:
+                            wait_lds_dma(k_ * RING_WAIT_)
+                if const_expr(WACC):
+                    if w_hit:
+                        wacc = wacc + (clock() - t_w0)
+                for hf in range_constexpr(HALVES):
+                    # (RG2: the chunk's slices 2 ks and 2 ks + 1, copied by row group 0 / 1's wave of key split ks)
+                    if const_expr(RG2):
+                        slot = ring + (hf * KS_N + ks) * (RD * SLOT_) + sl * SLOT_
+                        key0 = cc * CHUNK + (2 * ks + hf) * KEYS_PER_WAVE
+                    if const_expr(not D_NOMATH):  # (diagnostic: the DMA pipeline alone)
+                        # the chunk's K operands (tile kt, step: key l16, dims 32 step + 16 g2 ..)
+                        kb = []
+                        for kt in range_constexpr(KEY_TILES):
+                            for step in range_constexpr(2):
+                                if const_expr(KV5):
+                                    # key 16 kt + l16 of the wave's 32, dim chunks 4 step + 2 g2 and the next: 16 bf16
+                                    dcb, key = 4 * step + 2 * g2, kt * TILE + l16
+                                    w0 = fx.Vector(
+                                        fx.ptr_load(
+                                            slot + (dcb * KEYS_PER_WAVE + key) * 4,
+                                            result_type=V4I,
+                                        )
+                                    )
+                                    w1 = fx.Vector(
+                                        fx.ptr_load(
+                                            slot + ((dcb + 1) * KEYS_PER_WAVE + key) * 4,
+                                            result_type=V4I,
+                                        )
+                                    )
+                                    kb.append(
+                                        w0.shuffle(w1, list(range(8))).bitcast(fx.BFloat16)
+                                    )
+                                else:
+                                    widx = (
+                                        slot
+                                        + kt * PAGE_WORDS
+                                        + ((2 * step + g2) * 256 + l16 * 16) // 4
+                                    )
+                                    w = fx.Vector(fx.ptr_load(widx, result_type=V4I))
+                                    kb.append(up8([w[e] for e in range(4)]))
+                        if const_expr(KEARLY):
+                            rocdl.s_wait_dscnt(0)  # chunk cc's K read: its slot takes chunk cc + 2's K
+                            if cc + 2 <= b_last:
+                                issue(cc + 2, sl, b_lo, 1)
+                        # ---- S^T: tile (it, kt): row l16, keys 8 g2 + e of key tile kt; scaled and masked
+                        edge = (
+                            (cc == c_last) if FL else ((cc == c_last) | (cc == lo))
+                        )  # a chunk that may hold masked keys
+                        sc = []  # [it][kt * 8 + e]
+                        mx = []
+                        for it in range_constexpr(NT):
+                            sts = []
+                            for kt in range_constexpr(KEY_TILES):
+                                st = fx.Vector.filled(8, 0.0, fx.Float32)
+                                for step in range_constexpr(2):
+                                    st = wmma_bf16(kb[kt * 2 + step], qa[it][step], st)
+                                sts.append(st)
+                            if const_expr(SFMA):
+                                raw = [fx.Float32(sts[j // 8][j % 8]) for j in range(NV)]  # unscaled
+                            else:
+                                raw = [fx.Float32(sts[j // 8][j % 8]) * qk_scale for j in range(NV)]
+                            if const_expr(SL):
+                                # (the one chunk is an edge chunk: masked; the window is on)
                                 vals = [
-                                    (
-                                        row_live[it]
-                                        & (key0 + key_of(j) < ctx + qpos[it] + 1)
-                                    ).select(raw[j], fx.Float32(NEG))
+                                    keep(
+                                        it,
+                                        raw[j],
+                                        key0 + key_of(j) < ctx + qpos[it] + 1,
+                                        lambda j=j: (ctx + qpos[it] - (key0 + key_of(j))) < window,
+                                    )
                                     for j in range(NV)
                                 ]
                             else:
-                                vals = [
-                                    (
-                                        row_live[it]
-                                        & (key0 + key_of(j) < ctx + qpos[it] + 1)
-                                        & (
-                                            (window == 0)
-                                            | (
-                                                (ctx + qpos[it] - (key0 + key_of(j)))
-                                                < window
+                                vals = [keep(it, raw[j]) for j in range(NV)]
+                                if edge:  # (wave-uniform: only a chunk that may hold masked keys tests them)
+                                    if const_expr(KBOUND):
+                                        # key0 + key_of(j) <= ctx + qpos  <=>  KJ(j) <= base (KJ: key_of less 8 g2),
+                                        # and the window's ctx + qpos - key < window  <=>  base - window < KJ(j)
+                                        base = ctx + qpos[it] - key0 - 8 * g2
+                                        if const_expr(FL):
+                                            vals = [
+                                                keep(it, raw[j], base >= (j // 8) * TILE + j % 8)
+                                                for j in range(NV)
+                                            ]
+                                        else:
+                                            wb = (window == 0).select(fx.Int32(-(1 << 30)), base - window)
+                                            vals = [
+                                                keep(
+                                                    it,
+                                                    raw[j],
+                                                    base >= (j // 8) * TILE + j % 8,
+                                                    wb < (j // 8) * TILE + j % 8,
+                                                )
+                                                for j in range(NV)
+                                            ]
+                                    elif const_expr(FL):
+                                        vals = [
+                                            keep(it, raw[j], key0 + key_of(j) < ctx + qpos[it] + 1)
+                                            for j in range(NV)
+                                        ]
+                                    else:
+                                        vals = [
+                                            keep(
+                                                it,
+                                                raw[j],
+                                                key0 + key_of(j) < ctx + qpos[it] + 1,
+                                                lambda j=j: (window == 0)
+                                                | ((ctx + qpos[it] - (key0 + key_of(j))) < window),
                                             )
+                                            for j in range(NV)
+                                        ]
+                            sc.append(vals)
+                            m8 = vals[0]
+                            for j in range_constexpr(1, NV):
+                                m8 = fx.max(m8, vals[j])
+                            if const_expr(SFMA):
+                                # the scaled row max (rounding is monotonic: max(s) c rounds to max(s c)); a row
+                                # with every key masked keeps NEG
+                                m_raw = pair_max(m8)
+                                mx.append((m_raw > fx.Float32(NO_MAX)).select(m_raw * qk_scale, fx.Float32(NEG)))
+                            else:
+                                mx.append(pair_max(m8))
+                        # ---- the lazy rescale: when any row's chunk max exceeds its reference by TAU,
+                        # every row takes its new max and its sum and O are rescaled (the step is
+                        # wave-uniform: a branch, skipped in the common chunk that moves nothing)
+                        if const_expr(SL):
+                            # (the task's first and only chunk: the reference max is the chunk's when any row of
+                            # the wave has a key (as the lazy step takes it then), and O / l are still zero)
+                            need = mx[0] > m_ref[0] + TAU
+                            for it in range_constexpr(1, NT):
+                                need = need | (mx[it] > m_ref[it] + TAU)
+                            move = ballot(need) != 0
+                            for it in range_constexpr(NT):
+                                m_ref[it] = move.select(fx.max(m_ref[it], mx[it]), m_ref[it])
+                            move = False  # (no rescale: a static branch)
+                        else:
+                            need = mx[0] > m_ref[0] + TAU
+                            for it in range_constexpr(1, NT):
+                                need = need | (mx[it] > m_ref[it] + TAU)
+                            move = ballot(need) != 0
+                        if move:  # (else every alpha is 1: nothing to rescale)
+                            for it in range_constexpr(NT):
+                                m_new = fx.max(m_ref[it], mx[it])
+                                m_g = (m_new > fx.Float32(NO_MAX)).select(
+                                    m_new, fx.Float32(0.0)
+                                )
+                                alpha = hw_exp2(m_ref[it] - m_g)  # 0 from NEG (a first chunk)
+                                l_lane[it] = l_lane[it] * alpha
+                                m_ref[it] = m_new
+                                # O rows 8 g2 + e take the alpha of row 8 g2 + e: from lane 8 g2 + e
+                                a_rows = [
+                                    fx.Int32(
+                                        rocdl.ds_bpermute(
+                                            T.i32, (8 * g2 + e) * 4, alpha.bitcast(fx.Int32)
                                         )
-                                    ).select(raw[j], fx.Float32(NEG))
-                                    for j in range(NV)
+                                    ).bitcast(fx.Float32)
+                                    for e in range(8)
                                 ]
-                    sc.append(vals)
-                    m8 = vals[0]
-                    for j in range_constexpr(1, NV):
-                        m8 = fx.max(m8, vals[j])
-                    mx.append(pair_max(m8))
-                # ---- the lazy rescale: when any row's chunk max exceeds its reference by TAU,
-                # every row takes its new max and its sum and O are rescaled (the step is
-                # wave-uniform: a branch, skipped in the common chunk that moves nothing)
-                if const_expr(SL):
-                    # (the task's first and only chunk: the reference max is the chunk's when any row of
-                    # the wave has a key (as the lazy step takes it then), and O / l are still zero)
-                    need = mx[0] > m_ref[0] + TAU
-                    for it in range_constexpr(1, NT):
-                        need = need | (mx[it] > m_ref[it] + TAU)
-                    move = ballot(need) != 0
-                    for it in range_constexpr(NT):
-                        m_ref[it] = move.select(fx.max(m_ref[it], mx[it]), m_ref[it])
-                    move = False  # (no rescale: a static branch)
-                else:
-                    need = mx[0] > m_ref[0] + TAU
-                    for it in range_constexpr(1, NT):
-                        need = need | (mx[it] > m_ref[it] + TAU)
-                    move = ballot(need) != 0
-                if move:  # (else every alpha is 1: nothing to rescale)
-                    for it in range_constexpr(NT):
-                        m_new = fx.max(m_ref[it], mx[it])
-                        m_g = (m_new > fx.Float32(NO_MAX)).select(
-                            m_new, fx.Float32(0.0)
-                        )
-                        alpha = hw_exp2(m_ref[it] - m_g)  # 0 from NEG (a first chunk)
-                        l_lane[it] = l_lane[it] * alpha
-                        m_ref[it] = m_new
-                        # O rows 8 g2 + e take the alpha of row 8 g2 + e: from lane 8 g2 + e
-                        a_rows = [
-                            fx.Int32(
-                                rocdl.ds_bpermute(
-                                    T.i32, (8 * g2 + e) * 4, alpha.bitcast(fx.Int32)
+                                al = fx.Vector.from_elements(a_rows, fx.Float32)
+                                accs[it] = [accs[it][dt] * al for dt in range(4)]
+                        # ---- P = exp2(S - m) as the PV A operand (16 bf16 a lane), the lane's row sums
+                        p_ops = []
+                        for it in range_constexpr(NT):
+                            m_g = (m_ref[it] > fx.Float32(NO_MAX)).select(
+                                m_ref[it], fx.Float32(0.0)
+                            )
+                            if const_expr(SFMA):
+                                ps = [hw_exp2(fmath.fma(sc[it][j], qk_scale, -m_g)) for j in range(NV)]
+                            else:
+                                ps = [hw_exp2(sc[it][j] - m_g) for j in range(NV)]
+                            if const_expr(TSUM):
+                                pv_ = fx.Vector.from_elements(ps, fx.Float32)
+                                acc_l = tree_sum(pv_, NV)
+                            else:
+                                acc_l = ps[0]
+                                for j in range_constexpr(1, len(ps)):
+                                    acc_l = acc_l + ps[j]
+                            l_lane[it] = l_lane[it] + acc_l
+                            if const_expr(not TSUM):
+                                # (the vector after the row sum: the reference loop's IR order, so its ISA)
+                                pv_ = fx.Vector.from_elements(ps, fx.Float32)
+                            p_ops.append(pv_.to(fx.BFloat16))
+                        # ---- PV: V^T operands by transposed LDS reads (dim tile dt: lane (g2, l16) gets
+                        # dim 16 dt + l16 at keys 8 g2 .. + 7 of page 0 then of page 1)
+                        if const_expr(KV5 and not SL and RING_WAIT != 0):
+                            if cc < b_last:
+                                wait_lds_dma(2 * HALF_DMA5)  # [K(cc+1), V(cc+1)] stay in flight
+                            else:
+                                wait_lds_dma(0)  # V(cc) landed
+                        if const_expr(KEARLY):
+                            # V(cc) landed: K(cc + 1), V(cc + 1), K(cc + 2) stay in flight when there
+                            wait_lds_dma(3 * (RING_WAIT_ // 2))
+                            if cc + 2 > b_last:
+                                wait_lds_dma(2 * (RING_WAIT_ // 2))
+                            if cc + 1 > b_last:
+                                wait_lds_dma(0)
+                        b_v = []
+                        for dt in range_constexpr(0 if D_NOPV else 4):
+                            if const_expr(KV5):
+                                # dim 16 dt + l16 at keys 8 g2 .. + 7 of key tile 0 (key group g2 of the wave's four), then of
+                                # key tile 1 (group 2 + g2): two 16 B units, the PV operand as it stands
+                                v0 = fx.Vector(
+                                    fx.ptr_load(
+                                        slot
+                                        + (KV5_K_WORDS + (g2 * HEAD_DIM + 16 * dt + l16) * 4),
+                                        result_type=V4I,
+                                    )
                                 )
-                            ).bitcast(fx.Float32)
-                            for e in range(8)
-                        ]
-                        al = fx.Vector.from_elements(a_rows, fx.Float32)
-                        accs[it] = [accs[it][dt] * al for dt in range(4)]
-                # ---- P = exp2(S - m) as the PV A operand (16 bf16 a lane), the lane's row sums
-                p_ops = []
-                for it in range_constexpr(NT):
-                    m_g = (m_ref[it] > fx.Float32(NO_MAX)).select(
-                        m_ref[it], fx.Float32(0.0)
-                    )
-                    ps = [hw_exp2(sc[it][j] - m_g) for j in range(NV)]
-                    acc_l = ps[0]
-                    for j in range_constexpr(1, len(ps)):
-                        acc_l = acc_l + ps[j]
-                    l_lane[it] = l_lane[it] + acc_l
-                    p_ops.append(
-                        fx.Vector.from_elements(ps, fx.Float32).to(fx.BFloat16)
-                    )
-                # ---- PV: V^T operands by transposed LDS reads (dim tile dt: lane (g2, l16) gets
-                # dim 16 dt + l16 at keys 8 g2 .. + 7 of page 0 then of page 1)
-                if const_expr(KV5 and not SL and RING_WAIT != 0):
-                    if cc < b_last:
-                        wait_lds_dma(2 * HALF_DMA5)  # [K(cc+1), V(cc+1)] stay in flight
-                    else:
-                        wait_lds_dma(0)  # V(cc) landed
-                b_v = []
-                for dt in range_constexpr(4):
-                    if const_expr(KV5):
-                        # dim 16 dt + l16 at keys 8 g2 .. + 7 of key tile 0 (key group g2 of the wave's four), then of
-                        # key tile 1 (group 2 + g2): two 16 B units, the PV operand as it stands
-                        v0 = fx.Vector(
-                            fx.ptr_load(
-                                slot
-                                + (KV5_K_WORDS + (g2 * HEAD_DIM + 16 * dt + l16) * 4),
-                                result_type=V4I,
-                            )
-                        )
-                        v1 = fx.Vector(
-                            fx.ptr_load(
-                                slot
-                                + (
-                                    KV5_K_WORDS
-                                    + ((2 + g2) * HEAD_DIM + 16 * dt + l16) * 4
-                                ),
-                                result_type=V4I,
-                            )
-                        )
-                        b_v.append(v0.shuffle(v1, list(range(8))).bitcast(fx.BFloat16))
-                    else:
-                        words = []
-                        for pgi in range_constexpr(KEY_TILES):
-                            vp = (
-                                slot
-                                + (
-                                    (KEY_TILES + pgi) * PAGE_WORDS
-                                    + pgi * V_SKEW
-                                    + dt * 64
+                                v1 = fx.Vector(
+                                    fx.ptr_load(
+                                        slot
+                                        + (
+                                            KV5_K_WORDS
+                                            + ((2 + g2) * HEAD_DIM + 16 * dt + l16) * 4
+                                        ),
+                                        result_type=V4I,
+                                    )
                                 )
-                                + tr_w
-                            )
-                            w = fx.Vector(
-                                rocdl_raw.ds_load_tr8_b64(T.vec(2, T.i32), vp.llvm_ptr)
-                            )
-                            words += [w[0], w[1]]
-                        b_v.append(fp8_words_to_bf16(words))
-                accs = [
-                    [wmma_bf16(p_ops[it], b_v[dt], accs[it][dt]) for dt in range(4)]
-                    for it in range(NT)
-                ]
+                                b_v.append(v0.shuffle(v1, list(range(8))).bitcast(fx.BFloat16))
+                            else:
+                                words = []
+                                for pgi in range_constexpr(KEY_TILES):
+                                    vp = (
+                                        slot
+                                        + (
+                                            (KEY_TILES + pgi) * PAGE_WORDS
+                                            + pgi * V_SKEW
+                                            + dt * 64
+                                        )
+                                        + tr_w
+                                    )
+                                    w = fx.Vector(
+                                        rocdl_raw.ds_load_tr8_b64(T.vec(2, T.i32), vp.llvm_ptr)
+                                    )
+                                    words += [w[0], w[1]]
+                                b_v.append(up8(words))
+                        if const_expr(not D_NOPV):
+                            accs = [
+                                [wmma_bf16(p_ops[it], b_v[dt], accs[it][dt]) for dt in range(4)]
+                                for it in range(NT)
+                            ]
+
                 rocdl.s_wait_dscnt(0)  # every read of the slot is done
-                if const_expr(not SL):
-                    if cc + 2 <= b_last:
-                        issue(cc + 2, sl, b_lo)  # chunk cc + 2 into this slot
+                t_i0 = fx.Int64(0)
+                if const_expr(WACC):
+                    if w_hit:
+                        t_i0 = clock()
+                if const_expr(not SL and not RG2):
+                    if cc + RD <= b_last:
+                        issue(cc + RD, sl, b_lo, 2 if KEARLY else 3)  # chunk cc + RD into this slot
+                if const_expr(WACC):
+                    if w_hit:
+                        iacc = iacc + (clock() - t_i0)
                 if cc == b_lo:
                     stamp(c, 4)  # the first chunk done
         stamp(c, 5)  # the chunk loop done
+        if const_expr(WACC):
+            wvalue(c, 0, wacc)
+            wvalue(c, 1, iacc)
+            wvalue(c, 2, t_l0)
+            wvalue(c, 3, clock())
         lds_barrier()  # every wave is done with the ring: the merge tree reuses the LDS
+        stamp(c, 12)  # every wave's chunk loop done
 
         # ---- the key splits merge in LDS in one round: every wave writes its
         # (m, l, O) rows (a (split, tile, row) record is COMB_ROW floats, O from
         # O_OFF); then each wave owns RPW of the task's rows, folds the splits
         # of them (a lane: one row, DPL dims) and publishes them with vector stores
         def comb_at(slot, it, row):
-            return comb + ((slot * NT + it) * 16 + row) * COMB_ROW
+            return comb + ((slot * NTT + it) * 16 + row) * COMB_ROW
 
-        for it in range_constexpr(NT):
-            l_row = pair_sum(l_lane[it])
-            if g2 == 0:
-                base = comb_at(ks, it, l16)
-                fx.ptr_store(m_ref[it], base)
-                fx.ptr_store(l_row, base + 1)
-            for e in range_constexpr(8):
-                base = comb_at(ks, it, 8 * g2 + e)
-                for dt in range_constexpr(4):
-                    fx.ptr_store(
-                        fx.Float32(accs[it][dt][e]), base + (O_OFF + dt * 16 + l16)
+        if const_expr(not D_NOCOMB):  # (diagnostic 4096: skipped)
+            for it in range_constexpr(NT):
+                l_row = pair_sum(l_lane[it])
+                if g2 == 0:
+                    base = comb_at(ks, rg * NT + it if RG2 else it, l16)
+                    fx.ptr_store(m_ref[it], base)
+                    fx.ptr_store(l_row, base + 1)
+                for e in range_constexpr(8):
+                    base = comb_at(ks, rg * NT + it if RG2 else it, 8 * g2 + e)
+                    for dt in range_constexpr(4):
+                        fx.ptr_store(
+                            fx.Float32(accs[it][dt][e]), base + (O_OFF + dt * 16 + l16)
+                        )
+            lds_barrier()
+            RPW = NTT * 16 // WAVES  # rows a wave
+            assert RPW >= 1 and WAVE % RPW == 0, (NTT, WAVES)
+            LPR = WAVE // RPW  # lanes a row
+            DPL = HEAD_DIM // LPR  # dims a lane
+            VD = fx.Vector.make_type(DPL, fx.Float32)
+            trow = (
+                wave if const_expr(RPW == 1) else (wave * RPW + lane // LPR)
+            )  # the task row (0 .. NT 16)
+            it_f = fx.Int32(0) if const_expr(NTT == 1) else (trow // 16)
+            row_f = trow if const_expr(NTT == 1) else (trow % 16)
+            dd = (lane % LPR) * DPL
+            m_f = fx.Float32(NEG)
+            l_f = fx.Float32(0.0)
+            o_f = fx.Vector.filled(DPL, 0.0, fx.Float32)
+            for src in range_constexpr(KS_N):
+                base = comb_at(src, it_f, row_f)
+                m2 = fx.ptr_load(base)
+                l2 = fx.ptr_load(base + 1)
+                v2 = fx.Vector(fx.ptr_load(base + (O_OFF + dd), result_type=VD))
+                mn = fx.max(m_f, m2)
+                mg = (mn > fx.Float32(NO_MAX)).select(mn, fx.Float32(0.0))
+                a1 = hw_exp2(m_f - mg)
+                a2 = hw_exp2(m2 - mg)
+                m_f, l_f, o_f = mn, l_f * a1 + l2 * a2, o_f * a1 + v2 * a2
+            # ---- the task's partial rows: 4 x [16 rows][16 dims] O chunks + (m, l) at BLK_ML
+            row = rt0 * 16 + trow
+            if const_expr(TGP):
+                if row < ROWS:
+                    blk_t = part_blk_t(r, h, p, rt0 + it_f)
+                    if lane % LPR == 0:
+                        bo.buffer_store(
+                            fx.Vector.from_elements(
+                                [m_f.bitcast(fx.Int32), mb_tag, l_f.bitcast(fx.Int32), mb_tag], fx.Int32
+                            ),
+                            r_part,
+                            2 * (blk_t + BLK_ML + row_f * 2),
+                            cache_modifier=CM_DEV,
+                        )
+                    of_t = blk_t + ((dd // 16) * 16 + row_f) * 16 + (dd % 16)
+                    for q2 in range_constexpr(DPL // 2):
+                        bo.buffer_store(
+                            fx.Vector.from_elements(
+                                [
+                                    fx.Float32(o_f[2 * q2]).bitcast(fx.Int32),
+                                    mb_tag,
+                                    fx.Float32(o_f[2 * q2 + 1]).bitcast(fx.Int32),
+                                    mb_tag,
+                                ],
+                                fx.Int32,
+                            ),
+                            r_part,
+                            2 * (of_t + 2 * q2),
+                            cache_modifier=CM_DEV,
+                        )
+            elif row < ROWS:
+                blk = part_blk(r, h, p, rt0 + it_f)
+                if lane % LPR == 0:
+                    bo.buffer_store(
+                        fx.Vector.from_elements([m_f, l_f], fx.Float32),
+                        r_part,
+                        blk + BLK_ML + row_f * 2,
+                        cache_modifier=CM_DEV,
                     )
-        lds_barrier()
-        RPW = NT * 16 // WAVES  # rows a wave
-        assert RPW >= 1 and WAVE % RPW == 0, (NT, WAVES)
-        LPR = WAVE // RPW  # lanes a row
-        DPL = HEAD_DIM // LPR  # dims a lane
-        VD = fx.Vector.make_type(DPL, fx.Float32)
-        trow = (
-            wave if const_expr(RPW == 1) else (wave * RPW + lane // LPR)
-        )  # the task row (0 .. NT 16)
-        it_f = fx.Int32(0) if const_expr(NT == 1) else (trow // 16)
-        row_f = trow if const_expr(NT == 1) else (trow % 16)
-        dd = (lane % LPR) * DPL
-        m_f = fx.Float32(NEG)
-        l_f = fx.Float32(0.0)
-        o_f = fx.Vector.filled(DPL, 0.0, fx.Float32)
-        for src in range_constexpr(KEY_SPLITS):
-            base = comb_at(src, it_f, row_f)
-            m2 = fx.ptr_load(base)
-            l2 = fx.ptr_load(base + 1)
-            v2 = fx.Vector(fx.ptr_load(base + (O_OFF + dd), result_type=VD))
-            mn = fx.max(m_f, m2)
-            mg = (mn > fx.Float32(NO_MAX)).select(mn, fx.Float32(0.0))
-            a1 = hw_exp2(m_f - mg)
-            a2 = hw_exp2(m2 - mg)
-            m_f, l_f, o_f = mn, l_f * a1 + l2 * a2, o_f * a1 + v2 * a2
-        # ---- the task's partial rows: 4 x [16 rows][16 dims] O chunks + (m, l) at BLK_ML
-        row = rt0 * 16 + trow
-        if row < ROWS:
-            blk = part_blk(r, h, p, rt0 + it_f)
-            if lane % LPR == 0:
-                bo.buffer_store(
-                    fx.Vector.from_elements([m_f, l_f], fx.Float32),
-                    r_part,
-                    blk + BLK_ML + row_f * 2,
-                    cache_modifier=CM_DEV,
-                )
-            bo.buffer_store(
-                o_f,
-                r_part,
-                blk + ((dd // 16) * 16 + row_f) * 16 + (dd % 16),
-                cache_modifier=CM_DEV,
-            )
-        release_stores()
-        lds_barrier()
-        if tid == 0:
-            put(pflag, pflag_at(r, h, rt0, p), fx.Int32(1))
+                if const_expr(DPL <= 4):
+                    bo.buffer_store(
+                        o_f,
+                        r_part,
+                        blk + ((dd // 16) * 16 + row_f) * 16 + (dd % 16),
+                        cache_modifier=CM_DEV,
+                    )
+                else:  # (RG2: 8 dims a lane, two 16 B stores)
+                    for q4 in range_constexpr(DPL // 4):
+                        bo.buffer_store(
+                            o_f.shuffle(o_f, list(range(4 * q4, 4 * q4 + 4))),
+                            r_part,
+                            blk + ((dd // 16) * 16 + row_f) * 16 + (dd % 16) + 4 * q4,
+                            cache_modifier=CM_DEV,
+                        )
+        else:  # (keep the loop's results live: one LDS word a thread)
+            z = l_lane[0] + m_ref[0]
+            for it in range_constexpr(NT):
+                for dt in range_constexpr(4):
+                    for e in range_constexpr(8):
+                        z = z + fx.Float32(accs[it][dt][e])
+            fx.ptr_store(z, comb + tid)
+        stamp(c, 14)  # the task's partial rows stored
+        if const_expr(TGP):
+            lds_barrier()  # (the tagged words need no wait, release or flag)
+        else:
+            release_stores()
+            lds_barrier()
+            stamp(c, 15)  # ... and released
+            if tid == 0:
+                put(pflag, pflag_at(r, h, rt0, p), fx.Int32(1))
 
     # the tasks, request-major over the requests' own partition counts (a short
     # request has few): job -> (request, head, tile pair, partition) through the
@@ -1233,10 +1669,10 @@ def run_kattn(c, o_flag=None):
                 fx.max(jt, fx.Int32(0)), tail
             )  # (jt < 0 on a full-group job: its values unused)
             p = in_full.select(g * 8 + w % 8, full + (jt - qt * tail))
-            rt0 = in_full.select(w // 8, qt) * NT
+            rt0 = in_full.select(w // 8, qt) * NTT
         else:
             p = in_full.select(g * 8 + w % 8, full + jt % tail)
-            rt0 = in_full.select(w // 8, jt // tail) * NT
+            rt0 = in_full.select(w // 8, jt // tail) * NTT
         attn_task(r, h, rt0, p, job)
     stamp(c, 1)  # the attention tasks done
 
@@ -1252,7 +1688,7 @@ def run_kattn(c, o_flag=None):
     d_h = (dch % 2) * 8
     M_CTAS = BLOCKS
     mbid = M_CTAS - 1 - bid
-    n_l2 = R * LOCAL_KV_HEADS * ROW_TILES
+    n_l2 = R * LOCAL_KV_HEADS * ROW_TILES * MQ
 
     def load_rec(r_src, blk, row_c):
         """A partial block's (m, l) and this thread's 8 dims of O."""
@@ -1327,10 +1763,58 @@ def run_kattn(c, o_flag=None):
             )
         return fold_all(srcs)
 
-    def merge_job(r, h, rt):
-        """Single-level merge of all partitions (<= 64) of (request r, head h, row tile rt)."""
+    def tagged_recs(r_src, blks, row_c):
+        """(TGP) ``load_rec``'s records of tagged partial blocks ``blks`` [(float index, exists)], polled
+        device-scope until every word of an existing one carries this launch's tag."""
+        RW = 20  # words a record: (m, tag, l, tag), then 8 dims of O as (word, tag) pairs
+
+        def load_all():
+            words = []
+            for blk_t, ok_ in blks:
+                o_b = blk_t + (d_q * 16 + row_c) * 16 + d_h
+                for off in (2 * (blk_t + BLK_ML + row_c * 2), 2 * o_b, 2 * o_b + 4, 2 * o_b + 8, 2 * o_b + 12):
+                    w = fx.Vector(
+                        bo.buffer_load(
+                            r_src, ok_.select(off, fx.Int32(part_floats)), vec_width=4, dtype=T.i32,
+                            cache_modifier=CM_DEV,
+                        )
+                    )
+                    words += [fx.Int32(w[i]) for i in range(4)]
+            rocdl.sched_barrier(0)  # (every record's loads issued together)
+            return fx.Vector.from_elements(words, fx.Int32)
+
+        def pending(v):
+            bad = None
+            for k in range_constexpr(len(blks)):
+                bk = fx.Int32(v[RW * k + 1]) != mb_tag
+                for i in range_constexpr(3, RW, 2):
+                    bk = bk | (fx.Int32(v[RW * k + i]) != mb_tag)
+                bk = blks[k][1] & bk
+                bad = bk if bad is None else (bad | bk)
+            return bad
+
+        v = sync_spin(load_all, pending)
+        out = []
+        for k in range_constexpr(len(blks)):
+            f = [fx.Int32(v[RW * k + i]).bitcast(fx.Float32) for i in range(0, RW, 2)]
+            out.append(
+                (
+                    fx.Vector.from_elements(f[0:2], fx.Float32),
+                    fx.Vector.from_elements(f[2:6], fx.Float32),
+                    fx.Vector.from_elements(f[6:10], fx.Float32),
+                )
+            )
+        return out
+
+    def merge_job(r, h, rt, mq_=0):
+        """Single-level merge of all partitions (<= 64) of (request r, head h, row tile rt); MQ > 1: rows
+        RQ mq_ .. RQ mq_ + RQ - 1 of the tile only."""
+        if const_expr(D_NOMERGE):
+            return
         np_r = n_parts_of(r)
-        poll_flags(c, [(pflag, pflag_at(r, h, rt, 0), np_r)])
+        if const_expr(not TGP):
+            poll_flags(c, [(pflag, pflag_at(r, h, rt, 0), np_r)])
+        stamp(c, 16)  # the merge job's partitions flagged
         r_src = rsrc(part_w.value, part_floats * 4)
         row = fx.min(rt * 16 + row16, ROWS - 1)
         row_c = row - rt * 16
@@ -1338,7 +1822,10 @@ def run_kattn(c, o_flag=None):
 
         def direct(n_k):
             # Wave-uniform guard (row16 == wave): skips idle waves 8..15 at QL == 1 (halves merge L2/SFU work).
-            if rt * 16 + row16 < ROWS:
+            live_d = rt * 16 + row16 < ROWS
+            if const_expr(MQ > 1):
+                live_d = live_d & (row16 // RQ == mq_)
+            if live_d:
                 if const_expr(og):
                     g_at = (
                         (r * QL + row // GQA) * Q_K
@@ -1360,14 +1847,17 @@ def run_kattn(c, o_flag=None):
                 o1 = fx.Vector.filled(4, 0.0, fx.Float32)
                 ps = [k * MERGE_LANES + pl for k in range(n_k)]
                 oks = [pk_ < np_r for pk_ in ps]
-                recs = [
-                    load_rec(
-                        r_src,
-                        ok_.select(part_blk(r, h, pk_, rt), fx.Int32(part_floats)),
-                        row_c,
-                    )
-                    for pk_, ok_ in zip(ps, oks)
-                ]
+                if const_expr(TGP):
+                    recs = tagged_recs(r_src, [(part_blk_t(r, h, pk_, rt), ok_) for pk_, ok_ in zip(ps, oks)], row_c)
+                else:
+                    recs = [
+                        load_rec(
+                            r_src,
+                            ok_.select(part_blk(r, h, pk_, rt), fx.Int32(part_floats)),
+                            row_c,
+                        )
+                        for pk_, ok_ in zip(ps, oks)
+                    ]
                 for k in range_constexpr(n_k):
                     m, l, o0, o1 = fold_rec(m, l, o0, o1, recs[k], oks[k])
                 m, l, o0, o1 = combine_lanes(m, l, o0, o1)
@@ -1407,6 +1897,10 @@ def run_kattn(c, o_flag=None):
                             g_at // 2,
                             cache_modifier=CM_DEV,
                         )
+                        if const_expr(OGT):
+                            # (16 B a store: two pairs each)
+                            put_words(og_reg, g_at // 2, g_words[0:2])
+                            put_words(og_reg, g_at // 2 + 2, g_words[2:4])
                 else:
                     if pl == 0:
                         inv = fx.Float32(1.0) / l
@@ -1440,6 +1934,8 @@ def run_kattn(c, o_flag=None):
             for i in range_constexpr(n_rec):
                 pk = p_lo + i
                 ok = pk < p_hi
+                if const_expr(MQ > 1):
+                    ok = ok & (grow // RQ == mq_)  # (another job's row: no load)
                 blk = ok.select(part_blk(r, h, pk, rt), fx.Int32(part_floats))
                 ml = fx.Vector(
                     bo.buffer_load(
@@ -1578,15 +2074,24 @@ def run_kattn(c, o_flag=None):
                         / (fx.Float32(1.0) + hw_exp2(g_in1 * fx.Float32(-LOG2E)))
                     )
                 )
-                if rt * 16 + frow < ROWS:
+                live_g = rt * 16 + frow < ROWS
+                if const_expr(MQ > 1):
+                    live_g = live_g & (frow // RQ == mq_)
+                if live_g:
+                    w_og = bf16_pair(v0, v1).bitcast(fx.Int32)
                     bo.buffer_store(
-                        bf16_pair(v0, v1).bitcast(fx.Int32),
+                        w_og,
                         rsrc(a["o"]),
                         g_at2 // 2,
                         cache_modifier=CM_DEV,
                     )
+                    if const_expr(OGT):
+                        put_words(og_reg, g_at2 // 2, [w_og])
             else:
-                if rt * 16 + frow < ROWS:
+                live_f = rt * 16 + frow < ROWS
+                if const_expr(MQ > 1):
+                    live_f = live_f & (frow // RQ == mq_)
+                if live_f:
                     inv = fx.Float32(1.0) / l
                     t = r * QL + (rt * 16 + frow) // GQA
                     bv = (ov * inv).to(fx.BFloat16)
@@ -1610,18 +2115,33 @@ def run_kattn(c, o_flag=None):
             else:
                 grouped(8)
         if const_expr(o_flag is not None):
-            release_stores()
-            lds_barrier()
-            if tid == 0:
-                put(
-                    o_flag,
-                    ((r * LOCAL_KV_HEADS + h) * ROW_TILES + rt) * FLAG_STRIDE,
-                    fx.Int32(1),
-                )
+            # the (request, head, row tile[, row part]) o flag: o_flag pair ((r H + h) ROW_TILES + rt) MQ + mq_
+            # (times FLAG_STRIDE); K2 polls (S / QL) H ROW_TILES MQ of them
+            f_at = ((r * LOCAL_KV_HEADS + h) * ROW_TILES + rt) * FLAG_STRIDE
+            if const_expr(MQ > 1):
+                f_at = (((r * LOCAL_KV_HEADS + h) * ROW_TILES + rt) * MQ + mq_) * FLAG_STRIDE
+            if const_expr(OGT):
+                lds_barrier()  # (every wave's og pairs issued: the flag is a hint, no release)
+            else:
+                release_stores()
+                lds_barrier()
+            if const_expr(OREP == 1):
+                if tid == 0:
+                    put(o_flag, f_at, fx.Int32(1))
+            elif tid < OREP:
+                # (KAttnBuild.orep) the flag's OREP copies, copy k at k (S / QL) H ROW_TILES MQ flags on: K2's CTA b
+                # polls copy b % OREP (many CTAs polling one line serialize on gfx1250)
+                put(o_flag, f_at + tid * (n_l2 * FLAG_STRIDE), fx.Int32(1))
 
     for j2 in range((mbid < 0).select(fx.Int32(n_l2), mbid), n_l2, M_CTAS):
-        rt = j2 % ROW_TILES
-        h = (j2 // ROW_TILES) % LOCAL_KV_HEADS
-        r = j2 // (ROW_TILES * LOCAL_KV_HEADS)
-        merge_job(r, h, rt)
+        j1 = j2 if const_expr(MQ == 1) else j2 // MQ
+        rt = j1 % ROW_TILES
+        h = (j1 // ROW_TILES) % LOCAL_KV_HEADS
+        r = j1 // (ROW_TILES * LOCAL_KV_HEADS)
+        stamp(c, 20)  # a merge job starts
+        if const_expr(MQ == 1):
+            merge_job(r, h, rt)
+        else:
+            merge_job(r, h, rt, j2 % MQ)
+        stamp(c, 19)  # ... and ends
     stamp(c, 2)  # the merge done (end)

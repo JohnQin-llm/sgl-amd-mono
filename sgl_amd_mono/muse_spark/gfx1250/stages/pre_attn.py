@@ -179,24 +179,39 @@ def red_store(c, red, slot, acc):
     fx.ptr_store(acc, red + (slot * RED_FLOATS + (c["wave"] * WAVE + c["lane"]) * ACC))
 
 
-RING = 2  # a wave's weight tiles in LDS at once (async copies a tile ahead)
 ROW_BYTES = K_PER_WAVE * 2  # a wave's bytes of a weight row (its K range)
-CHUNKS = ROW_BYTES // 16  # 16 B chunks of it: one a lane per copy
+CHUNKS = ROW_BYTES // 16  # 16 B chunks of it: 32 at 2 K parts (288 CUs), 8 at 8 (256 CUs, TP4), 4 at 16
+RPI = WAVE // max(1, CHUNKS)  # rows a copy instruction: lane l copies chunk l % CHUNKS of row l / CHUNKS
 TILE_BYTES = ROWS * ROW_BYTES
+COPIES = ROWS // max(1, RPI)  # copy instructions a tile
+# a wave's weight tiles in LDS at once (async copies a tile ahead): 2 of 8 KB at 2 K parts; narrower K ranges keep
+# about as many bytes in flight (8 tiles of 2 KB at 8 K parts)
+RING = 2 if CHUNKS == WAVE else 2 * RPI
 WAVE_BYTES = RING * TILE_BYTES  # a wave's LDS: its ring, then its accumulators
-assert CHUNKS == WAVE and K_STEP * 2 == 64
+# the ring maps a 16 B chunk a lane; past these K splits the GEMV takes the register path (``stage_gemv_regs``)
+RING_OK = CHUNKS in (4, 8, 16, 32) and CHUNKS <= WAVE and COPIES * RING <= 32
+assert K_STEP * 2 == 64
 
 
 def ring_copy(c, buf, row0, k0):
     """Copy weight rows row0 .. row0 + ROWS of this wave's K range (k0 ..) into its
     LDS tile ``buf`` (byte address): a row per instruction, lane l its 16 B chunk l,
     stored at chunk l ^ (row % 16) of the row (``ring_frag`` then reads the 16 rows of
-    a chunk from 16 bank groups)."""
+    a chunk from 16 bank groups). A narrower K range (CHUNKS < WAVE): RPI rows an
+    instruction, lane l chunk l % CHUNKS of row l / CHUNKS, stored at chunk
+    (l % CHUNKS) ^ (row % CHUNKS)."""
     lane = c["lane"]
     w = fx.Int64(c["args"]["w"])
-    for j in range_constexpr(ROWS):
-        g = w + fx.Int64(((row0 + j) * HIDDEN + k0) * 2) + fx.Int64(lane * 16)
-        async_copy16(g, buf + j * ROW_BYTES + (lane ^ j) * 16, CM_NT)
+    if const_expr(CHUNKS == WAVE):
+        for j in range_constexpr(ROWS):
+            g = w + fx.Int64(((row0 + j) * HIDDEN + k0) * 2) + fx.Int64(lane * 16)
+            async_copy16(g, buf + j * ROW_BYTES + (lane ^ j) * 16, CM_NT)
+        return
+    ch = lane % CHUNKS
+    for i in range_constexpr(COPIES):
+        j = i * RPI + lane // CHUNKS
+        g = w + fx.Int64(((row0 + j) * HIDDEN + k0) * 2) + fx.Int64(ch * 16)
+        async_copy16(g, buf + j * ROW_BYTES + (ch ^ (j % CHUNKS)) * 16, CM_NT)
 
 
 def ring_frag(c, buf, kc):
@@ -205,8 +220,9 @@ def ring_frag(c, buf, kc):
     lane = c["lane"]
     rr = lane % 16
     h = lane // 16
-    a = lds_load16(buf + rr * ROW_BYTES + (((kc * 4 + h) ^ rr) * 16))
-    b = lds_load16(buf + rr * ROW_BYTES + (((kc * 4 + 2 + h) ^ rr) * 16))
+    sw = rr if CHUNKS >= ROWS else rr % CHUNKS  # ``ring_copy``'s swizzle of row rr
+    a = lds_load16(buf + rr * ROW_BYTES + (((kc * 4 + h) ^ sw) * 16))
+    b = lds_load16(buf + rr * ROW_BYTES + (((kc * 4 + 2 + h) ^ sw) * 16))
     return fx.Vector.from_elements(
         [a[i] for i in range(4)] + [b[i] for i in range(4)], fx.Int32
     )
@@ -219,7 +235,7 @@ PF_K1 = os.environ.get("SGLANG_AMD_MONO_PF_K1", "0") == "1"
 TILE_LINES = (
     ROWS * ROW_BYTES // PF_LINE
 )  # a wave's GL2 lines of a tile: ROW_BYTES of each of its ROWS rows
-assert ROW_BYTES % PF_LINE == 0 and TILE_LINES % WAVE == 0
+assert not PF_K1 or (ROW_BYTES % PF_LINE == 0 and TILE_LINES % WAVE == 0)
 
 
 @flyc.jit
@@ -249,6 +265,29 @@ def ring_issue(c, kpart, row0s, tiles):
     mine = lds_addr(c["red"]) + c["wave"] * WAVE_BYTES
     for it in tiles:
         ring_copy(c, mine + (it % RING) * TILE_BYTES, row0s[it], k0)
+
+
+def ring_group(S: int) -> int:
+    """Row tiles a ring pass holds accumulators of at ``S`` tokens: the waves' sums of the pass fit the wave's
+    LDS (its ring), at most 16 accumulators a lane (128 VGPRs). G_TILES of 9 (256 CUs) at 32 or 64 tokens
+    take two or three passes."""
+    tiles = token_tiles(S)
+    return max(1, min(WAVE_BYTES // (tiles * WAVE * ACC * 4), 16 // tiles))
+
+
+def ring_first(S: int, n: int) -> int:
+    """Tiles whose copies go out ahead of a ring over ``n`` tiles (its first pass's)."""
+    return min(RING, n, ring_group(S))
+
+
+def stage_gemv_rings(c, kpart, row0s, cnt, issued: int = 0):
+    """``stage_gemv_ring`` over ``row0s`` in passes of ``ring_group`` tiles (``issued``: the first pass's tiles
+    already in flight); a pass reuses the LDS once every wave is done with the last one's sums."""
+    m = ring_group(c["S"])
+    for g0 in range(0, len(row0s), m):
+        if const_expr(g0 > 0):
+            lds_barrier()
+        stage_gemv_ring(c, kpart, row0s[g0 : g0 + m], cnt - g0, issued if g0 == 0 else 0)
 
 
 @flyc.jit
@@ -285,7 +324,7 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
         [fx.Vector.filled(ACC, 0.0, fx.Float32) for _ in range(tiles)] for _ in range(n)
     ]
     for it in range_constexpr(n):
-        wait_lds_dma((min(n, RING + it) - it - 1) * ROWS)
+        wait_lds_dma((min(n, RING + it) - it - 1) * COPIES)
         buf = mine + (it % RING) * TILE_BYTES
         for kc in range_constexpr(K_STEPS):
             f = ring_frag(c, buf, kc).bitcast(fx.BFloat16)
@@ -344,10 +383,10 @@ def stage_gemv(c, rg, kpart, first=None):
     """GEMV task: K part ``kpart`` of row group ``rg`` (G_TILES WMMA tiles), through the
     per-wave LDS ring (``stage_gemv_ring``); with ``first`` (weights already in
     registers) or deferred norms, ``stage_gemv_regs``."""
-    if const_expr(first is not None or c.get("defer", False)):
+    if const_expr(first is not None or c.get("defer", False) or not RING_OK):
         stage_gemv_regs(c, rg, kpart, first)
         return
-    stage_gemv_ring(
+    stage_gemv_rings(
         c, kpart, [rg * G_ROWS + it * ROWS for it in range(G_TILES)], G_TILES
     )
 
@@ -829,13 +868,12 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         lo, cnt = spread_tiles(c, bid)
         rows = spread_rows(lo, cnt, spread_max_tiles(c["late"]))
         # the first tiles' copies go out before the wait (a CTA without tiles issues none)
+        nf = ring_first(S, len(rows))
         if cnt > 0:
-            ring_issue(c, bid % K_PARTS, rows, range(min(RING, len(rows))))
+            ring_issue(c, bid % K_PARTS, rows, range(nf))
             if const_expr(PF_K1):
                 # the later tiles into GL2 meanwhile (a slot past ``cnt`` holds row 0: a valid line)
-                ring_prefetch(
-                    c, bid % K_PARTS, lo, cnt, range(min(RING, len(rows)), len(rows))
-                )
+                ring_prefetch(c, bid % K_PARTS, lo, cnt, range(nf, len(rows)))
         poll_flags(c, [(x_flag, 0, S, FLAG_STRIDE)])
     stamp(c, 1)  # x arrived (a merged launch) / entry
     if const_expr(x_flag is not None and defer):
@@ -848,13 +886,13 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         if cnt > 0:
             if const_expr(2 <= S <= 4 and len(rows) == G_TILES + 1):
                 if cnt == G_TILES:
-                    stage_gemv_ring(
-                        c, bid % K_PARTS, rows[:G_TILES], G_TILES, min(RING, G_TILES)
+                    stage_gemv_rings(
+                        c, bid % K_PARTS, rows[:G_TILES], G_TILES, ring_first(S, G_TILES)
                     )
                 else:
-                    stage_gemv_ring(c, bid % K_PARTS, rows, cnt, min(RING, len(rows)))
+                    stage_gemv_rings(c, bid % K_PARTS, rows, cnt, nf)
             else:
-                stage_gemv_ring(c, bid % K_PARTS, rows, cnt, min(RING, len(rows)))
+                stage_gemv_rings(c, bid % K_PARTS, rows, cnt, nf)
     else:
         stage_gemv(c, bid // K_PARTS, bid % K_PARTS, first)
     if const_expr(SECOND_TASKS > 0):

@@ -1,26 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The shapes the Muse Spark gfx1250 kernels are built for: one rank at TP8 / EP8."""
+"""The shapes the Muse Spark gfx1250 kernels are built for: one rank at TP ``TP`` / EP ``TP``."""
 
 import os
 
+from sgl_amd_mono.muse_spark import TP  # noqa: E402  the TP size (attention TP, expert EP): 8, or 4 (4 MI455X, SPX)
+
+assert TP in (4, 8), TP
 HIDDEN = 8192
 HEAD_DIM = 64
-LOCAL_Q_HEADS = 16  # 128 / TP8
-LOCAL_KV_HEADS = 2  # 16 / TP8
-Q_K = LOCAL_Q_HEADS * HEAD_DIM  # 1024: the q, o_gate and attention-output widths
-KV_K = LOCAL_KV_HEADS * HEAD_DIM  # 128
+LOCAL_Q_HEADS = 128 // TP  # 16 at TP8, 32 at TP4
+LOCAL_KV_HEADS = 16 // TP  # 2 at TP8, 4 at TP4
+Q_K = LOCAL_Q_HEADS * HEAD_DIM  # the q, o_gate and attention-output widths: 1024 at TP8, 2048 at TP4
+KV_K = LOCAL_KV_HEADS * HEAD_DIM  # 128 at TP8, 256 at TP4
 # the fused projection's rows: q | k | v | gate (QKVOGateParallelLinear's order)
 Q_OFF = 0
 K_OFF = Q_K
 V_OFF = K_OFF + KV_K
-G_OFF = V_OFF + KV_K  # 1280
+G_OFF = V_OFF + KV_K  # 1280 at TP8, 2560 at TP4
 HEAD_ROWS = G_OFF  # the rows the head tasks finish: q | k | v
-QKVG_ROWS = G_OFF + Q_K  # 2304: q | k | v | o_gate rows of the fused projection
+QKVG_ROWS = G_OFF + Q_K  # q | k | v | o_gate rows of the fused projection: 2304 at TP8, 4608 at TP4
 EXPERTS = 256
-LOCAL_EXPERTS = 32  # 256 / EP8
+LOCAL_EXPERTS = EXPERTS // TP  # whole experts a rank (EP = TP): 32 at EP8, 64 at EP4
 TOP_K = 8
 MOE_HIDDEN = 4096  # the pooled width between the pooler and the unpooler
-INTER = 4096  # an expert's intermediate width (whole: EP8 keeps expert TP at 1)
+INTER = 4096  # an expert's intermediate width (whole: EP keeps expert TP at 1)
 MXFP4_GROUP = 32
 WINDOW = 2047  # a sliding layer attends to sliding_window - 1 keys
 PAGE = 16

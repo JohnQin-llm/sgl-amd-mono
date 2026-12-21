@@ -9,6 +9,8 @@ routing, the rank agreement, the graph coverage and the DFlash aux capture are
 exercised with outputs identical to the normal path before a kernel exists.
 """
 
+import os
+
 # Muse Spark's text config the kernels build in (config.json, text_config)
 HF_CONFIG = dict(
     hidden_size=8192,
@@ -29,5 +31,6 @@ HF_CONFIG = dict(
     qk_scale_factor=5.4730064863875,
     sliding_window=2048,
 )
-TP = 8  # attention TP and expert EP: the ROCm fast paths are TP8 / EP8-shaped
+# attention TP and expert EP (SGLANG_AMD_MONO_MUSE_TP, default 8; the launcher sets it from the server's tp_size)
+TP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_TP", "8"))
 DRAFT_TOKENS = 8  # DFlash2 verifies 8 rows a request; the widths are its multiples

@@ -302,13 +302,30 @@ def _k1_next_args(L, B):
     )  # fmt: skip
 
 
+def _xq():
+    """The ring build (SGLANG_AMD_MONO_K3_WAVE=2, the server's) reads K2's MX FP8 blocks: K2 and K3 the
+    ``xq_pre`` builds there."""
+    from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import K3_WAVE
+
+    return K3_WAVE == 2
+
+
+def _k3_x(B):
+    """K3's expert input: K2's bf16 xn, or (``_xq``) its MX FP8 blocks in K2's scratch."""
+    if not _xq():
+        return B.xin.data_ptr()
+    from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import k2_scratch_layout
+
+    return B.scratch_k2.data_ptr() + k2_scratch_layout()["k2_xinq"][0]
+
+
 def run_split(K, L, B, epoch, stream):
     """The four launches: the attention, K2, K3 of the layer, the next layer's K1."""
     k1, ka, k2, k3 = K["k1"], K["ka"], K["k2"], K["k3"]
     ka(*_attn_args(L, B), epoch.data_ptr(), LAYER, stream=stream)
     k2(B.o.data_ptr(), *_k2_args(L, B), B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, stream=stream)  # fmt: skip
     a3 = _k3_args(L, B)
-    k3(B.xin.data_ptr(), B.ids.data_ptr(), B.scores.data_ptr(), a3[0], *a3[1:5], a3[5], B.res.data_ptr(), *a3[6:],
+    k3(_k3_x(B), B.ids.data_ptr(), B.scores.data_ptr(), a3[0], *a3[1:5], a3[5], B.res.data_ptr(), *a3[6:],
        B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, 0, stream=stream)  # fmt: skip
     _k1(
         k1,
@@ -347,8 +364,8 @@ def _kernels(S, ql, defer=False):
     return {
         "k1": build_k1(K1Build(tokens=S)),
         "ka": build_kattn(KAttnBuild(tokens=S, q_len=ql)),
-        "k2": build_k2(K2Build(tokens=S, npes=1, fp8_pool=FP8_DENSE)),
-        "k3": build_k3(K3Build(tokens=S, npes=1, fp8_unpool=FP8_DENSE)),
+        "k2": build_k2(K2Build(tokens=S, npes=1, fp8_pool=FP8_DENSE, xq_pre=_xq())),
+        "k3": build_k3(K3Build(tokens=S, npes=1, fp8_unpool=FP8_DENSE, xq_pre=_xq())),
         "layer": build_layer(
             LayerBuild(
                 tokens=S,
@@ -566,7 +583,7 @@ def main():
 
             def k3():
                 a3 = _k3_args(L, B)
-                K["k3"](B.xin.data_ptr(), B.ids.data_ptr(), B.scores.data_ptr(), a3[0], *a3[1:5], a3[5], B.res.data_ptr(), *a3[6:],
+                K["k3"](_k3_x(B), B.ids.data_ptr(), B.scores.data_ptr(), a3[0], *a3[1:5], a3[5], B.res.data_ptr(), *a3[6:],
                         B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, 0, stream=cur()); epoch[0] += 1  # fmt: skip
 
             def split():
