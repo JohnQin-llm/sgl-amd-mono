@@ -104,14 +104,17 @@ adds.
 
 Stock is stock SGLang from the same image, run on the same harness and node. The stock c=8 run used MRR 2.
 
-| Point | Window | P90 tok/s/user | vs stock | Throughput / chip (output only) | vs stock |
-| --- | --- | --- | --- | --- | --- |
-| c=1 | 302 s, 35 req | 582.5 | 1.38x (421.4) | 10,553 (25.2) | 1.04x (10,118) |
-| c=8 | 900 s, 339 req | 607.1 | 1.52x (399.5) | 10,897 (87.4) | 1.02x (10,671) |
-| c=32 | 928 s, 1278 req | 276.4 | 1.05x (263.0) | 33,397 (276.7) | 1.01x (33,163) |
+| Point | Scenario | Window | P90 tok/s/user | vs stock | Throughput / chip (output only) | vs stock |
+| --- | --- | --- | --- | --- | --- | --- |
+| c=1 | mvp | 302 s, 35 req | 582.5 | 1.38x (421.4) | 10,553 (25.2) | 1.04x (10,118) |
+| c=8 | mvp | 900 s, 339 req | 607.1 | 1.52x (399.5) | 10,897 (87.4) | 1.02x (10,671) |
+| c=8 | agentx (official) | 900 s | 614.9 | - | 11,402 | - |
+| c=32 | mvp | 928 s, 1278 req | 276.4 | 1.05x (263.0) | 33,397 (276.7) | 1.01x (33,163) |
 
-These runs used the harness's earlier `inferencex-agentx-mvp` scenario. `agentx.sh` now uses the official `agentx`
-scenario. Short windows read differently from the full hour.
+- **mvp** is the harness's earlier `inferencex-agentx-mvp` scenario.
+- **agentx (official)** is the scenario `agentx.sh` runs: trajectory start 25-75%, 10 warm-up requests a lane, with
+  the c=8 launch (MRR 1). No stock run exists on that scenario yet, so its ratio columns are empty.
+- Short windows read differently from the full hour.
 
 ## Numerics
 
@@ -170,7 +173,10 @@ TP8 keeps the upstream defaults.
 The SGLang knobs and their served values are in `env/c1_c8.env` and `env/c32.env`, and in the SGLang branch's
 `amd/mi455x/tp4-serving/README.md`. The branch also carries opt-in SGLang knobs that were not served:
 
-- `SGLANG_MUSE_NO_DEAD_EVENTS` and `SGLANG_MUSE_PREP_TRIM`: eager-section trims still being gated.
+- `SGLANG_MUSE_NO_DEAD_EVENTS`: drops GPU event records nothing waits on (bitwise). It was not set in the measured
+  runs.
+- `SGLANG_MUSE_PREP_TRIM`: not recommended; leave it off. It gave no measurable gain, and it is suspected of
+  changing greedy tokens. The code stays in the branch, off by default.
 - `SGLANG_MUSE_FP8_JOINT_GFX1250`.
 - `SGLANG_MUSE_SHARDED_PROJ_EXACT=1`: the bitwise sharded pooler, for tests.
 - `SGLANG_MUSE_OPLOG`: debug.
