@@ -17,8 +17,8 @@ from sgl_amd_mono.common.ops import peer_bases
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
-from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
-from sgl_amd_mono.muse_spark.gfx1250.device import step_tag
+from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS, TP
+from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, PEER_GAP, step_tag
 from sgl_amd_mono.muse_spark.gfx1250.layout import scratch_bytes
 from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
 
@@ -49,6 +49,15 @@ class K3Build(msgspec.Struct, frozen=True):
     xq_pre: bool = False  # the expert input's MXFP4 blocks come from K2 (``xinq`` arg), staged once for every token
     ug_dyn: bool = False  # the ug items past each CTA's first from a launch-wide queue (``k3_ugq``; merged + xq_pre)
     bf16_exp: bool = False  # bf16 experts in place (layers 0 and 61: w13 [E, 2I, H], w2 [E, H, I] bf16)
+    tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
+    k3_wave: int = ffn.K3_WAVE  # SGLANG_AMD_MONO_K3_WAVE (the item form: 2 served): read at import, so in the key
+    k3_sent: int = ffn.K3_SENT  # SGLANG_AMD_MONO_K3_SENT (sentinel-word hand-offs): read at import, so in the key
+    peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
+    dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
+    # ring-buddy experts (TP4): rank r - 1's w13 / s13 / w2 / s2 copies, their addresses in the ``k3_budtab``
+    # scratch table (written by the host, a row a layer). Opt-in: the runner passes ``ffn.K3_BUDDY_ENV``
+    # (SGLANG_AMD_MONO_MUSE_K3_BUDDY, its switch for the copies) to every K3 / layer build, with k3_lds's alike
+    buddy: bool = False
 
 
 def k3_context(
@@ -71,8 +80,11 @@ def k3_context(
     assert not (ffn.UNP_FULL and key.defer_k1), (
         "UNP_FULL: the deferred K1 polls the peers' unp region"
     )
+    assert not (ffn.K3_SENT & 2 and key.defer_k1), (
+        "K3_SENT unp: a sentinel word has one reader (the bnd), the deferred K1 reads the rows too"
+    )
     tid = fx.thread_idx.x
-    mb = Mailbox(tag)
+    mb = Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP)
     bases = peer_bases(peers, npes)
     ffn_off, unp_off = sym_layout["ffn"][0], sym_layout["unp"][0]
     c = {
@@ -109,6 +121,21 @@ def k3_context(
         "peer_ffn": [preg(base, ffn_off, "ffn") for base in bases],
         "peer_unp": [preg(base, unp_off, "unp") for base in bases],
         "own_fred": preg(sym, sym_layout["fred"][0], "fred"),
+        **({"fbs": preg(sym, sym_layout["fbs"][0], "fbs")} if "fbs" in sym_layout else {}),
+        "mb": mb,
+        **(
+            {
+                f"{p}{r}_s": (
+                    preg(sym, sym_layout[f"{r}_s"][0], f"{r}_s")
+                    if p == "own_"
+                    else [preg(base, sym_layout[f"{r}_s"][0], f"{r}_s") for base in bases]
+                )
+                for p in ("own_", "peer_")
+                for r in ("ffn", "unp")
+            }
+            if "ffn_s" in sym_layout
+            else {}
+        ),
         "peer_fred": [preg(base, sym_layout["fred"][0], "fred") for base in bases],
         "tpx": key.tpx,
         "defer_k1": key.defer_k1,
@@ -116,6 +143,7 @@ def k3_context(
         "ug_dyn": key.ug_dyn,
         "bf16_exp": key.bf16_exp,
         "start_of": lds.start_of.ptr,
+        "buddy": getattr(key, "buddy", False),
     }
     for region, (off, _) in layout.items():
         c[region[3:]] = sreg(scratch, off, region)  # "k3_mid" -> c["mid"]
@@ -137,12 +165,18 @@ def build_k3(key: K3Build):
     last-layer rule, when the build did not compile it in)."""
     S, npes = key.tokens, key.npes
     assert 1 <= S <= MAX_TOKENS and 1 <= npes <= WAVES, (S, npes)
+    assert not key.buddy or TP == 4, key
     # gfx1250: the experts as SGLang holds them there (aiter's A8W4 layout); the
     # gfx950 TP-expert slices, FP8 unpooler copies and ug queue are not built
     if key.tpx or key.fp8_unpool or key.ug_dyn:
         raise NotImplementedError(f"gfx1250 K3: {key} (tpx / fp8_unpool / ug_dyn)")
+    assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
+    assert key.k3_wave == ffn.K3_WAVE and key.peer_gap == PEER_GAP and key.dev_gap == DEV_GAP, (
+        key, ffn.K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip
+    assert key.k3_sent == ffn.K3_SENT, (key, ffn.K3_SENT)
     name = kernel_symbol(
         "muse_spark_k3",
+        **({"tp": key.tp} if key.tp != 8 else {}),
         s=S,
         w=npes,
         l=int(key.last),
@@ -154,13 +188,14 @@ def build_k3(key: K3Build):
         xq=int(key.xq_pre),
         u=int(key.ug_dyn),
         **({"bf": 1} if key.bf16_exp else {}),
+        **({"bud": 1} if key.buddy else {}),
     )
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     layout = ffn.k3_scratch_layout()
     sym_layout = ffn.k3_sym_layout(npes)
     sym_bytes = scratch_bytes(sym_layout)
-    Lds = ffn.k3_lds(S, bf16_exp=key.bf16_exp)
+    Lds = ffn.k3_lds(S, bf16_exp=key.bf16_exp, buddy=key.buddy)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k3(

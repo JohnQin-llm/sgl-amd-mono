@@ -28,7 +28,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
-EXPERT_ROWS = 8  # the test's expert table: a prefix of the rank's 32; picks past it are other ranks'
+EXPERT_ROWS = 8  # the test's expert table: a prefix of the rank's 32 (TP8) / 64 (TP4); picks past it are other ranks'
 LOCAL_START = 64
 LAYER = 7
 
@@ -317,13 +317,18 @@ def _needs_xq(xq):
         (12, 20),
         (12, 24),
         (12, 25),
+        (8, 33),  # past 32 local experts (TP4: 64 a rank)
+        (16, 40),
+        (16, 64),
     ],
 )
 def test_k3_many_experts_a_rank(rows, experts):
     """Rows whose picks cover ``experts`` experts of this rank, a few columns each: more tiles than one round of
     items takes (12 with every wave of the grid on one), so a wave runs two or three items."""
-    from sgl_amd_mono.muse_spark.gfx1250.config import TOP_K
+    from sgl_amd_mono.muse_spark.gfx1250.config import LOCAL_EXPERTS, TOP_K
 
+    if experts > LOCAL_EXPERTS:
+        pytest.skip(f"{experts} experts: past the rank's {LOCAL_EXPERTS}")
     dev = torch.device("cuda")
     ids = torch.tensor(
         [[(t * TOP_K + j) % experts for j in range(TOP_K)] for t in range(rows)],
@@ -412,12 +417,13 @@ def _check_k3(k, rows, last, xq):
 
 
 @pytest.mark.parametrize("rows", [8, 16])
-def test_k3_compiles_at_tp8(rows):
+def test_k3_compiles_at_the_tp_size(rows):
     from sgl_amd_mono.muse_spark.gfx1250.build_k3 import K3Build, build_k3
+    from sgl_amd_mono.muse_spark.gfx1250.config import TP
     from sgl_amd_mono.muse_spark.gfx1250.runner import compile_only
     from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import K3_WAVE
 
-    compile_only(build_k3(K3Build(tokens=rows, npes=8, xq_pre=K3_WAVE == 2)))
+    compile_only(build_k3(K3Build(tokens=rows, npes=TP, xq_pre=K3_WAVE == 2)))
 
 
 def test_a_fault_site_compiles():
