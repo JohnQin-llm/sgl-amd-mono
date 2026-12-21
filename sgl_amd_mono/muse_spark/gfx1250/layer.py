@@ -17,9 +17,11 @@ from sgl_amd_mono.common.ops import CM_DEV, KernArgs
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
-from sgl_amd_mono.muse_spark.gfx1250.config import LAYER_SLOTS, MAX_TOKENS
+from sgl_amd_mono.muse_spark.gfx1250.config import LAYER_SLOTS, MAX_TOKENS, TP
 from sgl_amd_mono.muse_spark.gfx1250.device import (
+    DEV_GAP,
     FLAG_STRIDE,
+    PEER_GAP,
     acquire_loads,
     global_atomic,
     poll_flags,
@@ -34,6 +36,7 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     scratch_bytes,
 )
 from sgl_amd_mono.muse_spark.gfx1250.stages import attention, pre_attn
+from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import K3_WAVE
 
 BRIDGE = compat.install()  # FlyDSL 0.3.2: the upstream helpers the image lacks
 SOURCES = kernel_sources(__name__)
@@ -55,6 +58,8 @@ class K1Build(msgspec.Struct, frozen=True):
         0  # the sliding layers' (SWA) KV pool rows when it is head-major (0: NHD)
     )
     kv5d: bool = False  # bf16 KV in SGLang's vectorized_5d layout, 64-key pages (else fp8 NHD, 16-key pages)
+    tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
+    dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
 
 
 def k1_context(
@@ -71,7 +76,7 @@ def k1_context(
     ``merged``: x comes from this launch's earlier stages (device-scope loads)."""
     s = key.tokens
     tid = fx.thread_idx.x
-    mb = Mailbox(tag)
+    mb = Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP)
     c = {
         "S": s,
         "tid": tid,
@@ -101,8 +106,10 @@ def build_k1(key: K1Build):
     """``@flyc.jit`` launcher of K1 for a step of ``key.tokens`` rows."""
     tokens = key.tokens
     assert 1 <= tokens <= MAX_TOKENS
+    assert key.tp == TP and key.dev_gap == DEV_GAP, (key, TP, DEV_GAP)  # shapes from config.TP
     name = kernel_symbol(
         "muse_spark_k1",
+        **({"tp": key.tp} if key.tp != 8 else {}),
         s=tokens,
         f=key.fault_site,
         t=int(key.trace),
@@ -186,6 +193,14 @@ def build_k1(key: K1Build):
     return launch
 
 
+# K-attn's chunk-loop variant bits for builds that don't set ``KAttnBuild.lv`` (the merged layers' too): read at
+# import, so in the build key. Default 196671 at TP4: 63 (pk8 upcast, the scale in the exponent's FMA, the tree row
+# sum, one key bound a tile, key-major copies, Q by async copy), 65536 (tagged partials: sliding builds only,
+# other builds ignore it) and 131072 (TH = NT on the fp8 KV copies: a long full layer's KV sweep leaves the stages
+# after it more of L2 / the memory-side cache); 0 (the reference loop) at TP8, its ISA unchanged
+ATTN_LV = int(os.environ.get("SGLANG_AMD_MONO_ATTN_LV", "196671" if TP == 4 else "0"))
+
+
 class KAttnBuild(msgspec.Struct, frozen=True):
     """A K-attn build: the step's row count and rows a request, the row tiles a
     task shares its K / V loads over (clamped to the row tiles of ``q_len``; four
@@ -204,6 +219,16 @@ class KAttnBuild(msgspec.Struct, frozen=True):
     swa_rows: int = 0  # the sliding layers' (SWA) KV pool rows when head-major (0: NHD)
     kv5d: bool = False  # bf16 KV in SGLang's vectorized_5d layout, 64-key pages (else fp8 NHD, 16-key pages)
     plan_in: bool = False  # the step's partition plan comes from the plan launch (``build_attn_plan``)
+    tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
+    dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
+    lv: int = ATTN_LV  # the chunk loop's variant bits (attention.run_kattn's LV; SGLANG_AMD_MONO_ATTN_LV)
+    rd: int = 0  # the K / V ring's depth (0: layout.ATTN_RING_DEPTH)
+    rg: int = 0  # 2: the row-group build (attention.run_kattn's RG2: a task every row tile, the KV copied once a head)
+    # a merged launch's o hand-off to K2 (K2Build.og_tag drives both): the merge also writes its og words as tagged
+    # pairs into K2's k2_og region and raises its o flag as a hint (no release); K2 polls the pairs
+    og_tag: bool = False
+    msplit: int = 1  # merge jobs a row tile (1, 2, 4: each takes 16 / msplit rows; K2 polls msplit o flags a tile)
+    orep: int = 1  # a merged launch's o flags in orep copies (K2's CTA b polls copy b % orep; k2_oflag holds orep x)
 
 
 def _attn_views(lds):
@@ -214,11 +239,12 @@ def _attn_views(lds):
 
 
 def kattn_context(
-    key: KAttnBuild, lds, args: dict, scratch, tag, layout: dict, layer=None
+    key: KAttnBuild, lds, args: dict, scratch, tag, layout: dict, layer=None, q_dev=False
 ) -> dict:
-    """K-attn's context: LDS views, the mailbox, the scratch region and arguments."""
+    """K-attn's context: LDS views, the mailbox, the scratch region and arguments. ``q_dev``: q is written
+    earlier in this launch (the layer loop), so device-scope loads; else an earlier launch wrote it."""
     tid = fx.thread_idx.x
-    mb = Mailbox(tag)
+    mb = Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP)
     c = {
         "S": key.tokens,
         "QL": key.q_len,
@@ -238,6 +264,14 @@ def kattn_context(
         "swa_rows": key.swa_rows,
         "kv5d": key.kv5d,
         "plan_in": key.plan_in,
+        "q_dev": q_dev,
+        "LV": key.lv,
+        "RD": key.rd,
+        "RG": key.rg,
+        "OG_TAG": key.og_tag,
+        "MSPLIT": key.msplit,
+        "OREP": key.orep,
+        "put_words": mb.put_words,
     }
     for region in (
         "attn_part",
@@ -260,8 +294,10 @@ def build_kattn(key: KAttnBuild):
     row_tiles = (attn_rows(QL) + 15) // 16
     NT = min(NT, row_tiles)
     assert row_tiles % NT == 0, (row_tiles, NT)
+    assert key.tp == TP and key.dev_gap == DEV_GAP, (key, TP, DEV_GAP)  # shapes from config.TP
     name = kernel_symbol(
         "muse_spark_kattn",
+        **({"tp": key.tp} if key.tp != 8 else {}),
         s=S,
         q=QL,
         n=NT,
@@ -272,11 +308,17 @@ def build_kattn(key: KAttnBuild):
         **({"hs": key.swa_rows} if key.swa_rows else {}),
         **({"kv": 5} if key.kv5d else {}),
         **({"pl": 1} if key.plan_in else {}),
+        **({"lv": key.lv} if key.lv else {}),
+        **({"rd": key.rd} if key.rd else {}),
+        **({"rg": key.rg} if key.rg else {}),
+        **({"ogt": 1} if key.og_tag else {}),
+        **({"ms": key.msplit} if key.msplit != 1 else {}),
+        **({"or": key.orep} if key.orep != 1 else {}),
     )
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     layout = kattn_scratch_layout(S, QL)
-    Loop, Tree = attention.kattn_lds(NT, key.kv5d)
+    Loop, Tree = attention.kattn_lds(NT, key.kv5d, key.rd, key.rg)
 
     @fx.union
     class Lds:
@@ -352,6 +394,7 @@ class PlanBuild(msgspec.Struct, frozen=True):
     tokens: int
     q_len: int = 8
     nt: int = 2
+    tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
 
 
 def build_attn_plan(key: PlanBuild):
@@ -362,7 +405,10 @@ def build_attn_plan(key: PlanBuild):
     S, QL = key.tokens, key.q_len
     assert QL in (1, 8) and S % QL == 0 and 1 <= S <= MAX_TOKENS
     NT = min(key.nt, (attn_rows(QL) + 15) // 16)
-    name = kernel_symbol("muse_spark_attn_plan", s=S, q=QL, n=NT)
+    assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
+    name = kernel_symbol(
+        "muse_spark_attn_plan",
+        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, n=NT)
     keyed = key_tuple(key, SOURCES)
     off = kattn_scratch_layout(S, QL)["attn_plan"][0]
 
@@ -452,7 +498,7 @@ class LayerBuild(msgspec.Struct, frozen=True):
         False  # K3's ug items from a launch-wide queue (with xq_pre; K3Build.ug_dyn)
     )
     pshard: bool = (
-        False  # the pooler sharded by rows over the ranks (K2Build.pshard; npes == 8)
+        False  # the pooler sharded by rows over the ranks (K2Build.pshard; npes 4 or 8)
     )
     kshard: bool = False  # the K-sharded boundary (K2Build.kshard; with pshard, 8 rows at npes == 8)
     kind: str = (
@@ -464,6 +510,21 @@ class LayerBuild(msgspec.Struct, frozen=True):
     pf: bool = False  # before the next K1, warm each XCD's L2 with the next layer's kernel code (code_prefetch)
     plan_in: bool = False  # the attention's partition plan comes from the plan launch (KAttnBuild.plan_in)
     bf16_exp: bool = False  # bf16 experts in place (layers 0 and 61: K3Build.bf16_exp)
+    buddy: bool = False  # ring-buddy experts (K3Build.buddy; the runner passes ffn.K3_BUDDY_ENV): in the key
+    rlocal: int = 0  # every expert's router logits on every rank (K2Build.rlocal: 16 or 32 router CTAs a K part)
+    rskip: bool = False  # CTAs without a router job skip the router weight loads (K2Build.rskip)
+    rw_early: bool = False  # the router weights loaded before the x wait (K2Build.rw_early)
+    pfirst: bool = False  # the pooler groups before the router job (K2Build.pfirst)
+    # the merge -> K2 o hand-off as tagged og pairs (KAttnBuild and K2Build.og_tag) and merge jobs a row tile
+    # (KAttnBuild and K2Build.msplit): both halves of the launch from these fields
+    og_tag: bool = False
+    msplit: int = 1
+    og_skew: bool = False  # the og rows' LDS token pitch skewed by 16 B (K2Build.og_skew)
+    bfree: bool = False  # (pshard) the boundary CTAs without a router / pooler job (K2Build.bfree)
+    tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
+    k3_wave: int = K3_WAVE  # SGLANG_AMD_MONO_K3_WAVE (K3's item form: 2 served): read at import, so in the key
+    peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
+    dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
 
 
 # The code prefetch's table, past K1's scratch: entry (tokens, layer) = the code (address, bytes) of the kernel the
@@ -539,7 +600,12 @@ def build_layer(key: LayerBuild):
         and QL in (1, 8)
         and 1 <= W <= guard.FLAG_WORDS
     )
-    name = kernel_symbol("muse_spark_layer", s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}))  # fmt: skip
+    assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
+    assert key.k3_wave == K3_WAVE and key.peer_gap == PEER_GAP and key.dev_gap == DEV_GAP, (
+        key, K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip
+    name = kernel_symbol(
+        "muse_spark_layer",
+        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}))  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
     defer = key.defer_k1 and next_k1
@@ -564,10 +630,17 @@ def build_layer(key: LayerBuild):
         swa_rows=key.swa_rows,
         kv5d=key.kv5d,
         plan_in=key.plan_in,
+        og_tag=getattr(key, "og_tag", False),
+        msplit=getattr(key, "msplit", 1),
+        orep=getattr(key, "orep", 1),
+    )
+    # K2's half of the o hand-off polls what only the attention's half writes: both halves or neither
+    assert (getattr(ka_key, "og_tag", False), getattr(ka_key, "msplit", 1)) == (key.og_tag, key.msplit), (
+        "og_tag / msplit: the attention half is not in this build"
     )
     xq = key.xq_pre and S <= 16 and not key.bf16_exp
-    assert not key.pshard or (W == 8 and not key.fp8_dense), (
-        "the sharded pooler: TP 8, bf16"
+    assert not key.pshard or (W in (4, 8) and not key.fp8_dense), (
+        "the sharded pooler: TP 4 or 8, bf16"
     )
     k2_key = K2Build(
         S,
@@ -580,6 +653,14 @@ def build_layer(key: LayerBuild):
         xq,
         key.pshard,
         key.kshard,
+        rlocal=key.rlocal,
+        rskip=key.rskip,
+        rw_early=key.rw_early,
+        pfirst=key.pfirst,
+        og_tag=key.og_tag,
+        msplit=key.msplit,
+        og_skew=key.og_skew,
+        bfree=key.bfree,
     )
     ugd = key.ug_dyn and xq and S >= 16  # (it pays from 16 rows on: more items a CTA)
     k3_key = K3Build(
@@ -595,6 +676,7 @@ def build_layer(key: LayerBuild):
         xq,
         ugd,
         key.bf16_exp,
+        buddy=key.buddy,
     )
     k1_layout, ka_layout = k1_scratch_layout(), kattn_scratch_layout(S, QL)
     k2_layout, k3_layout = k2_scratch_layout(), ffn.k3_scratch_layout()
@@ -605,7 +687,7 @@ def build_layer(key: LayerBuild):
     )
     K2Lds, K3Lds, K1Lds = (
         post_attn.k2_lds(S),
-        ffn.k3_lds(S, bf16_exp=key.bf16_exp),
+        ffn.k3_lds(S, bf16_exp=key.bf16_exp, buddy=key.buddy),
         pre_attn.k1_lds(S),
     )
 
@@ -683,6 +765,7 @@ def build_layer(key: LayerBuild):
             ca = kattn_context(
                 ka_key, lds, a_args, scratch_a, tag, ka_layout, layer=layer
             )
+            ca["og"] = sreg(aa.scratch2, k2_layout["k2_og"][0], "k2_og")
             attention.run_kattn(ca, o_flag=oflag_a)
             # ---- Stage 2: K2 (stage-local KernArgs issued before the barrier so s_loads hide under it)
             a2 = ka(
@@ -751,7 +834,7 @@ def build_layer(key: LayerBuild):
             if const_expr(next_k1):
                 tag1 = tag + 1
                 xflag3 = sreg(a3.scratch1, k1_layout["k1_xflag"][0], "k1_xflag")
-                xput3 = Mailbox(tag1).put
+                xput3 = Mailbox(tag1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).put
                 ffn.run_k3(
                     c3,
                     route_flag=rflag3,
@@ -792,7 +875,7 @@ def build_layer(key: LayerBuild):
                 if const_expr(defer):
                     # the unpooled rows and the scalars are this layer's (K3's tag)
                     c1.update(
-                        d_poll=Mailbox(tag).poll,
+                        d_poll=Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll,
                         d_unp=preg(a1.sym, sy["unp"][0], "unp"),
                         d_nscal=sreg(a1.scratch3, k3_layout["k3_nscal"][0], "k3_nscal"),
                     )
@@ -961,6 +1044,21 @@ class LayerLoopBuild(msgspec.Struct, frozen=True):
     swa_rows: int = 0
     kv5d: bool = False
     plan_in: bool = False
+    buddy: bool = False  # ring-buddy experts (K3Build.buddy; the runner passes ffn.K3_BUDDY_ENV): in the key
+    rlocal: int = 0  # every expert's router logits on every rank (K2Build.rlocal: 16 or 32 router CTAs a K part)
+    rskip: bool = False  # CTAs without a router job skip the router weight loads (K2Build.rskip)
+    rw_early: bool = False  # the router weights loaded before the x wait (K2Build.rw_early)
+    pfirst: bool = False  # the pooler groups before the router job (K2Build.pfirst)
+    # the merge -> K2 o hand-off as tagged og pairs (KAttnBuild and K2Build.og_tag) and merge jobs a row tile
+    # (KAttnBuild and K2Build.msplit): both halves of the launch from these fields
+    og_tag: bool = False
+    msplit: int = 1
+    og_skew: bool = False  # the og rows' LDS token pitch skewed by 16 B (K2Build.og_skew)
+    bfree: bool = False  # (pshard) the boundary CTAs without a router / pooler job (K2Build.bfree)
+    tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
+    k3_wave: int = K3_WAVE  # SGLANG_AMD_MONO_K3_WAVE (K3's item form: 2 served): read at import, so in the key
+    peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
+    dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
 
 
 def build_layer_loop(key: LayerLoopBuild):
@@ -989,8 +1087,12 @@ def build_layer_loop(key: LayerLoopBuild):
         and QL in (1, 8)
         and 1 <= W <= guard.FLAG_WORDS
     )
+    assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
+    assert key.k3_wave == K3_WAVE and key.peer_gap == PEER_GAP and key.dev_gap == DEV_GAP, (
+        key, K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip
     name = kernel_symbol(
         "muse_spark_layers_loop",
+        **({"tp": key.tp} if key.tp != 8 else {}),
         s=S,
         q=QL,
         w=W,
@@ -1007,6 +1109,15 @@ def build_layer_loop(key: LayerLoopBuild):
         **({"hs": key.swa_rows} if key.swa_rows else {}),
         **({"kv": 5} if key.kv5d else {}),
         **({"pl": 1} if key.plan_in else {}),
+        **({"bud": 1} if key.buddy else {}),
+        **({"rl": key.rlocal} if key.rlocal else {}),
+        **({"rs": 1} if key.rskip else {}),
+        **({"re": 1} if key.rw_early else {}),
+        **({"pq": 1} if key.pfirst else {}),
+        **({"ogt": 1} if key.og_tag else {}),
+        **({"ms": key.msplit} if key.msplit != 1 else {}),
+        **({"sk": 1} if key.og_skew else {}),
+        **({"bfr": 1} if key.bfree else {}),
     )
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
@@ -1032,10 +1143,17 @@ def build_layer_loop(key: LayerLoopBuild):
         swa_rows=key.swa_rows,
         kv5d=key.kv5d,
         plan_in=key.plan_in,
+        og_tag=getattr(key, "og_tag", False),
+        msplit=getattr(key, "msplit", 1),
+        orep=getattr(key, "orep", 1),
+    )
+    # K2's half of the o hand-off polls what only the attention's half writes: both halves or neither
+    assert (getattr(ka_key, "og_tag", False), getattr(ka_key, "msplit", 1)) == (key.og_tag, key.msplit), (
+        "og_tag / msplit: the attention half is not in this build"
     )
     xq = key.xq_pre and S <= 16
-    assert not key.pshard or (W == 8 and not key.fp8_dense), (
-        "the sharded pooler: TP 8, bf16"
+    assert not key.pshard or (W in (4, 8) and not key.fp8_dense), (
+        "the sharded pooler: TP 4 or 8, bf16"
     )
     k2_key = K2Build(
         S,
@@ -1048,6 +1166,14 @@ def build_layer_loop(key: LayerLoopBuild):
         xq,
         key.pshard,
         key.kshard,
+        rlocal=key.rlocal,
+        rskip=key.rskip,
+        rw_early=key.rw_early,
+        pfirst=key.pfirst,
+        og_tag=key.og_tag,
+        msplit=key.msplit,
+        og_skew=key.og_skew,
+        bfree=key.bfree,
     )
     ugd = key.ug_dyn and xq and S >= 16
     k3_key = K3Build(
@@ -1063,6 +1189,7 @@ def build_layer_loop(key: LayerLoopBuild):
         xq,
         ugd,
         False,
+        buddy=key.buddy,
     )
     k1_layout, ka_layout = k1_scratch_layout(), kattn_scratch_layout(S, QL)
     k2_layout, k3_layout = k2_scratch_layout(), ffn.k3_scratch_layout()
@@ -1073,7 +1200,7 @@ def build_layer_loop(key: LayerLoopBuild):
     )
     K2Lds, K3Lds, K1Lds = (
         post_attn.k2_lds(S),
-        ffn.k3_lds(S, bf16_exp=False),
+        ffn.k3_lds(S, bf16_exp=False, buddy=key.buddy),
         pre_attn.k1_lds(S),
     )
 
@@ -1214,7 +1341,7 @@ def build_layer_loop(key: LayerLoopBuild):
                         {
                             "tid": _tie_v32(fx.thread_idx.x, li_u)
                             & fx.Int32(THREADS - 1),
-                            "poll": Mailbox(step_tag(a_sy.epoch, li_u)).poll,
+                            "poll": Mailbox(step_tag(a_sy.epoch, li_u), peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll,
                         },
                         [(k1_done_reg, 0, K1_DONE_COUNT, FLAG_STRIDE)],
                         sync=False,
@@ -1276,7 +1403,9 @@ def build_layer_loop(key: LayerLoopBuild):
                     step_tag(aa.epoch, li_u),
                     ka_layout,
                     layer=li_u,
+                    q_dev=True,
                 )
+                ca["og"] = sreg(aa.scratch2, k2_layout["k2_og"][0], "k2_og")
                 _rebind_tb(ca, li_u, uwave=uwave_stage)
                 attention.run_kattn(ca, o_flag=oflag_a)
             # ---- Stage 2: K2 (reloaded before barrier so scalar loads hide under it)
@@ -1353,7 +1482,7 @@ def build_layer_loop(key: LayerLoopBuild):
                 resflag3 = sreg(a3.scratch2, k2_layout["k2_resflag"][0], "k2_resflag")
                 idx3 = sreg(a3.scratch2, k2_layout["k2_idx"][0], "k2_idx")
                 xflag3 = sreg(a3.scratch1, k1_layout["k1_xflag"][0], "k1_xflag")
-                xput3 = Mailbox(tag3 + 1).put
+                xput3 = Mailbox(tag3 + 1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).put
                 ffn.lds_barrier()
                 ffn.run_k3(
                     c3,
@@ -1401,7 +1530,7 @@ def build_layer_loop(key: LayerLoopBuild):
                 c1["late"] = k1_late(S, W)
                 if const_expr(defer):
                     c1.update(
-                        d_poll=Mailbox(tag1 - 1).poll,
+                        d_poll=Mailbox(tag1 - 1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll,
                         d_unp=preg(a1.sym, sy["unp"][0], "unp"),
                         d_nscal=sreg(a1.scratch3, k3_layout["k3_nscal"][0], "k3_nscal"),
                     )

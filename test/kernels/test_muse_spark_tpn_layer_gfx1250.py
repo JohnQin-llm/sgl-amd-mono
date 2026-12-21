@@ -1,0 +1,868 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The Muse Spark layer chain on ``config.TP`` gfx1250 GPUs (a TP / EP group, one process a
+GPU, a gloo group for the peer buffer), every rank its own q / k / v / gate rows and o_proj
+K shard, its KV caches and its EP experts (``local_start`` = rank EXPERTS / TP), the
+router, pooler, unpooler and norms the same on every rank. Two forms:
+- ``layer``: K1 of layer 0, then ``LAYERS`` merged launches (attention, K2, K3 and the next
+  layer's K1);
+- ``loop`` (the runner's default with the layer kernels: SGLANG_AMD_MONO_MUSE_LOOP=1): the plan launch, K1
+  of layer 0, then ONE persistent launch over the ``LAYERS`` layers (``build_layer_loop``, a descriptor a
+  layer, ``plan_in``); ``chain`` checks it against the merged launches bit for bit;
+- ``moe`` (the runner's MoE-half form: SGLang's attention, then K2 and K3): a layer is K2 on
+  that layer's attention output (o, gate: random, the rank's own) and K3 on K2's MX FP8
+  expert input blocks.
+
+Checks, every rank:
+- ``chain``: ``layer``: the merged launches against the four launches of each layer (K-attn,
+  K2, K3, the next K1; each checked against the ops' math by its own test) on the same
+  inputs: the routing equal, every output equal to the attention partition merge's bf16 ulp.
+  ``moe``: two eager steps equal bit for bit, the last layer's K2 blocks equal to K3's own
+  quantization of K2's bf16 expert input (the K3 test's input; K2 and K3 are each checked
+  against the ops' math at TP ranks by ``test_muse_spark_tp8_gfx1250``). Both: the stream,
+  the routing and the next attention input the same bits on every rank.
+- ``graph``: the merged chain captured once and replayed on new inputs (new x, stream,
+  positions) equals an eager run of the same new inputs bit for bit (no stale captured state).
+- ``stress``: the captured chain replayed until ``MUSE_STRESS_CALLS`` layer calls ran
+  (default 100000) with the guard's deadline armed: no wait fails, no NaN, the output of
+  the last replay equals an eager run on the same inputs.
+
+The builds are the server's: K3 is the ``xq_pre`` build (run with SGLANG_AMD_MONO_K3_WAVE=2),
+the pooler row-sharded (MUSE_PSHARD=0: the whole pooler on every rank).
+
+``python test/kernels/test_muse_spark_tpn_layer_gfx1250.py layer|moe chain|graph|stress [rows] [ctx]``
+"""
+
+import hashlib
+import os
+import struct
+import sys
+import time
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from sgl_amd_mono.muse_spark.gfx1250.config import TP  # noqa: E402
+
+NP = int(os.environ.get("MUSE_NPES", TP))  # ranks (MUSE_NPES=1: one GPU, the TP shapes; no peers, the pooler whole)
+LAYERS = int(os.environ.get("MUSE_CHAIN_LAYERS", "3"))  # merged launches a chain (the stress graph repeats it)
+MAX_BLOCKS = 22528  # a page table row: 360448 keys (a 350K full layer)
+POSITIONS = 4096
+THETA = 500000.0
+LAYER0 = 3  # the chain's first layer index (mailbox tags: step * LAYER_SLOTS + layer + 1)
+# the layers' kind: "full" (no window, no RoPE, the general build) or "sliding" (the 2047-key window, RoPE, the
+# sliding layers' own build), as the runner builds them
+KIND = os.environ.get("MUSE_KIND", "full")
+assert KIND in ("full", "sliding"), KIND
+WINDOW_ = 2047 if KIND == "sliding" else 0
+ROPE, USE_SWA = (1, 1) if KIND == "sliding" else (0, 0)
+UG_DYN = os.environ.get("MUSE_UG_DYN", "1") == "1"  # the runner's default
+# MUSE_STRESS_EACH=1: stress checks every replay against an eager pass of the same inputs (exact)
+STRESS_EACH = os.environ.get("MUSE_STRESS_EACH", "0") == "1"
+SENT_O = os.environ.get("MUSE_SENT_O", "0") == "1"  # every build's o all-reduce as sentinel words (sent_o)
+RLOCAL = int(os.environ.get("MUSE_RLOCAL", "0"))  # every build's router on every rank (K2Build.rlocal: 16 or 32)
+# the optional build fields, passed only when set (a tree without the field still builds)
+RSKIP = os.environ.get("MUSE_RSKIP", "0") == "1"  # every build: CTAs without a router job skip its weight loads
+RW_EARLY = os.environ.get("MUSE_RW_EARLY", "0") == "1"  # every build: the router weights loaded before the x wait
+PFIRST = os.environ.get("MUSE_PFIRST", "0") == "1"  # every build: the pooler groups before the router job
+OG_SKEW = os.environ.get("MUSE_OG_SKEW", "0") == "1"  # every build: the og rows' LDS token pitch skewed by 16 B
+BFREE = os.environ.get("MUSE_BFREE", "0") == "1"  # every build: the boundary CTAs without a router / pooler job
+OG_TAG = os.environ.get("MUSE_OG_TAG", "0") == "1"  # merged builds: the merge -> K2 og words as tagged pairs
+MSPLIT = int(os.environ.get("MUSE_MSPLIT", "1"))  # merged builds: merge jobs a row tile (1, 2, 4)
+SO = {**({"sent_o": True} if SENT_O else {}), **({"rlocal": RLOCAL} if RLOCAL else {}), **({"rskip": True} if RSKIP else {}),
+      **({"rw_early": True} if RW_EARLY else {}), **({"pfirst": True} if PFIRST else {}),
+      **({"og_skew": True} if OG_SKEW else {}), **({"bfree": True} if BFREE else {})}  # fmt: skip
+# (merged builds only: K2Build gets these from LayerBuild / LayerLoopBuild)
+SO_L = {**({"og_tag": True} if OG_TAG else {}), **({"msplit": MSPLIT} if MSPLIT != 1 else {})}
+TRACE = os.environ.get("MUSE_TRACE", "0") == "1"  # (bench) the trace builds: every stage's stamps of a middle layer
+
+
+def _epoch(device, deadline_s):
+    from sgl_amd_mono.common import guard
+
+    e = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
+    ticks = guard.deadline_ticks(deadline_s)
+    lo = ticks & 0xFFFFFFFF
+    e[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
+    e[guard.GUARD_DEADLINE + 1] = ticks >> 32
+    return e
+
+
+def _cos_sin(dev):
+    from sgl_amd_mono.muse_spark.gfx1250.config import HEAD_DIM
+
+    inv = 1.0 / (THETA ** (torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / HEAD_DIM))
+    f = torch.arange(POSITIONS, dtype=torch.float32)[:, None] * inv[None, :]
+    return torch.cat([f.cos(), f.sin()], dim=-1).to(dev).contiguous()
+
+
+class LayerW:
+    """One layer's tensors on this rank: the replicated ones from ``seed``, the rank's own from ``seed`` and the
+    rank; the KV caches with every request's keys (``lens``) at random pages."""
+
+    def __init__(self, rank, dev, seed, lens, table, pages, experts_of=None):
+        import test_muse_spark_k3_gfx1250 as T3
+
+        from sgl_amd_mono.muse_spark.gfx1250.config import (
+            EXPERTS,
+            HEAD_DIM,
+            HIDDEN,
+            INTER,
+            LOCAL_EXPERTS,
+            LOCAL_KV_HEADS,
+            MOE_HIDDEN,
+            Q_K,
+            QKVG_ROWS,
+        )
+
+        bf = torch.bfloat16
+        g = torch.Generator(device=dev).manual_seed(seed)  # replicated
+        gr = torch.Generator(device=dev).manual_seed(seed * 1000 + 17 + rank)  # the rank's own
+
+        def rn(*shape, gen=g):
+            return torch.randn(*shape, device=dev, generator=gen)
+
+        def ru(*shape, gen=g):
+            return torch.rand(*shape, device=dev, generator=gen)
+
+        self.w_qkvg = (rn(QKVG_ROWS, HIDDEN, gen=gr) * 0.02).to(bf)
+        self.k_cache = (rn(pages * 16, LOCAL_KV_HEADS, HEAD_DIM, gen=gr) * 2).to(torch.float8_e4m3fn)
+        self.v_cache = rn(pages * 16, LOCAL_KV_HEADS, HEAD_DIM, gen=gr).to(torch.float8_e4m3fn)
+        self.w_o = (rn(HIDDEN, Q_K, gen=gr) * 0.02).to(bf)
+        self.alpha = ru(HIDDEN) * 0.5 + 0.5
+        self.beta = ru(HIDDEN) * 0.5
+        self.pre_w = (1.0 + 0.1 * rn(HIDDEN)).to(bf)
+        self.router = (rn(HIDDEN, EXPERTS) * 0.02).contiguous()
+        self.bias = rn(EXPERTS) * 0.01
+        self.w_pool = (rn(MOE_HIDDEN, HIDDEN) * 0.02).to(bf)
+        pr = MOE_HIDDEN // NP
+        self.pool_rows = self.w_pool[rank * pr : (rank + 1) * pr]  # the sharded pooler: a view of the rank's rows
+        self.xn_w = (1.0 + 0.1 * rn(MOE_HIDDEN)).to(bf)
+        self.local_start = rank * LOCAL_EXPERTS
+        if experts_of is not None:  # (the bench) copies of another layer's experts: their own memory, cold
+            src = experts_of
+            self.w13, self.w2, self.s13, self.s2 = (src.w13.clone(), src.w2.clone(), src.s13.clone(), src.s2.clone())
+        else:
+            w13, s13, _ = T3._fp4_weight(LOCAL_EXPERTS, 2 * INTER, MOE_HIDDEN, dev, gr)
+            w2, s2, _ = T3._fp4_weight(LOCAL_EXPERTS, MOE_HIDDEN, INTER, dev, gr)
+            self.w13, self.w2, self.s13, self.s2 = T3.gfx1250_experts(w13, s13, w2, s2, self.local_start)
+            del w13, s13, w2, s2
+        self.pen_w = (1.0 + 0.1 * rn(MOE_HIDDEN)).to(bf)
+        self.pfw = (1.0 + 0.1 * rn(HIDDEN)).to(bf)
+        self.alpha2 = ru(HIDDEN) * 0.5 + 0.5
+        self.beta2 = ru(HIDDEN) * 0.5
+        self.npw = (1.0 + 0.1 * rn(HIDDEN)).to(bf)
+        self.w_unpool = (rn(HIDDEN, MOE_HIDDEN) * 0.02).to(bf)
+
+
+class Chain:
+    """A step's shared inputs (requests, pages, positions), ``LAYERS + 1`` layers (the last only for the final
+    merged launch's K1), the step buffers and the peer buffer."""
+
+    def __init__(self, rank, dev, S, ql, ctx, seed=7, clone_experts=False):
+        from sgl_amd_mono.common import guard
+        from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.muse_spark.gfx1250.config import (
+            HIDDEN,
+            KV_K,
+            MAX_TOKENS,
+            MOE_HIDDEN,
+            Q_K,
+            SOFTMAX_SCALE,
+            TOP_K,
+        )
+        from sgl_amd_mono.muse_spark.gfx1250.layout import (
+            k1_scratch_layout,
+            kattn_scratch_layout,
+            scratch_bytes,
+        )
+        from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import k3_scratch_layout
+        from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import k2_scratch_layout, sym_bytes, sym_init
+
+        import torch.distributed as dist
+
+        self.S, self.ql, self.dev, self.rank = S, ql, dev, rank
+        bf = torch.bfloat16
+        R = S // ql
+        g = torch.Generator(device=dev).manual_seed(seed)
+        self.lens = [ctx + 997 * r for r in range(R)]
+        pages = sum((n + 15) // 16 for n in self.lens) + 64
+        perm = torch.randperm(pages - 1, device=dev, generator=g) + 1
+        self.table = torch.zeros(R, MAX_BLOCKS, dtype=torch.int32, device=dev)
+        slots, at = [], 0
+        for r, n in enumerate(self.lens):
+            np_ = (n + 15) // 16
+            self.table[r, :np_] = perm[at : at + np_].to(torch.int32)
+            at += np_
+            for j in range(ql):
+                p = n - ql + j
+                slots.append(int(self.table[r, p // 16]) * 16 + p % 16)
+        self.slots = torch.tensor(slots, dtype=torch.int64, device=dev)
+        self.seq_lens = torch.tensor(self.lens, dtype=torch.int32, device=dev)
+        self.prefix = (self.seq_lens - ql).contiguous()
+        self.swa_map = torch.arange(pages * 16, device=dev, dtype=torch.int64)  # (no sliding layer here)
+        self.cos_sin = _cos_sin(dev)
+        self.positions = torch.randint(0, POSITIONS, (S,), device=dev, dtype=torch.int64, generator=g)
+        self.x0 = torch.randn(S, HIDDEN, device=dev, generator=g).to(bf)
+        self.res0 = torch.randn(S, HIDDEN, device=dev, generator=g)
+        self.scale_bits = struct.unpack("i", struct.pack("f", SOFTMAX_SCALE))[0]
+        self.layers = []
+        for li in range(LAYERS + 1):
+            ex = self.layers[0] if (clone_experts and li > 0) else None
+            self.layers.append(LayerW(rank, dev, 100 + li, self.lens, self.table, pages, ex))
+        for li, Lw in enumerate(self.layers):  # the MoE form's attention output, the rank's own
+            ga = torch.Generator(device=dev).manual_seed(5000 + 37 * li + rank)
+            Lw.o_in = torch.randn(S, Q_K, device=dev, generator=ga).to(bf)
+            Lw.g_in = torch.randn(S, Q_K, device=dev, generator=ga).to(bf)
+        nan = float("nan")
+        self.q = torch.full((MAX_TOKENS, Q_K), nan, device=dev, dtype=bf)
+        self.k = torch.full((MAX_TOKENS, KV_K), nan, device=dev, dtype=bf)
+        self.v = torch.full_like(self.k, nan)
+        self.g = torch.full_like(self.q, nan)
+        self.o = torch.full_like(self.q, nan)
+        self.ids = torch.full((MAX_TOKENS, TOP_K), -7, dtype=torch.int32, device=dev)
+        self.scores = torch.full((MAX_TOKENS, TOP_K), nan, device=dev)
+        self.xin = torch.full((MAX_TOKENS, MOE_HIDDEN), nan, device=dev, dtype=bf)
+        self.attn_in = torch.full((MAX_TOKENS, HIDDEN), nan, device=dev, dtype=bf)
+        self.res = torch.zeros(S, HIDDEN, device=dev)
+        self.scratch_k1 = torch.zeros(scratch_bytes(k1_scratch_layout()), dtype=torch.uint8, device=dev)
+        self.scratch_a = torch.zeros(scratch_bytes(kattn_scratch_layout(S, ql)), dtype=torch.uint8, device=dev)
+        self.scratch_k2 = torch.zeros(scratch_bytes(k2_scratch_layout()), dtype=torch.uint8, device=dev)
+        self.scratch_k3 = torch.zeros(scratch_bytes(k3_scratch_layout()), dtype=torch.uint8, device=dev)
+        self.k2_lay = k2_scratch_layout()
+        self.peers = PeerBuffer(sym_bytes(NP) + guard.FLAG_BYTES, dist.group.WORLD, rank, NP, dev)
+        self.peers.bytes.zero_()
+        sym_init(self.peers.bytes, NP)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+    def close(self):
+        self.peers.close()
+
+
+def _kernels(S, ql, pshard, form="layer"):
+    from sgl_amd_mono.muse_spark.gfx1250.build_k2 import K2Build, build_k2
+    from sgl_amd_mono.muse_spark.gfx1250.build_k3 import K3Build, build_k3
+    from sgl_amd_mono.muse_spark.gfx1250.layer import (
+        K1Build,
+        KAttnBuild,
+        LayerBuild,
+        build_k1,
+        build_kattn,
+        build_layer,
+    )
+
+    if form == "moe":
+        return {
+            "k2": build_k2(K2Build(tokens=S, npes=NP, xq_pre=True, pshard=pshard, trace=TRACE, **SO)),
+            "k3": build_k3(K3Build(tokens=S, npes=NP, xq_pre=True, trace=TRACE)),
+        }
+    if form == "loop":
+        from sgl_amd_mono.muse_spark.gfx1250.layer import LayerLoopBuild, PlanBuild, build_attn_plan, build_layer_loop
+
+        return {
+            "k1": build_k1(K1Build(tokens=S)),
+            "plan": build_attn_plan(PlanBuild(tokens=S, q_len=ql)),
+            "layer": build_layer(  # the loop's reference: a merged launch a layer, as the loop builds them
+                LayerBuild(tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN, plan_in=True,
+                           **SO, **SO_L)  # fmt: skip
+            ),
+            "loop": build_layer_loop(
+                LayerLoopBuild(tokens=S, q_len=ql, npes=NP, pshard=pshard, ug_dyn=UG_DYN, plan_in=True, trace=TRACE,
+                               **SO, **SO_L)  # fmt: skip
+            ),
+        }
+    return {
+        "k1": build_k1(K1Build(tokens=S)),
+        "ka": build_kattn(KAttnBuild(tokens=S, q_len=ql)),
+        "k2": build_k2(K2Build(tokens=S, npes=NP, xq_pre=True, pshard=pshard, **SO)),
+        "k3": build_k3(K3Build(tokens=S, npes=NP, xq_pre=True)),
+        "layer": build_layer(
+            LayerBuild(
+                tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN,
+                kind="sliding" if KIND == "sliding" else "", trace=TRACE, **SO, **SO_L,
+            )  # fmt: skip
+        ),
+    }
+
+
+def _k1(K, C, x, Lw, epoch, layer, stream):
+    K["k1"](
+        x.data_ptr(), Lw.w_qkvg.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
+        C.swa_map.data_ptr(), Lw.k_cache.data_ptr(), Lw.v_cache.data_ptr(), C.q.data_ptr(), C.k.data_ptr(),
+        C.v.data_ptr(), C.g.data_ptr(), C.scratch_k1.data_ptr(), epoch.data_ptr(), layer, ROPE, USE_SWA, 1, 1,
+        stream=stream,
+    )  # fmt: skip
+
+
+def _attn_args(C, Lw):
+    return (
+        C.q.data_ptr(), C.o.data_ptr(), Lw.k_cache.data_ptr(), Lw.v_cache.data_ptr(), C.table.data_ptr(),
+        MAX_BLOCKS, C.table.numel() * 4, C.prefix.data_ptr(), 0, C.ql, WINDOW_, 0, C.scale_bits,
+        C.scratch_a.data_ptr(),
+    )  # fmt: skip
+
+
+def _k2_args(C, Lw, pshard, g=None):
+    return (
+        (C.g if g is None else g).data_ptr(), C.res.data_ptr(), Lw.w_o.data_ptr(), Lw.alpha.data_ptr(), Lw.beta.data_ptr(),
+        Lw.pre_w.data_ptr(), Lw.router.data_ptr(), 0, Lw.bias.data_ptr(),
+        (Lw.pool_rows if pshard else Lw.w_pool).data_ptr(), Lw.xn_w.data_ptr(), C.ids.data_ptr(),
+        C.scores.data_ptr(), C.xin.data_ptr(), C.scratch_k2.data_ptr(),
+    )  # fmt: skip
+
+
+def _k3_args(C, Lw):
+    return (
+        Lw.local_start, Lw.w13.data_ptr(), Lw.s13.data_ptr(), Lw.w2.data_ptr(), Lw.s2.data_ptr(),
+        Lw.pen_w.data_ptr(), Lw.pfw.data_ptr(), Lw.alpha2.data_ptr(), Lw.beta2.data_ptr(), Lw.npw.data_ptr(),
+        Lw.w_unpool.data_ptr(), C.attn_in.data_ptr(), C.scratch_k3.data_ptr(),
+    )  # fmt: skip
+
+
+def _k1_next_args(C, Ln):
+    return (
+        Ln.w_qkvg.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
+        C.swa_map.data_ptr(), Ln.k_cache.data_ptr(), Ln.v_cache.data_ptr(), C.k.data_ptr(), C.v.data_ptr(),
+        C.scratch_k1.data_ptr(), ROPE, USE_SWA, 1, 1,
+    )  # fmt: skip
+
+
+def _four(K, C, li, epoch, stream, pshard):
+    """Layer ``li``'s four launches: attention, K2, K3 (standalone: the expert input as K2's MX FP8 blocks),
+    the next layer's K1 on K3's attention input."""
+    Lw, Ln = C.layers[li], C.layers[li + 1]
+    layer = LAYER0 + li
+    pe = (C.peers.local, C.peers.addresses.data_ptr(), C.rank)
+    K["ka"](*_attn_args(C, Lw), epoch.data_ptr(), layer, stream=stream)
+    K["k2"](C.o.data_ptr(), *_k2_args(C, Lw, pshard), *pe, epoch.data_ptr(), layer, stream=stream)
+    xinq = C.scratch_k2.data_ptr() + C.k2_lay["k2_xinq"][0]
+    a3 = _k3_args(C, Lw)
+    K["k3"](xinq, C.ids.data_ptr(), C.scores.data_ptr(), a3[0], *a3[1:5], a3[5], C.res.data_ptr(), *a3[6:],
+            *pe, epoch.data_ptr(), layer, 0, stream=stream)  # fmt: skip
+    _k1(K, C, C.attn_in, Ln, epoch, layer + 1, stream)
+
+
+def _moe(K, C, li, epoch, stream, pshard):
+    """Layer ``li`` in the MoE-half form: K2 on the layer's attention output, K3 on K2's MX FP8 blocks."""
+    Lw = C.layers[li]
+    layer = LAYER0 + li
+    pe = (C.peers.local, C.peers.addresses.data_ptr(), C.rank)
+    K["k2"](Lw.o_in.data_ptr(), *_k2_args(C, Lw, pshard, Lw.g_in), *pe, epoch.data_ptr(), layer, stream=stream)
+    xinq = C.scratch_k2.data_ptr() + C.k2_lay["k2_xinq"][0]
+    a3 = _k3_args(C, Lw)
+    K["k3"](xinq, C.ids.data_ptr(), C.scores.data_ptr(), a3[0], *a3[1:5], a3[5], C.res.data_ptr(), *a3[6:],
+            *pe, epoch.data_ptr(), layer, 0, stream=stream)  # fmt: skip
+
+
+def _merged(K, C, li, epoch, stream, pshard):
+    Lw, Ln = C.layers[li], C.layers[li + 1]
+    K["layer"](
+        *_attn_args(C, Lw), *_k2_args(C, Lw, pshard), *_k3_args(C, Lw), *_k1_next_args(C, Ln),
+        C.peers.local, C.peers.addresses.data_ptr(), C.rank, epoch.data_ptr(), LAYER0 + li, 0, stream=stream,
+    )  # fmt: skip
+
+
+def _desc(C, pshard):
+    """The loop's descriptor table: layer LAYER0 + li's pointers at row LAYER0 + li (rows before: unused)."""
+    if getattr(C, "desc", None) is None:
+        from sgl_amd_mono.muse_spark.gfx1250.layer import pack_layer_desc
+
+        rows = [None] * LAYER0
+        for li in range(LAYERS):
+            Lw, Ln = C.layers[li], C.layers[li + 1]
+            rows.append({
+                "k_cache": Lw.k_cache.data_ptr(), "v_cache": Lw.v_cache.data_ptr(), "page_table": 0,
+                "w_o": Lw.w_o.data_ptr(), "alpha": Lw.alpha.data_ptr(), "beta": Lw.beta.data_ptr(),
+                "pre_w": Lw.pre_w.data_ptr(), "w_router": Lw.router.data_ptr(), "bias": Lw.bias.data_ptr(),
+                "w_pool": (Lw.pool_rows if pshard else Lw.w_pool).data_ptr(), "xn_w": Lw.xn_w.data_ptr(),
+                "w13": Lw.w13.data_ptr(), "s13": Lw.s13.data_ptr(), "w2": Lw.w2.data_ptr(), "s2": Lw.s2.data_ptr(),
+                "pen_w": Lw.pen_w.data_ptr(), "pfw": Lw.pfw.data_ptr(), "alpha2": Lw.alpha2.data_ptr(),
+                "beta2": Lw.beta2.data_ptr(), "npw": Lw.npw.data_ptr(), "w_unpool": Lw.w_unpool.data_ptr(),
+                "w1": Ln.w_qkvg.data_ptr(), "cos_sin1": C.cos_sin.data_ptr(), "k_cache1": Ln.k_cache.data_ptr(),
+                "v_cache1": Ln.v_cache.data_ptr(), "window": WINDOW_, "is_swa": USE_SWA, "scale_bits": C.scale_bits,
+                "last_in": 0, "use_rope1": ROPE, "use_swa1": USE_SWA,
+            })  # fmt: skip
+        C.desc = pack_layer_desc(rows, C.dev)
+    return C.desc
+
+
+def _plan(K, C, stream):
+    """The step's attention plan (the runner's SGLANG_AMD_MONO_MUSE_ATTN_PLAN=1): both kinds' partitions."""
+    from sgl_amd_mono.muse_spark.gfx1250.config import WINDOW
+
+    K["plan"](C.prefix.data_ptr(), 0, C.ql, WINDOW, 0, C.scratch_a.data_ptr(), stream=stream)
+
+
+def _loop(K, C, epoch, stream, pshard):
+    """The step as the runner runs it with the persistent loop: the attention plan, K1 of layer 0, one launch."""
+    desc = _desc(C, pshard)
+    _plan(K, C, stream)
+    _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+    K["loop"](
+        epoch.data_ptr(), desc.data_ptr(), C.q.data_ptr(), C.o.data_ptr(), C.g.data_ptr(), C.prefix.data_ptr(),
+        C.scratch_a.data_ptr(), C.scratch_k1.data_ptr(), C.table.data_ptr(), C.table.data_ptr(), C.peers.local,
+        C.peers.addresses.data_ptr(), C.res.data_ptr(), C.ids.data_ptr(), C.scores.data_ptr(), C.xin.data_ptr(),
+        C.scratch_k2.data_ptr(), C.attn_in.data_ptr(), C.scratch_k3.data_ptr(), C.positions.data_ptr(),
+        C.slots.data_ptr(), C.swa_map.data_ptr(), C.k.data_ptr(), C.v.data_ptr(), LAYER0, LAYER0 + LAYERS, C.rank,
+        C.layers[0].local_start, MAX_BLOCKS, C.table.numel() * 4, MAX_BLOCKS, C.table.numel() * 4, 0, C.ql, 0, 1, 1,
+        stream=stream,
+    )  # fmt: skip
+
+
+def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
+    """One step of the chain (``reps`` times over the layers: the stress graph's length): the stream from
+    res0, (``layer``) K1 of layer 0 on x0, then each layer's launches; the epoch bumped once a pass (a
+    pass's layers have their own tags)."""
+    for _ in range(reps):
+        C.res.copy_(C.res0)
+        if form == "moe":
+            for li in range(LAYERS):
+                _moe(K, C, li, epoch, stream, pshard)
+        elif form == "loop":
+            _loop(K, C, epoch, stream, pshard)
+        else:
+            if form == "loopref":  # the loop's reference: the plan, then a merged launch a layer
+                _plan(K, C, stream)
+            _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+            for li in range(LAYERS):
+                (_merged if merged else _four)(K, C, li, epoch, stream, pshard)
+        epoch[0] += 1
+
+
+def _outs(C):
+    S = C.S
+    return {
+        "res": C.res.clone(), "ids": C.ids[:S].clone(), "scores": C.scores[:S].clone(), "xin": C.xin[:S].clone(),
+        "attn_in": C.attn_in[:S].clone(), "q": C.q[:S].clone(), "k": C.k[:S].clone(), "v": C.v[:S].clone(),
+        "g": C.g[:S].clone(),
+    }  # fmt: skip
+
+
+def _errs(epoch):
+    from sgl_amd_mono.common import guard
+
+    return [int(x) for x in epoch[list(guard.ERROR_WORDS)].tolist()]
+
+
+def _diff(a, b, tol):
+    """(max abs difference, exact share, ok) of two outputs; ``tol``: the relative + absolute bound."""
+    a, b = a.float(), b.float()
+    if a.isnan().any() or b.isnan().any():
+        return float("nan"), 0.0, False
+    err = (a - b).abs()
+    return err.max().item(), (a == b).float().mean().item(), bool((err <= tol * b.abs() + tol).all())
+
+
+def _new_inputs(C, seed):
+    g = torch.Generator(device=C.dev).manual_seed(seed * 10 + C.rank)
+    C.x0.copy_(torch.randn(C.x0.shape, device=C.dev, generator=g).to(C.x0.dtype))
+    gs = torch.Generator(device=C.dev).manual_seed(seed)  # the stream: the same on every rank
+    C.res0.copy_(torch.randn(C.res0.shape, device=C.dev, generator=gs))
+    C.positions.copy_(torch.randint(0, POSITIONS, C.positions.shape, device=C.dev, generator=gs))
+    for Lw in C.layers:
+        Lw.o_in.copy_(torch.randn(Lw.o_in.shape, device=C.dev, generator=g).to(Lw.o_in.dtype))
+        Lw.g_in.copy_(torch.randn(Lw.g_in.shape, device=C.dev, generator=g).to(Lw.g_in.dtype))
+
+
+def _digest(t):
+    return hashlib.sha1(t.contiguous().view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+
+
+DIGESTS: dict = {}
+
+
+def _same_on_every_rank(outs):
+    """{name: the bits equal on every rank} of the outputs every rank must hold alike."""
+    import torch.distributed as dist
+
+    mine = {n: _digest(outs[n]) for n in ("res", "ids", "scores", "attn_in")}
+    alls = [None] * NP
+    dist.all_gather_object(alls, mine)
+    DIGESTS.update({n: d[:12] for n, d in mine.items()})  # (reported: a run's bits against another build's)
+    return {n: all(a[n] == mine[n] for a in alls) for n in mine}
+
+
+def _bench(K, C, epoch, form, pshard, reps=40):
+    """us a layer, cold (every layer its own weights and caches; LAYERS of them), from one graph over the layers
+    replayed: graph time / LAYERS, median and best of ``reps`` replays. Variants: ``moe``: k2+k3, k2 alone, k3
+    alone (on the last K2's routing and blocks); ``layer``: K1 + merged launches. ``base``: the per-graph extras
+    alone (the stream reset and the epoch bump)."""
+    import torch.distributed as dist
+
+    def k2_only(s):
+        C.res.copy_(C.res0)
+        pe = (C.peers.local, C.peers.addresses.data_ptr(), C.rank)
+        for li in range(LAYERS):
+            Lw = C.layers[li]
+            K["k2"](Lw.o_in.data_ptr(), *_k2_args(C, Lw, pshard, Lw.g_in), *pe, epoch.data_ptr(), LAYER0 + li, stream=s)
+        epoch[0] += 1
+
+    def k3_only(s):
+        C.res.copy_(C.res0)
+        pe = (C.peers.local, C.peers.addresses.data_ptr(), C.rank)
+        xinq = C.scratch_k2.data_ptr() + C.k2_lay["k2_xinq"][0]
+        for li in range(LAYERS):
+            a3 = _k3_args(C, C.layers[li])
+            K["k3"](xinq, C.ids.data_ptr(), C.scores.data_ptr(), a3[0], *a3[1:5], a3[5], C.res.data_ptr(), *a3[6:],
+                    *pe, epoch.data_ptr(), LAYER0 + li, 0, stream=s)  # fmt: skip
+        epoch[0] += 1
+
+    def base(s):
+        C.res.copy_(C.res0)
+        epoch[0] += 1
+
+    variants = {"base": base}
+    if form == "moe":
+        variants["moe"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="moe")
+        if not TRACE:  # (trace builds: the combined graph runs last, its stamps are the ones read)
+            variants.update(k2=k2_only, k3=k3_only)
+    elif form == "loop":
+        variants["layer"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="loopref")
+        variants["loop"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="loop")
+    else:
+        variants["layer"] = lambda s: _chain(K, C, epoch, s, True, pshard)
+    out = {}
+    for name, fn in variants.items():
+        st = torch.cuda.Stream()
+        st.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(st):
+            for _ in range(2):
+                torch.cuda.synchronize()
+                dist.barrier()
+                fn(st)
+            torch.cuda.synchronize()
+            dist.barrier()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=st):
+                fn(st)
+        torch.cuda.synchronize()
+        dist.barrier()
+        for _ in range(3):
+            g.replay()
+        torch.cuda.synchronize()
+        dist.barrier()
+        ts = []
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        for _ in range(reps):
+            e0.record()
+            g.replay()
+            e1.record()
+            e1.synchronize()
+            ts.append(e0.elapsed_time(e1) * 1e3 / LAYERS)
+        ts.sort()
+        out[f"us_{name}"] = (round(ts[len(ts) // 2], 2), round(ts[0], 2))
+        del g
+    out["bench_errs"] = _errs(epoch)
+    out["layers"] = LAYERS
+    if TRACE:
+        # the stamps of the last replay of the combined graph (it ran last)
+        torch.cuda.synchronize()
+        out["trace"] = _trace(C, form, LAYERS // 2)
+    return out
+
+
+def _trace(C, form, li):
+    """Every stage's stamps of layer ``li`` (trace builds): {region: {stamp: (p50, max) us from the layer's
+    first stamp, CTAs}}."""
+    from sgl_amd_mono.common.plan import BLOCKS
+    from sgl_amd_mono.muse_spark.gfx1250.layout import (
+        TRACE_LAYERS,
+        TRACE_SLOTS,
+        k1_scratch_layout,
+        kattn_scratch_layout,
+    )
+    from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import k3_scratch_layout
+
+    regions = [("k2", C.scratch_k2, C.k2_lay["k2_trace"]), ("k3", C.scratch_k3, k3_scratch_layout()["k3_trace"])]
+    if form != "moe":
+        regions = [("attn", C.scratch_a, kattn_scratch_layout(C.S, C.ql)["attn_trace"])] + regions
+        regions.append(("k1", C.scratch_k1, k1_scratch_layout()["k1_trace"]))
+    lay = (LAYER0 + li) % TRACE_LAYERS
+    ts = {}
+    for name, scr, (off, nb) in regions:
+        t = scr[off : off + nb].view(torch.int64).reshape(-1)[: TRACE_LAYERS * BLOCKS * TRACE_SLOTS]
+        ts[name] = t.reshape(TRACE_LAYERS, BLOCKS, TRACE_SLOTS)[lay].cpu().double()
+    if form != "moe":
+        # the K1 stamps of this layer's merged launch are the NEXT layer's (its slot): take them from there
+        t = regions[-1][1][regions[-1][2][0] : regions[-1][2][0] + regions[-1][2][1]].view(torch.int64).reshape(-1)
+        ts["k1"] = t[: TRACE_LAYERS * BLOCKS * TRACE_SLOTS].reshape(TRACE_LAYERS, BLOCKS, TRACE_SLOTS)[
+            (lay + 1) % TRACE_LAYERS].cpu().double()  # fmt: skip
+        # the next layer's attention (the transition: this launch's K1 done -> the next layer's first stamps)
+        a_off, a_nb = regions[0][2]
+        t = C.scratch_a[a_off : a_off + a_nb].view(torch.int64).reshape(-1)[: TRACE_LAYERS * BLOCKS * TRACE_SLOTS]
+        ts["attn_next"] = t.reshape(TRACE_LAYERS, BLOCKS, TRACE_SLOTS)[(lay + 1) % TRACE_LAYERS].cpu().double()
+    t0 = min(v[:, 0][v[:, 0] > 0].min().item() for v in ts.values() if (v[:, 0] > 0).any())
+    if os.environ.get("MUSE_TRACE_DUMP"):
+        # raw clocks (100 MHz ticks) a region [CTA, slot] of this layer, for cross-rank timelines
+        torch.save({k: v.to(torch.int64) for k, v in ts.items()},
+                   f"{os.environ['MUSE_TRACE_DUMP']}_{form}_{KIND}_r{torch.cuda.current_device()}.pt")  # fmt: skip
+    out = {}
+    for name, v in ts.items():
+        cells = {}
+        for i in range(TRACE_SLOTS):
+            col = v[:, i]
+            col = col[col > 0]
+            if col.numel():
+                us = (col - t0) / 100.0
+                cells[i] = (round(us.median().item(), 1), round(us.max().item(), 1), int(col.numel()))
+        out[name] = cells
+    return out
+
+
+def _worker_body(rank, which, S, ctx, q, form="layer"):
+    import torch.distributed as dist
+
+    from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import K3_WAVE
+
+    dev = torch.device("cuda", rank)
+    ql = 8
+    pshard = os.environ.get("MUSE_PSHARD", "1") == "1"  # the pooler row-sharded (npes 4 and 8)
+    deadline = float(os.environ.get("MUSE_DEADLINE_S", "5"))
+    t0 = time.time()
+    C = Chain(rank, dev, S, ql, ctx, clone_experts=which == "bench")
+    K = _kernels(S, ql, pshard, form)
+    from sgl_amd_mono.muse_spark.gfx1250.device import PEER_GAP
+
+    res = {"rank": rank, "form": form, "kind": KIND, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "og_tag": OG_TAG, "msplit": MSPLIT, "deadline_s": deadline,
+           "setup_s": round(time.time() - t0, 1)}  # fmt: skip
+    stream = torch.cuda.current_stream()
+    epoch = _epoch(dev, deadline)
+    try:
+        if which == "chain" and form == "moe":
+            outs = []
+            for _ in range(2):  # the second step's tags differ from the first's
+                torch.cuda.synchronize()
+                dist.barrier()
+                _chain(K, C, epoch, stream, False, pshard, form=form)
+                torch.cuda.synchronize()
+                outs.append(_outs(C))
+            res["errs"] = _errs(epoch)
+            a, b = outs
+            res["routing_equal"] = bool((a["ids"] == b["ids"]).all())
+            names = ("res", "scores", "xin", "attn_in")
+            res["checks"] = {n: _diff(b[n], a[n], 0.0) for n in names}
+            from test_muse_spark_k2_gfx1250 import _xq_ref
+
+            off = C.k2_lay["k2_xinq"][0]
+            want = _xq_ref(C.xin[:S]).contiguous().view(torch.uint8).reshape(-1)
+            got_q = C.scratch_k2[off : off + want.numel()]
+            res["xinq_equal"] = bool((got_q == want).all())
+            res["same_on_ranks"] = _same_on_every_rank(b)
+        elif which == "chain" and form == "loop":
+            outs = {}
+            for f in ("loopref", "loop"):
+                for _ in range(2):  # the second step's tags differ from the first's
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    _chain(K, C, epoch, stream, True, pshard, form=f)
+                torch.cuda.synchronize()
+                outs[f] = _outs(C)
+            res["errs"] = _errs(epoch)
+            a, b = outs["loopref"], outs["loop"]
+            res["routing_equal"] = bool((a["ids"] == b["ids"]).all())
+            res["checks"] = {n: _diff(b[n], a[n], 0.0) for n in a if n != "ids"}
+            res["same_on_ranks"] = _same_on_every_rank(b)
+        elif which == "chain":
+            outs = {}
+            for merged in (False, True):
+                for _ in range(2):  # the second step's tags differ from the first's
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    _chain(K, C, epoch, stream, merged, pshard)
+                torch.cuda.synchronize()
+                outs[merged] = _outs(C)
+            res["errs"] = _errs(epoch)
+            a, b = outs[False], outs[True]
+            res["routing_equal"] = bool((a["ids"] == b["ids"]).all())
+            res["checks"] = {n: _diff(b[n], a[n], 1 / 128) for n in a if n != "ids"}
+            res["same_on_ranks"] = _same_on_every_rank(b)
+        elif which == "bench":
+            res.update(_bench(K, C, epoch, form, pshard))
+        elif which in ("graph", "stress"):
+            reps = 1
+            if which == "stress":
+                reps = max(1, int(os.environ.get("MUSE_STRESS_REPS", "20")))  # chain passes a replay
+            # warm up eagerly (the tags move on), then capture
+            for _ in range(2):
+                torch.cuda.synchronize()
+                dist.barrier()
+                _chain(K, C, epoch, stream, True, pshard, form=form)
+            torch.cuda.synchronize()
+            dist.barrier()
+            gr = torch.cuda.CUDAGraph()
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                with torch.cuda.graph(gr, stream=s):
+                    _chain(K, C, epoch, s, True, pshard, reps, form=form)
+            torch.cuda.synchronize()
+            # (the capture ran nothing; the epoch keeps its count)
+            n_rep = 1
+            if which == "stress":
+                calls = int(os.environ.get("MUSE_STRESS_CALLS", "100000"))
+                n_rep = -(-calls // (reps * LAYERS))
+            _new_inputs(C, 1234)
+            each = which == "stress" and STRESS_EACH
+            if each:
+                # every replay's outputs against one eager pass of the same inputs, bit for bit (a sporadic stale
+                # read shows in the replay it happens in; every call of a replay reads data its predecessor rewrote)
+                torch.cuda.synchronize()
+                dist.barrier()
+                _chain(K, C, epoch, stream, True, pshard, reps, form=form)
+                torch.cuda.synchronize()
+                ref_each = _outs(C)
+                res["each_bad"], res["each_first_bad"] = 0, -1
+            torch.cuda.synchronize()
+            dist.barrier()
+            t1 = time.time()
+            for i in range(n_rep):
+                gr.replay()
+                if each:
+                    got_i = _outs(C)
+                    bad = [n for n in ref_each if not torch.equal(got_i[n], ref_each[n])]
+                    if bad:
+                        res["each_bad"] += 1
+                        if res["each_first_bad"] < 0:
+                            res["each_first_bad"], res["each_bad_names"] = i, bad
+                if i % 200 == 199:
+                    torch.cuda.synchronize()
+                    e = _errs(epoch)
+                    if any(e):
+                        res["fail_at_replay"] = i
+                        break
+            torch.cuda.synchronize()
+            res["replays"] = n_rep
+            res["layer_calls"] = n_rep * reps * LAYERS
+            res["replay_s"] = round(time.time() - t1, 2)
+            got = _outs(C)
+            # the same new inputs eagerly (the caches' step rows are rewritten with the same values)
+            dist.barrier()
+            _chain(K, C, epoch, stream, True, pshard, form=form)
+            torch.cuda.synchronize()
+            ref = _outs(C)
+            res["errs"] = _errs(epoch)
+            unused = ("ids", "q", "k", "v", "g") if form == "moe" else ("ids",)  # (the MoE form runs no K1)
+            res["checks"] = {n: _diff(got[n], ref[n], 0.0) for n in ref if n not in unused}
+            res["routing_equal"] = bool((got["ids"] == ref["ids"]).all())
+            res["finite"] = bool(torch.isfinite(got["res"]).all())
+            res["same_on_ranks"] = _same_on_every_rank(got)
+            if which == "stress":
+                res["us_per_layer_call"] = round(res["replay_s"] * 1e6 / res["layer_calls"], 2)
+        if DIGESTS:
+            res["digest"] = dict(DIGESTS)
+        q.put(res)
+    finally:
+        C.close()
+
+
+def _worker(rank, which, S, ctx, port, q, form="layer"):
+    import torch.distributed as dist
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    dist.init_process_group("gloo", rank=rank, world_size=NP)
+    try:
+        _worker_body(rank, which, S, ctx, q, form)
+    except Exception as ex:  # report, do not hang the others' queue reads
+        import traceback
+
+        q.put({"rank": rank, "error": f"{ex}\n{traceback.format_exc()}"})
+    finally:
+        dist.destroy_process_group()
+
+
+def run(which, S=8, ctx=32768, form="layer"):
+    import torch.multiprocessing as mp
+
+    ctx_ = mp.get_context("spawn")
+    q = ctx_.Queue()
+    port = 29500 + (os.getpid() % 2000)
+    procs = [ctx_.Process(target=_worker, args=(r, which, S, ctx, port, q, form)) for r in range(NP)]
+    for p in procs:
+        p.start()
+    res = [q.get(timeout=3000) for _ in range(NP)]
+    for p in procs:
+        p.join(timeout=120)
+    return sorted(res, key=lambda d: d["rank"])
+
+
+def _assert_ok(res, exact=False):
+    for d in res:
+        assert "error" not in d, d.get("error")
+        if "bench_errs" in d:
+            assert not any(d["bench_errs"]), f"rank {d['rank']}: a wait failed {d['bench_errs']}"
+            continue
+        assert not any(d["errs"]), f"rank {d['rank']}: a wait failed {d['errs']}"
+        assert d["routing_equal"], f"rank {d['rank']}: the routing differs"
+        assert "fail_at_replay" not in d, d
+        assert d.get("finite", True), f"rank {d['rank']}: NaN / inf"
+        assert d.get("xinq_equal", True), f"rank {d['rank']}: K2's MX FP8 blocks differ from K3's quantization"
+        assert all(d["same_on_ranks"].values()), f"rank {d['rank']}: ranks differ {d['same_on_ranks']}"
+        for n, (err, ex, ok) in d["checks"].items():
+            assert ok and (not exact or ex == 1.0), f"rank {d['rank']} {n}: max err {err}, exact {ex:.2%}"
+
+
+tp_gpus = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.device_count() >= NP), reason=f"needs {NP} GPUs"
+)
+
+
+@tp_gpus
+@pytest.mark.parametrize("S", [8, 16])
+def test_merged_chain_matches_the_four_launches(S):
+    _assert_ok(run("chain", S))
+
+
+@tp_gpus
+def test_graph_replay_on_new_inputs_equals_eager():
+    _assert_ok(run("graph", 8), exact=True)
+
+
+@tp_gpus
+@pytest.mark.parametrize("S", [8, 16])
+def test_moe_chain_is_deterministic_and_hands_off_k2_blocks(S):
+    _assert_ok(run("chain", S, form="moe"), exact=True)
+
+
+@tp_gpus
+@pytest.mark.parametrize("S", [8, 16])
+def test_moe_graph_replay_on_new_inputs_equals_eager(S):
+    _assert_ok(run("graph", S, form="moe"), exact=True)
+
+
+@tp_gpus
+@pytest.mark.parametrize("S", [8, 16])
+def test_loop_matches_the_merged_launches(S):
+    _assert_ok(run("chain", S, form="loop"), exact=True)
+
+
+@tp_gpus
+def test_loop_graph_replay_on_new_inputs_equals_eager():
+    _assert_ok(run("graph", 8, form="loop"), exact=True)
+
+
+def report(res):
+    for d in res:
+        if "error" in d:
+            print(f"rank {d['rank']}: ERROR {d['error']}")
+            continue
+        cells = " ".join(
+            f"{n}:{'ok' if ok else 'BAD'}({ex:.0%},{err:.2g})" for n, (err, ex, ok) in d.get("checks", {}).items()
+        )
+        extra = {k: v for k, v in d.items() if k not in ("checks", "rank", "error", "trace")}
+        print(f"rank {d['rank']}: {extra} | {cells}")
+        for name, st in d.get("trace", {}).items():
+            print(f"   {name}: " + " ".join(f"s{i}={p}/{m}({n})" for i, (p, m, n) in st.items()))
+
+
+if __name__ == "__main__":
+    form = sys.argv[1] if len(sys.argv) > 1 else "layer"
+    which = sys.argv[2] if len(sys.argv) > 2 else "chain"
+    S = int(sys.argv[3]) if len(sys.argv) > 3 else 8
+    ctx = int(sys.argv[4]) if len(sys.argv) > 4 else 32768
+    res = run(which, S, ctx, form)
+    report(res)
+    _assert_ok(res, exact=which != "chain" or form in ("moe", "loop"))
+    print("PASS")

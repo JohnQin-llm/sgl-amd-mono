@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Muse Spark on gfx950: the monokernel spec and its forward (RFC #43949).
 
-SGLang's runtime switches the model's forward at attach: a routed TEP8 verify
-step (8, 16, 32 or 64 rows) runs ``_Built.forward`` here, which takes and returns
+SGLang's runtime switches the model's forward at attach: a routed TEP8 (gfx1250:
+also TEP4, ``TP_SIZES``) verify step runs ``_Built.forward`` here, which takes and returns
 what ``MuseSparkForConditionalGeneration.forward`` does. The omni wrapper's
 prologue is kept: a batch with media features goes through the model's own
 forward, which re-enters this one with the embeddings; a text batch embeds and
@@ -19,6 +19,7 @@ launch's input and logs each layer's rel / cosine on the live rows.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import logging
 import math
@@ -64,6 +65,16 @@ else:
 
 logger = logging.getLogger(__name__)
 
+# check mode's attention check (``_attn_check``): the full layers of steps from this context on, this many checks
+# (SGLANG_AMD_MONO_CHECK_ATTN="<min context>,<checks>", default "50000,96")
+ATTN_CHECK_MIN_CTX, ATTN_CHECKS = (int(x) for x in os.environ.get("SGLANG_AMD_MONO_CHECK_ATTN", "50000,96").split(","))
+
+# The TP sizes the kernels build for (attention TP = expert EP: SGLang's Muse MoE takes expert TP 1). A process
+# builds one: ``muse_spark.TP``, read from TP_ENV at import. The launcher sets TP_ENV from --tp-size while it checks
+# the setup (``_config_disable_reasons``), before it spawns the TP workers, which inherit it.
+TP_SIZES = (4, 8) if GFX1250 else (8,)
+TP_ENV = "SGLANG_AMD_MONO_MUSE_TP"
+
 # The unified verify's side tables (query indptr, key lengths, SWA write slots) as a
 # step metadata K-attn does not read; None on an SGLang that builds them every step.
 _VERIFY_SIDE_TABLES = getattr(StepMetadata, "VERIFY_SIDE_TABLES", None)
@@ -89,6 +100,7 @@ SGLANG_READS = {
         '"decode"',
     ),
     "srt/arg_groups/fields/*.py": (
+        "tp_size",
         "kv_cache_dtype",
         "page_size",
         "ep_size",
@@ -156,6 +168,15 @@ SGLANG_READS = {
         "lm_head",
         "capture_aux_hidden_states",
         "nvfp4_checkpoint",
+        # check mode's MoE reference (``moe_ref``): SGLang's experts call and its post-expert norm
+        "run_experts(expert_input)",
+        "run_experts(topk_scores)",
+        "run_experts(topk_ids)",
+        "run_experts(target_verify)",
+        "run_experts(use_a4w4)",
+        "run_experts(quantized)",
+        "route(hidden_states)",
+        "post_expert_norm",
     ),
     "srt/configs/muse_spark.py": ("text_config", "layer_types", "mlp_layer_types"),
 }
@@ -241,6 +262,13 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         reasons.append(f"{cfg.speculative_num_draft_tokens} draft tokens; the widths are built for {DRAFT_TOKENS} a request")  # fmt: skip
     if not _has_flydsl():
         reasons.append("needs FlyDSL")
+    tp = getattr(cfg, "tp_size", None)
+    if tp in TP_SIZES:  # (else the spec's tp_sizes refuse it)
+        have = os.environ.get(TP_ENV, "")
+        if have and int(have) != tp:
+            reasons.append(f"{TP_ENV}={have}, the server runs TP {tp}")
+        else:
+            os.environ[TP_ENV] = str(tp)  # the TP workers' kernel shapes (they import muse_spark.TP from it)
     if GFX1250 and _gfx1250_kv5d(cfg.kv_cache_dtype, cfg.page_size) is None:
         reasons.append(
             f"KV cache {cfg.kv_cache_dtype}, page size {cfg.page_size}, layout {_kv_layout()}: the gfx1250 kernels read "
@@ -266,6 +294,16 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     if model.nvfp4_checkpoint:
         reasons.append("NVFP4 experts; the kernels read Quark MXFP4 or bf16 experts")
     p = get_parallel()
+    if p.tp_size != TP:
+        reasons.append(
+            f"TP {p.tp_size}: this process imported the kernels for TP {TP} ({TP_ENV}={os.environ.get(TP_ENV)!r})"
+        )
+    if GFX1250:
+        from sgl_amd_mono.muse_spark.gfx1250 import config as kcfg
+
+        heads = (kcfg.LOCAL_Q_HEADS * TP, kcfg.LOCAL_KV_HEADS * TP)
+        if heads != (HF_CONFIG["num_attention_heads"], HF_CONFIG["num_key_value_heads"]):
+            reasons.append(f"the gfx1250 kernels' config is {kcfg.LOCAL_Q_HEADS} q / {kcfg.LOCAL_KV_HEADS} kv heads a rank, not TP {TP}'s")  # fmt: skip
     if (p.attn_tp_size, p.moe_tp_size, p.moe_ep_size) != (TP, 1, TP):
         reasons.append(
             f"attention TP {p.attn_tp_size} / MoE TP {p.moe_tp_size} / EP {p.moe_ep_size}: "
@@ -372,7 +410,11 @@ class _Built:
     def __init__(self, lm, runner, original):
         self.lm, self.model, self.runner = lm, lm.model.language_model, runner
         self.original = original  # the model class's own forward, for media batches
+        self.eager_steps = 0  # routed steps run outside a graph replay (eager)
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self._moe_ref = None  # check mode: the MoE block against a float64 reference (``moe_ref``)
+        self._k2_ref = None  # check mode: K2's routed input against a float64 reference (``moe_ref.K2Ref``)
+        self._picks = None  # SGLANG_AMD_MONO_MUSE_PICKS: the eager steps' routing log (``picks``)
 
     def forward(
         self,
@@ -396,10 +438,38 @@ class _Built:
             return self.original(
                 input_ids, positions, forward_batch, input_embeds=input_embeds
             )
+        # check mode, eager steps: the model's own forward on the same step first (it writes this step's KV rows,
+        # which the launches then write again), its logits against the launches' (``_log_logits_check``)
+        eager = not torch.cuda.is_current_stream_capturing()
+        ref = (
+            self.original(input_ids, positions, forward_batch, input_embeds=input_embeds)
+            if self.check and input_ids is not None and eager
+            else None
+        )
+        if ref is not None:
+            # the logits all-gather may skip its entry barrier (a cross-rank sync must separate two calls): keep
+            # copies of the reference outputs and sync every rank before the launches' own gather
+            from sglang.srt.runtime_context import get_parallel
+
+            for name in ("next_token_logits", "hidden_states"):
+                t = getattr(ref, name, None)
+                if isinstance(t, torch.Tensor):
+                    setattr(ref, name, t.clone())
+            torch.cuda.synchronize()
+            torch.distributed.barrier(group=get_parallel().tp_group.cpu_group)
+        if eager:
+            # routed steps outside a graph replay (capture warm-up aside): counted in the log (the runner's
+            # launches take FlyDSL's CompiledFunction after their first call, ``runner._go``, not a re-trace)
+            self.eager_steps += 1
+            if self.eager_steps & (self.eager_steps - 1) == 0 and self.runner.rank == 0:
+                print(f"[muse mono] routed eager steps: {self.eager_steps} (rows {plan.key.rows})", flush=True)
         if input_embeds is None:
             input_embeds = embed(lm.get_input_embeddings(), input_ids)
         hidden, aux = self._backbone(plan, positions, forward_batch, input_embeds)
-        return lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, aux)
+        out = lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, aux)
+        if ref is not None:
+            _log_logits_check(plan.key.rows, forward_batch, ref, out)
+        return out
 
     def _backbone(self, plan, positions, forward_batch, input_embeds):
         """``MuseSpark1xModel.forward`` on a decode-phase step (no sequence
@@ -424,6 +494,11 @@ class _Built:
         )
         check = self.check and not torch.cuda.is_current_stream_capturing()
         live = forward_batch.out_cache_loc[:rows] > 0 if check else None
+        if check and GFX1250:
+            from sgl_amd_mono.muse_spark import moe_ref
+
+            if moe_ref.K2_BANDS:  # (the step's longest context: K2Ref's per-band step budgets)
+                moe_ref.set_ctx(int(positions[:rows].max()) + 1)
         use_loop = (
             not check
             and not capture_slots
@@ -432,6 +507,8 @@ class _Built:
         )
         i = 0
         n_layers = len(m.layers)
+        moe_checked = k2_checked = False
+        picks = self._pick_log() if not torch.cuda.is_current_stream_capturing() else None
         while i < n_layers:
             if use_loop and r.can_loop_layer(i, rows, q_len):
                 j = i + 1
@@ -451,11 +528,30 @@ class _Built:
                     i = j
                     continue
             pre_norm_dtype = torch.bfloat16 if i == last else None
-            ref = self._reference(i, positions, forward_batch, stream, attn_input, pre_norm_dtype) if check else None  # fmt: skip
+            cap = self._moe_capture(i) if check else None
+            k2_in = g_in = None
+            if cap is not None and self._k2_ref is not None and self._k2_ref.wants(i):
+                k2_in = stream.clone()  # K2 updates the stream in place
+                r.k2_tap = {}
+                # the gate rows of this layer: its K1 ran in the previous merged launch, else it runs in this
+                # layer's launch (and, merged, the next K1 overwrites them: that layer is not checked)
+                own_k1 = r._k1_done != i
+                if own_k1 and r.merged(i, rows, q_len):
+                    k2_in = None
+                    r.k2_tap = None
+                    if r.rank == 0:
+                        logger.info("monokernel k2-ref layer %d: skipped (its K1 and the next one in one launch)", i)
+                elif not own_k1:
+                    g_in = r.g[:rows].clone()
+            with cap if cap is not None else contextlib.nullcontext():
+                ref = self._reference(i, positions, forward_batch, stream, attn_input, pre_norm_dtype) if check else None  # fmt: skip
             kv_ref = self._kv_rows(i, forward_batch, rows) if check else None
             # the layer's q (its K1 ran in the previous launch): the merged launch's next K1
             # overwrites it before the attention check reads it
             q_i = self.runner.q[:rows].clone() if check else None
+            # its gate rows likewise (a merged launch writes o normed and gated: ``_o_is_og``)
+            g_i = self.runner.g[:rows].clone() if check else None
+            o_is_og = check and _o_is_og(r, i, rows, q_len)
             aux_kw = (
                 {} if GFX1250 else {"aux": aux, "aux_slot": capture_slots.get(i, -1)}
             )
@@ -467,7 +563,16 @@ class _Built:
             if ref is not None:
                 _log_check(i, live, (stream, attn_input), ref)
                 _log_kv_check(i, live, self._kv_rows(i, forward_batch, rows), kv_ref)
-                self._attn_check(i, rows, q_len, forward_batch, q_i)
+                self._attn_check(i, rows, q_len, forward_batch, q_i, g_i if o_is_og else None)
+            if cap is not None and self._moe_ref.wants(i) and r.views[i].kind == "mxfp4":
+                self._moe_ref.compare(i, m.layers[i].mlp, cap, rows, live, r.k3_fbuf(rows))
+                moe_checked = True
+            if k2_in is not None:
+                self._k2_ref.compare(i, cap, rows, live, k2_in[:rows], r.k2_tap.get(i), r.g[:rows] if g_in is None else g_in, o_is_og)
+                r.k2_tap = None
+                k2_checked = True
+            if picks is not None and r._runs(i):
+                picks.layer(i, r.ids[:rows])
             if (
                 GFX1250 and aux is not None and i in capture_slots
             ):  # set after attach: read per step
@@ -477,8 +582,43 @@ class _Built:
                     stream
                 )
             i += 1
+        if moe_checked:
+            self._moe_ref.end_step(True)
+        if k2_checked:
+            self._k2_ref.end_step(True)
+        if picks is not None:
+            picks.step(forward_batch, rows)
         r.end_step()
         return attn_input, aux
+
+    def _pick_log(self):
+        """The routing log (``SGLANG_AMD_MONO_MUSE_PICKS``), else None."""
+        from sgl_amd_mono.muse_spark import picks
+
+        if not picks.PATH or not self.runner.use_kernels:
+            return None
+        if self._picks is None:
+            from sgl_amd_mono.muse_spark.gfx1250.config import EXPERTS
+
+            r = self.runner
+            self._picks = picks.PickLog(len(self.model.layers), r.rank, r.npes, EXPERTS)
+        return self._picks
+
+    def _moe_capture(self, i):
+        """Check mode, a layer listed in ``SGLANG_AMD_MONO_CHECK_MOE_REF`` whose K3 runs (gfx1250, MXFP4 experts):
+        the capture of SGLang's experts call while its reference layer runs (``moe_ref``), else None."""
+        from sgl_amd_mono.muse_spark import moe_ref
+
+        r = self.runner
+        if not (GFX1250 and (i in moe_ref.LAYERS or i in moe_ref.K2_LAYERS) and r._runs(i)):
+            return None
+        if self._moe_ref is None:
+            from sglang.srt.runtime_context import get_parallel
+
+            group = get_parallel().tp_group.device_group
+            self._moe_ref, self._k2_ref = moe_ref.MoeRef(r, group), moe_ref.K2Ref(r, group)
+        want_moe = self._moe_ref.wants(i) and r.views[i].kind == "mxfp4"
+        return moe_ref.Capture(self.model.layers[i].mlp) if want_moe or self._k2_ref.wants(i) else None
 
     def _aux_buffer(self, forward_batch, shape):
         """The packed DFlash aux [rows, captures x HIDDEN] bf16 (the captures' concatenation):
@@ -496,7 +636,7 @@ class _Built:
             )
         return buf
 
-    def _attn_check(self, i, rows, q_len, forward_batch, q_i):
+    def _attn_check(self, i, rows, q_len, forward_batch, q_i, g_og=None):
         """Check mode, full-attention layers, the first steps: the launch's attention
         output (``runner.o``) against the exact softmax attention recomputed in torch from
         its q (``runner.q``), the served page table and the fp8 cache (P rounded to bf16 as
@@ -505,12 +645,13 @@ class _Built:
         r = self.runner
         if (
             r.windows[i] != 0
-            or getattr(self, "_attn_checks", 0) >= 6 * 16
-            or int(forward_batch.seq_lens.max()) < 50000
+            or getattr(r, "cover", "layer") != "layer"  # the "moe" cover runs SGLang's attention
+            or getattr(self, "_attn_checks", 0) >= ATTN_CHECKS
+            or int(forward_batch.seq_lens.max()) < ATTN_CHECK_MIN_CTX
         ):
             return
         self._attn_checks = getattr(self, "_attn_checks", 0) + 1
-        from sgl_amd_mono.muse_spark.gfx950.config import HEAD_DIM, LOCAL_KV_HEADS, Q_K
+        from sgl_amd_mono.muse_spark.weights import HEAD_DIM, LOCAL_KV_HEADS, Q_K  # this TP's widths
 
         attn = self.model.layers[i].self_attn.attn
         k, v = r.pool.get_kv_buffer(attn.layer_id)
@@ -547,6 +688,9 @@ class _Built:
                     ref[t, h * GQA * HEAD_DIM : (h + 1) * GQA * HEAD_DIM] = (
                         p @ V[:, h]
                     ).reshape(-1)
+        if g_og is not None:
+            # the merged launch's o rows are og (``_o_is_og``): the exact rows through the same norm-gate
+            ref = _norm_gate(ref, g_og)
         cos = torch.nn.functional.cosine_similarity(
             o.reshape(rows, -1, HEAD_DIM), ref.reshape(rows, -1, HEAD_DIM), dim=-1
         )  # [rows, heads]
@@ -570,6 +714,8 @@ class _Built:
                 .float()
                 .reshape(rows, -1)
             )
+            if g_og is not None:
+                nat_o = _norm_gate(nat_o, g_og)
             c_nat = torch.nn.functional.cosine_similarity(
                 nat_o.reshape(rows, -1, HEAD_DIM),
                 ref.reshape(rows, -1, HEAD_DIM),
@@ -652,6 +798,24 @@ class _Built:
             _replicate_embedding(self.lm.get_input_embeddings(), group)
 
 
+def _o_is_og(r, i: int, rows: int, q_len: int) -> bool:
+    """Whether layer ``i``'s launch leaves the attention output normed and gated in ``runner.o`` (og = bf16(o) /
+    rms_head * sigmoid(g), the o projection's operand: a merged launch under ``device.OG_ONCE``) instead of o."""
+    if not GFX1250 or getattr(r, "cover", "layer") != "layer" or not r._runs(i) or rows % q_len:
+        return False
+    from sgl_amd_mono.muse_spark.gfx1250.device import OG_ONCE
+
+    return bool(OG_ONCE and r.merged(i, rows, q_len))
+
+
+def _norm_gate(o: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """[rows, Q_K] o -> the attention merge's og rows (fp32): ``ref64.norm_gate`` of bf16(o)."""
+    from sgl_amd_mono.muse_spark.ref64 import norm_gate
+    from sgl_amd_mono.muse_spark.weights import HEAD_DIM
+
+    return norm_gate(o.to(torch.bfloat16), g, HEAD_DIM).float()
+
+
 def _log_check(lid: int, live: torch.Tensor, got, ref) -> None:
     """Check mode: the launch's outputs against SGLang's on the step's live rows: the
     largest difference over the largest reference value, the least row cosine."""
@@ -667,6 +831,40 @@ def _log_check(lid: int, live: torch.Tensor, got, ref) -> None:
             f"{name} rel {rel:.5f} cosine {cos.min().item():.6f} mean {cos.mean().item():.6f} low {int((cos < 0.99).sum())}"
         )
     logger.info("monokernel check layer %d, %d rows: %s", lid, int(live.sum()), "; ".join(stats))  # fmt: skip
+
+
+def _log_logits_check(rows: int, forward_batch, ref, got) -> None:
+    """Check mode: the step's next-token logits from the launches against the model's own forward on the same step
+    (the live rows): the top-1 agreement, KL(own || launches) in nats (mean, max) and the least row cosine."""
+    a = getattr(ref, "next_token_logits", None)
+    b = getattr(got, "next_token_logits", None)
+    if a is None or b is None or a.shape != b.shape:
+        logger.info("monokernel check logits: not comparable (%s vs %s)", getattr(a, "shape", None), getattr(b, "shape", None))  # fmt: skip
+        return
+    live = forward_batch.out_cache_loc[: a.shape[0]] > 0
+    if not bool(live.any()):
+        return
+    a, b = a[live].float(), b[live].float()
+    pa, lb = torch.log_softmax(a, dim=-1), torch.log_softmax(b, dim=-1)
+    kl = (pa.exp() * (pa - lb)).sum(-1)
+    top = int((a.argmax(-1) == b.argmax(-1)).sum())
+    cos = torch.nn.functional.cosine_similarity(a, b, dim=-1)
+    logger.info(
+        "monokernel check logits, %d of %d rows: top-1 agree %d, KL mean %.3e max %.3e, cosine min %.6f",
+        int(live.sum()), rows, top, kl.mean().item(), kl.max().item(), cos.min().item(),
+    )  # fmt: skip
+    # the DFlash aux (the draft's context: the residual stream after each captured layer, packed bf16)
+    ha, hb = getattr(ref, "hidden_states", None), getattr(got, "hidden_states", None)
+    if ha is None or hb is None or ha.shape != hb.shape:
+        logger.info("monokernel check aux: not comparable (%s vs %s)", getattr(ha, "shape", None), getattr(hb, "shape", None))  # fmt: skip
+        return
+    ha, hb = ha[live[: ha.shape[0]]].float(), hb[live[: hb.shape[0]]].float()
+    hcos = torch.nn.functional.cosine_similarity(ha, hb, dim=-1)
+    logger.info(
+        "monokernel check aux %s: equal %.6f, max diff %.3e (ref |max| %.3e), cosine min %.6f",
+        tuple(hb.shape), (ha == hb).float().mean().item(), (ha - hb).abs().amax().item(),
+        ha.abs().amax().item(), hcos.min().item(),
+    )  # fmt: skip
 
 
 def _log_kv_check(lid: int, live: torch.Tensor, got, ref) -> None:
@@ -743,7 +941,7 @@ SPEC = MonoSpec(
     name="muse_spark_hip",
     devices={
         ("gfx1250" if GFX1250 else "gfx950"): DeviceLimits(
-            widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS
+            widths=WIDTHS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS
         )
     },
     features=frozenset({Feature.SPECULATIVE_DECODING, Feature.EXPERT_PARALLEL}),
@@ -756,7 +954,8 @@ SPEC = MonoSpec(
                 {"fp8_e4m3", "bf16", "bfloat16"} if GFX1250 else {"fp8_e4m3"}
             ),
             "page_size": frozenset({16, 64} if GFX1250 else {16}),
-            "ep_size": frozenset({TP}),
+            # (EP = TP: SGLang's Muse MoE takes expert TP 1; ``_model_disable_reasons`` checks the pair)
+            "ep_size": frozenset(TP_SIZES),
             "speculative_algorithm": frozenset({None, "DFLASH"}),
             # the launches record no expert distribution
             "expert_distribution_recorder_mode": frozenset({None}),

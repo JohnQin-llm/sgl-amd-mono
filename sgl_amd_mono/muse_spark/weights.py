@@ -35,22 +35,17 @@ QUANT_BF16 = os.environ.get("SGLANG_AMD_MONO_MUSE_QUANT_BF16", "0") == "1"
 FP8_DENSE = os.environ.get("SGLANG_AMD_MONO_MUSE_FP8_DENSE", "0") == "1"
 
 from sgl_amd_mono.common.arch import GFX1250
-from sgl_amd_mono.muse_spark import TP
+from sgl_amd_mono.muse_spark import HF_CONFIG, TP
 from sgl_amd_mono.muse_spark.gfx950.config import (
     EXPERTS,
     GATE_TEMPERATURE,
     HEAD_DIM,
     HIDDEN,
     INTER,
-    LOCAL_EXPERTS,
-    LOCAL_KV_HEADS,
-    LOCAL_Q_HEADS,
     MOE_HIDDEN,
     MXFP4_GROUP,
     POST_EPS,
-    Q_K,
     QK_SCALE,
-    QKVG_ROWS,
     RMS_EPS,
     ROUTE_EPS,
     ROUTE_SCALE,
@@ -59,6 +54,14 @@ from sgl_amd_mono.muse_spark.gfx950.config import (
     TOP_K,
     WINDOW,
 )
+
+# One rank's shard at this process's TP size (``muse_spark.TP``; the model-wide constants above do not depend on
+# it): attention heads over TP, whole experts over EP = TP. SGLang's fused projection keeps q | k | v | o_gate rows.
+LOCAL_Q_HEADS = HF_CONFIG["num_attention_heads"] // TP
+LOCAL_KV_HEADS = HF_CONFIG["num_key_value_heads"] // TP
+LOCAL_EXPERTS = EXPERTS // TP
+Q_K = LOCAL_Q_HEADS * HEAD_DIM
+QKVG_ROWS = 2 * Q_K + 2 * LOCAL_KV_HEADS * HEAD_DIM
 
 # The SGLang names these checks read, by file under the sglang package ("x": a
 # string literal); test/unit/test_contract.py pins them.

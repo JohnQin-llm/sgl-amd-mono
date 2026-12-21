@@ -33,6 +33,7 @@ from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
+from sgl_amd_mono.muse_spark import TP
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     HEAD_DIM,
     HIDDEN,
@@ -40,6 +41,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     KV_K,
     LAYER_SLOTS,
     LOCAL_KV_HEADS,
+    LOCAL_Q_HEADS,
     MAX_TOKENS,
     MOE_HIDDEN,
     PAGE,
@@ -89,6 +91,18 @@ SGLANG_READS = {
         "attn",
         "mlp",
         "local_expert_start",
+        # the "moe" cover's attention (``_stock_attention``)
+        "_USE_FUSED_QK_NORM",
+        "qkv_proj",
+        "q_size",
+        "kv_size",
+        "qk_norm_rope",
+    ),
+    "srt/rocm_muse_spark/attention_kv_write.py": (
+        "FUSED_QKV_CACHE",
+        "QK_ROPE_CACHE",
+        "qkv_proj_norm_rope_kv_write",
+        "qk_norm_rope_kv_write",
     ),
     "srt/layers/radix_attention.py": ("sliding_window_size", "layer_id", "scaling"),
     "srt/model_executor/forward_batch_info.py": (
@@ -131,6 +145,73 @@ UG_DYN = os.environ.get("SGLANG_AMD_MONO_MUSE_UG_DYN", "1") == "1"
 # the pooler sharded by rows over the 8 ranks (Kimi-K3's latent projection): 8.4 MB a layer a rank instead of 67;
 # the partial pooled rows go to every rank (=0: the replicated pooler)
 PSHARD = os.environ.get("SGLANG_AMD_MONO_MUSE_PSHARD", "1") == "1"
+# the TP sizes K2's sharded pooler is built for (``layer.LayerBuild.pshard``); other TP sizes read the whole pooler
+PSHARD_NPES = (4, 8)
+# K3's ring buddy (opt-in): rank r also holds rank r - 1's whole MXFP4 experts (the same aiter A8W4 layout, ~1.6 GiB
+# a layer at EP4), copied once at build from the ring neighbour; SGLang then sizes the KV cache around them
+BUDDY = os.environ.get("SGLANG_AMD_MONO_MUSE_K3_BUDDY", "0") == "1"
+# K2's router options (K2Build / LayerBuild / LayerLoopBuild), widths of 16 rows or fewer:
+#   SGLANG_AMD_MONO_MUSE_K2_RLOCAL (0, 16 or 32): every rank computes every expert's router logits, on this many
+#     router CTAs a K part (0: each rank its own experts' logits, exchanged);
+#   SGLANG_AMD_MONO_MUSE_K2_RSKIP (default 1 at TP 4, 0 at TP 8; bit-identical): CTAs without a router job skip the
+#     router weight loads;
+#   SGLANG_AMD_MONO_MUSE_K2_RW_EARLY (default 1 at TP 4, 0 at TP 8 so TP 8's ISA is unchanged; bit-identical to 0): the
+#     router weights' loads issued before the x wait.
+K2_RLOCAL = int(os.environ.get("SGLANG_AMD_MONO_MUSE_K2_RLOCAL", "0"))
+K2_RSKIP = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_RSKIP", "1" if TP == 4 else "0") == "1"
+K2_RW_EARLY = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_RW_EARLY", "1" if TP == 4 else "0") == "1"
+assert K2_RLOCAL in (0, 16, 32), K2_RLOCAL
+
+
+def k2_router_opts(rows: int) -> dict:
+    """K2's router build options at ``rows`` (K2Build.rlocal needs 16 rows or fewer)."""
+    return {"rlocal": K2_RLOCAL if rows <= 16 else 0, "rskip": K2_RSKIP, "rw_early": K2_RW_EARLY}
+
+
+# The merged launch's attention -> K2 o hand-off (LayerBuild / LayerLoopBuild; both halves of the launch from these):
+#   SGLANG_AMD_MONO_MUSE_OG_TAG (default 1 at TP 4, 0 at TP 8): the merge writes its og words as tagged pairs that K2
+#     polls (bit-identical);
+#   SGLANG_AMD_MONO_MUSE_MSPLIT (1, 2 or 4; default 2 at TP 4, 1 at TP 8): merge jobs a row tile, K2 polls that many o
+#     flags a tile (bit-identical);
+#   SGLANG_AMD_MONO_MUSE_OG_SKEW (default 1 at TP 4, 0 at TP 8; bit-identical): K2's og rows at a 16 B-skewed LDS
+#     token pitch.
+OG_TAG = os.environ.get("SGLANG_AMD_MONO_MUSE_OG_TAG", "1" if TP == 4 else "0") == "1"
+MSPLIT = int(os.environ.get("SGLANG_AMD_MONO_MUSE_MSPLIT", "2" if TP == 4 else "1"))
+OG_SKEW = os.environ.get("SGLANG_AMD_MONO_MUSE_OG_SKEW", "1" if TP == 4 else "0") == "1"
+# SGLANG_AMD_MONO_MUSE_K2_BFREE (default 1 at TP 4, 0 at TP 8; bit-identical; merged builds with pshard only): K2's
+# boundary CTAs take no router / pooler job (their tiles spread over the other CTAs)
+K2_BFREE = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_BFREE", "1" if TP == 4 else "0") == "1"
+assert MSPLIT in (1, 2, 4), MSPLIT
+
+
+def merged_handoff_opts() -> dict:
+    """The merged launch's o hand-off build options (LayerBuild / LayerLoopBuild only: K2Build's og_tag / msplit /
+    og_skew are set by the merged builds)."""
+    return {"og_tag": OG_TAG, "msplit": MSPLIT, "og_skew": OG_SKEW}
+
+
+# What a covered layer runs on the kernels (a staged rollout):
+#   "layer" (default): the attention front (K1), the attention, K2 and K3, merged into one launch a layer;
+#   "moe": SGLang's attention front and attention (MuseSpark1xAttention.forward up to the o norm-gate), then the K2
+#          and K3 launches (the o norm-gate and o_proj with the attention all-reduce through the FFN boundary).
+COVER = os.environ.get("SGLANG_AMD_MONO_MUSE_COVER", "layer")
+assert COVER in ("layer", "moe"), COVER
+
+
+def _layer_set(spec: str, n: int) -> frozenset:
+    """``"a-b,c"`` -> {a..b, c} (inclusive ranges); empty: every layer of ``n``."""
+    if not spec.strip():
+        return frozenset(range(n))
+    out = set()
+    for part in spec.split(","):
+        a, _, b = part.strip().partition("-")
+        out |= set(range(int(a), int(b or a) + 1))
+    return frozenset(i for i in out if 0 <= i < n)
+
+
+# SGLANG_AMD_MONO_MUSE_LAYERS="a-b,c": the layers that take the kernels (default: every layer); the others run SGLang's
+# own decoder layer inside the routed step (the merged launch then leaves out the next layer's K1)
+LAYERS = os.environ.get("SGLANG_AMD_MONO_MUSE_LAYERS", "")
 # the bf16-expert layers (0 and 61) on K1 / the attention / K2, then SGLang's bf16 experts and FFN boundary
 # (=0: SGLang's whole layer)
 BF16_K2 = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"
@@ -153,11 +234,17 @@ def no_capture(what: str) -> None:
 
 
 def _ensure_writable_flydsl_cache() -> None:
-    """Point FlyDSL at a writable cache (aiter sets a read-only one)."""
+    """Point FlyDSL at a writable cache (aiter sets a read-only one), one a TP size: the kernels' shapes are module
+    constants of ``muse_spark.TP`` that the build keys' source digests do not see, so a TP 4 and a TP 8 build of the
+    same sources must not share a cache entry."""
     cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
+    sub = f"muse_tp{TP}"
     if cur and os.access(cur, os.W_OK):
-        return
-    path = Path.home() / ".flydsl" / "cache"
+        if Path(cur).name == sub:
+            return
+        path = Path(cur) / sub
+    else:
+        path = Path.home() / ".flydsl" / "cache" / sub
     path.mkdir(parents=True, exist_ok=True)
     os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(path)
 
@@ -206,15 +293,13 @@ class MuseMonoRunner:
         device,
         kv5d: bool = False,
     ):
-        from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import k3_scratch_layout
-        from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import (
-            k2_scratch_layout,
-            sym_bytes,
-            sym_init,
-        )
-
         _ensure_writable_flydsl_cache()
         assert len(views) == len(modules) == len(boundaries) <= LAYER_SLOTS
+        if npes != TP or LOCAL_Q_HEADS * TP != 128 or LOCAL_KV_HEADS * TP != 16:
+            raise RuntimeError(
+                f"Muse Spark monokernels: a TP {npes} group, the kernels' shapes are TP {TP} "
+                f"({LOCAL_Q_HEADS} q / {LOCAL_KV_HEADS} kv heads a rank; SGLANG_AMD_MONO_MUSE_TP)"
+            )
         self.views, self.modules, self.boundaries = (
             list(views),
             list(modules),
@@ -228,65 +313,40 @@ class MuseMonoRunner:
         self.pool_rows = None  # the sharded pooler's row slices a layer: built at bind
         self.rank, self.npes, self.device = rank, npes, torch.device(device)
         self.use_kernels = USE_KERNELS
-        self.use_layer = USE_LAYER
-        self.use_loop = USE_LOOP and USE_LAYER
+        self.cover = COVER
+        self.use_layer = USE_LAYER and COVER == "layer" and USE_KERNELS
+        self.use_loop = USE_LOOP and self.use_layer
+        # the layers that take the kernels; the others run SGLang's decoder layer (``launch``)
+        self.covered = _layer_set(LAYERS, len(self.views))
         # the pooler / unpooler as FP8 copies when every kernel layer carries them
         self.fp8_dense = all(
             v.w_pool_fp8 is not None and v.w_unpool_fp8 is not None
             for v in views
             if v.kind == "mxfp4"
         )
-        self.pshard = PSHARD and npes == 8 and not self.fp8_dense
+        self.pshard = self.use_kernels and PSHARD and npes in PSHARD_NPES and not self.fp8_dense
         self._k1_done = -1  # the layer whose K1 the previous merged launch ran
         self._plan: dict = {}
+        self._compiled: dict = {}  # id(launch) -> (launch, its CompiledFunction): ``_go``
+        self.k2_tap = None  # check mode: a dict that takes layer -> the stream right after K2 (``moe_ref.K2Ref``)
         self._plan_layer = -1  # the step's first layer on the kernels: its launch begins with the plan (ATTN_PLAN)
         self._trace_shape = None  # (rows, q_len) of the last launch, for the attention trace region's offset
         self.fault_site, self.fault_after = guard.fault_injection(rank) or (0, 0)
         dev, bf16 = self.device, torch.bfloat16
         self.deadline_s = None
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
-        from sgl_amd_mono.muse_spark.gfx1250.layer import (
-            pf_table_bytes,
-            pf_table_offset,
-        )
-
-        # K1's scratch, then the code prefetch's table (entry (rows, layer): the next layer's kernel code)
-        self.scratch_k1 = torch.zeros(
-            pf_table_offset() + pf_table_bytes(), dtype=torch.uint8, device=dev
-        )
         self._pf_filled = set()  # the (rows, layer) entries written
         self._pf_code = {}  # kernel symbol -> (code address, bytes)
         self._pf_prev = None  # (rows, layer) of the last eager merged launch
-        self.scratch_attn = torch.zeros(
-            max(scratch_bytes(kattn_scratch_layout(MAX_TOKENS, q)) for q in (1, 8)),
-            dtype=torch.uint8, device=dev,
-        )  # fmt: skip
-        self.scratch_k2 = torch.zeros(
-            scratch_bytes(k2_scratch_layout()), dtype=torch.uint8, device=dev
-        )
-        self.scratch_k3 = torch.zeros(
-            scratch_bytes(k3_scratch_layout()), dtype=torch.uint8, device=dev
-        )
-        # the peers' error flags follow the partial-row regions (Guard's flags_offset);
-        # the handshake is collective: every rank gets here (attach agreed first)
-        self.peers = PeerBuffer(
-            sym_bytes(npes) + guard.FLAG_BYTES, cpu_group, rank, npes, dev
-        )
-        self.peers.bytes.zero_()
-        sym_init(self.peers.bytes, npes)
-        # layers 0 / 61's FP8 TP-expert FFN as one launch (tpx_fp8x.build_fused): its gathered mids / y
-        # (tagged pairs) and the plain y it leaves in their own peer buffer (sized for the largest step it
-        # serves, 16 rows)
-        self.tpx_fused = None
-        if self.tpx and npes > 1:
-            from sgl_amd_mono.muse_spark.tpx_bf16 import _BM
-            from sgl_amd_mono.muse_spark.tpx_fp8x import fused_layout
-
-            nb = fused_layout(_BM, TOP_K, INTER // npes, MOE_HIDDEN // npes, npes)[
-                "bytes"
-            ]
-            self.tpx_fused = PeerBuffer(nb, cpu_group, rank, npes, dev)
-            self.tpx_fused.bytes.zero_()
+        if not self.use_kernels:
+            # stage 0 (every layer on SGLang's modules): no kernel module is imported and no kernel buffer is made;
+            # the peer handshake still runs (the guard's flags only), as the plumbing's check
+            self.scratch_k1 = self.scratch_attn = self.scratch_k2 = self.scratch_k3 = None
+            self.peers = PeerBuffer(guard.FLAG_BYTES, cpu_group, rank, npes, dev)
+            self.peers.bytes.zero_()
+            self.tpx_fused = None
+        else:
+            self._alloc_kernel_buffers(cpu_group)
         # row k = token k of the step
         self.q = torch.empty(MAX_TOKENS, Q_K, dtype=bf16, device=dev)
         self.k = torch.empty(MAX_TOKENS, KV_K, dtype=bf16, device=dev)
@@ -297,6 +357,10 @@ class MuseMonoRunner:
         self.scores = torch.empty(MAX_TOKENS, TOP_K, dtype=torch.float32, device=dev)
         self.xin = torch.empty(MAX_TOKENS, MOE_HIDDEN, dtype=bf16, device=dev)
         self.attn_in = torch.empty(MAX_TOKENS, HIDDEN, dtype=bf16, device=dev)
+        # K3's ring buddy: layer -> rank (r - 1)'s (w13, s13, w2, s2), or None
+        self.buddy_w = self._load_buddy() if BUDDY and self.use_kernels and not self.tpx and npes > 1 else None
+        if self.buddy_w is not None:
+            self._write_budtab()
         # K1 reads the cos / sin table of every token: a NoPE layer takes any table
         tables = [L.cos_sin for L in self.views if L.cos_sin is not None]
         if not tables:
@@ -319,6 +383,58 @@ class MuseMonoRunner:
         self.swa_rows = 0  # the sliding layers' (SWA) pool rows when it is head-major (``bind``), else 0
         self.swa_map = None
         self.windows = None
+
+
+    def _alloc_kernel_buffers(self, cpu_group) -> None:
+        """The launches' scratch and peer buffers (collective: every rank allocates them in the same order)."""
+        from sgl_amd_mono.muse_spark.gfx1250.layer import (
+            pf_table_bytes,
+            pf_table_offset,
+        )
+        from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import k3_scratch_layout
+        from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import (
+            k2_scratch_layout,
+            sym_bytes,
+            sym_init,
+        )
+
+        dev = self.device
+        # K1's scratch, then the code prefetch's table (entry (rows, layer): the next layer's kernel code)
+        self.scratch_k1 = torch.zeros(
+            pf_table_offset() + pf_table_bytes(), dtype=torch.uint8, device=dev
+        )
+        self.scratch_attn = torch.zeros(
+            max(scratch_bytes(kattn_scratch_layout(MAX_TOKENS, q)) for q in (1, 8)),
+            dtype=torch.uint8, device=dev,
+        )  # fmt: skip
+        self.scratch_k2 = torch.zeros(
+            scratch_bytes(k2_scratch_layout()), dtype=torch.uint8, device=dev
+        )
+        # the standalone K3's input: the expert input's MX FP8 blocks K2 stores in its scratch
+        self.xinq = _ptr(self.scratch_k2) + k2_scratch_layout()["k2_xinq"][0]
+        self.scratch_k3 = torch.zeros(
+            scratch_bytes(k3_scratch_layout()), dtype=torch.uint8, device=dev
+        )
+        # the peers' error flags follow the partial-row regions (Guard's flags_offset);
+        # the handshake is collective: every rank gets here (attach agreed first)
+        self.peers = PeerBuffer(
+            sym_bytes(self.npes) + guard.FLAG_BYTES, cpu_group, self.rank, self.npes, dev
+        )
+        self.peers.bytes.zero_()
+        sym_init(self.peers.bytes, self.npes)
+        # layers 0 / 61's FP8 TP-expert FFN as one launch (tpx_fp8x.build_fused): its gathered mids / y
+        # (tagged pairs) and the plain y it leaves in their own peer buffer (sized for the largest step it
+        # serves, 16 rows)
+        self.tpx_fused = None
+        if self.tpx and self.npes > 1:
+            from sgl_amd_mono.muse_spark.tpx_bf16 import _BM
+            from sgl_amd_mono.muse_spark.tpx_fp8x import fused_layout
+
+            nb = fused_layout(_BM, TOP_K, INTER // self.npes, MOE_HIDDEN // self.npes, self.npes)[
+                "bytes"
+            ]
+            self.tpx_fused = PeerBuffer(nb, cpu_group, self.rank, self.npes, dev)
+            self.tpx_fused.bytes.zero_()
 
     def set_deadline(self, seconds: float) -> None:
         """Every wait's deadline, as the guard block's clock ticks."""
@@ -367,6 +483,32 @@ class MuseMonoRunner:
             )
         return self._kattn[(rows, q_len, self.kv_rows, self.swa_rows)]
 
+    def k3_fbuf(self, rows: int) -> torch.Tensor:
+        """K3's reduced MoE output of its last launch (``k3_fbuf``: the experts' finalized rows summed over
+        the ranks, the unpooler's input), bf16 [rows, MOE_HIDDEN]: a view of the scratch (check mode)."""
+        from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import k3_scratch_layout
+
+        off, _ = k3_scratch_layout()["k3_fbuf"]
+        n = rows * MOE_HIDDEN * 2
+        return self.scratch_k3[off : off + n].view(torch.bfloat16).view(rows, MOE_HIDDEN)
+
+    def _go(self, launch, *args, stream) -> None:
+        """Run a FlyDSL launch. FlyDSL 0.5 traces a ``@flyc.jit`` launcher on every call before
+        its cache lookup (about half a second a K2 / K3 launch: an eager step, check mode's or a
+        width without a graph, took about a minute), so the first call of a launch compiles its
+        ``CompiledFunction`` (``flyc.compile``, which also runs that call) and later calls take its
+        positional fast path, which only packs the arguments (every launch argument here is a
+        runtime value: no ``Constexpr`` to freeze). A graph capture records the same launch."""
+        hit = self._compiled.get(id(launch))
+        if hit is not None:
+            hit[1](*args, stream)
+            return
+        import flydsl.compiler as flyc
+
+        compiled = flyc.compile(launch, *args, stream)
+        if compiled is not None:  # None: FlyDSL's COMPILE_ONLY mode (nothing ran)
+            self._compiled[id(launch)] = (launch, compiled)
+
     def k2_kernel(self, rows: int):
         if rows not in self._k2:
             from sgl_amd_mono.muse_spark.gfx1250.build_k2 import K2Build, build_k2
@@ -380,7 +522,9 @@ class MuseMonoRunner:
                     fault_after=self.fault_after,
                     trace=bool(TRACE_DIR),
                     fp8_pool=self.fp8_dense,
+                    xq_pre=True,  # also the expert input's MX FP8 blocks (k2_xinq), K3's input
                     pshard=self._pshard(rows),
+                    **k2_router_opts(rows),
                 )
             )
         return self._k2[rows]
@@ -399,6 +543,8 @@ class MuseMonoRunner:
                     trace=bool(TRACE_DIR),
                     fp8_unpool=self.fp8_dense,
                     tpx=self.tpx,
+                    xq_pre=True,  # reads K2's k2_xinq blocks (K3_WAVE 2 builds no other form)
+                    buddy=self.buddy_w is not None,  # (the copies loaded and k3_budtab written: BUDDY)
                 )
             )
         return self._k3[rows]
@@ -438,6 +584,10 @@ class MuseMonoRunner:
                     pf=CODE_PREFETCH,
                     plan_in=ATTN_PLAN,
                     bf16_exp=bf16_exp,
+                    buddy=self.buddy_w is not None and not bf16_exp,  # (no buddy copies of bf16 experts)
+                    **k2_router_opts(rows),
+                    **merged_handoff_opts(),
+                    bfree=K2_BFREE and self._pshard(rows),
                 )  # fmt: skip
             )
         return self._layer[key]
@@ -469,6 +619,10 @@ class MuseMonoRunner:
                     swa_rows=self.swa_rows,
                     kv5d=self.kv5d,
                     plan_in=ATTN_PLAN,
+                    buddy=self.buddy_w is not None,  # (the loop runs MXFP4 layers only)
+                    **k2_router_opts(rows),
+                    **merged_handoff_opts(),
+                    bfree=K2_BFREE and self._pshard(rows),
                 )
             )
         return self._layer_loop[key]
@@ -588,10 +742,81 @@ class MuseMonoRunner:
             0 if L.s2 is None else _ptr(L.s2),
         )
 
+    def _load_buddy(self) -> dict:
+        """Every MXFP4 layer's experts of the ring predecessor (rank r - 1), copied once: each rank sends its own
+        (w13, s13, w2, s2) to rank r + 1 over the TP group's device communicator; a byte sum of every tensor checks
+        each copy against its owner's."""
+        import time
+
+        import torch.distributed as dist
+        from sglang.srt.distributed import get_tp_group
+
+        group = get_tp_group().device_group
+        n, me = self.npes, self.rank
+        nxt = dist.get_global_rank(group, (me + 1) % n)
+        prv = dist.get_global_rank(group, (me - 1) % n)
+        t0, total, out = time.time(), 0, {}
+        sums_own, sums_got = [], []
+        for i, L in enumerate(self.views):
+            if L.kind != "mxfp4" or L.s13 is None or L.s2 is None:
+                continue
+            own = [t.view(torch.uint8) for t in (L.w13, L.s13, L.w2, L.s2)]
+            got = [torch.empty_like(t) for t in own]
+            ops = []
+            for a, b in zip(own, got):
+                ops += [dist.P2POp(dist.isend, a.contiguous(), nxt, group), dist.P2POp(dist.irecv, b, prv, group)]
+            for w in dist.batch_isend_irecv(ops):
+                w.wait()
+            out[i] = tuple(
+                g.view(o.dtype).view(o.shape) for g, o in zip(got, (L.w13, L.s13, L.w2, L.s2))
+            )
+            total += sum(g.numel() for g in got)
+            sums_own.append(torch.stack([t.view(torch.uint8).sum(dtype=torch.int64) for t in own]))
+            sums_got.append(torch.stack([g.sum(dtype=torch.int64) for g in got]))
+        own_s = torch.stack(sums_own) if sums_own else torch.zeros(0, 4, dtype=torch.int64, device=self.device)
+        got_s = torch.stack(sums_got) if sums_got else own_s.clone()
+        every = [torch.empty_like(own_s) for _ in range(n)]
+        dist.all_gather(every, own_s, group=group)
+        if not torch.equal(every[(me - 1) % n], got_s):
+            raise RuntimeError(f"Muse Spark K3 buddy: rank {me}'s copies of rank {(me - 1) % n}'s experts differ")
+        if me == 0:
+            print(
+                f"[muse mono] K3 buddy: every rank holds its ring predecessor's experts too ({len(out)} layers, "
+                f"{total / 2**30:.1f} GiB a rank, {time.time() - t0:.1f} s, byte sums checked)",
+                flush=True,
+            )
+        return out
+
+    def _write_budtab(self) -> None:
+        """K3's buddy table (``k3_budtab`` in K3's scratch, read by every K3 build with ``K3Build.buddy``): row
+        ``layer % LAYER_SLOTS`` holds the int64 addresses of rank r - 1's w13, s13, w2, s2 copies of that layer.
+        Written once, before any launch or capture."""
+        from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import k3_scratch_layout
+
+        lay = k3_scratch_layout()
+        if "k3_budtab" not in lay:
+            raise RuntimeError("Muse Spark K3 buddy: this K3 build has no k3_budtab region (TP 4 only)")
+        off, _ = lay["k3_budtab"]
+        tab = torch.zeros(LAYER_SLOTS * 4, dtype=torch.int64)
+        for i, w in self.buddy_w.items():
+            tab[(i % LAYER_SLOTS) * 4 : (i % LAYER_SLOTS) * 4 + 4] = torch.tensor([_ptr(t) for t in w], dtype=torch.int64)
+        self.scratch_k3[off : off + tab.numel() * 8].copy_(tab.view(torch.uint8).to(self.device))
+        torch.cuda.synchronize(self.device)
+
+    def experts_buddy(self, i: int) -> tuple:
+        """Layer ``i``'s ring-predecessor w13, s13, w2, s2 pointers (K3's buddy arguments)."""
+        if self.buddy_w is None or i not in self.buddy_w:
+            raise RuntimeError(f"Muse Spark layer {i}: no K3 buddy copies (SGLANG_AMD_MONO_MUSE_K3_BUDDY)")
+        return tuple(_ptr(t) for t in self.buddy_w[i])
+
     @staticmethod
     def _k2_layer(view) -> bool:
         """Whether a layer's K2 runs as a launch (MXFP4 layers, and the bf16-expert ones under BF16_K2 / BF16_MONO)."""
         return view.kind == "mxfp4" or BF16_K2 or BF16_MONO
+
+    def _runs(self, i: int) -> bool:
+        """Whether layer ``i`` takes the kernels (a covered layer K2 runs as a launch); else SGLang's layer."""
+        return self.use_kernels and i in self.covered and self._k2_layer(self.views[i])
 
     def merged(self, i: int, rows: int, q_len: int) -> bool:
         """Layer ``i`` runs as one launch (the attention, K2, K3 and, when the next
@@ -599,17 +824,24 @@ class MuseMonoRunner:
         L = self.views[i]
         return (
             self.use_layer
+            and i in self.covered
             and (L.kind == "mxfp4" or (BF16_MONO and not self.tpx and rows <= 16))
             and rows % q_len == 0
         )
 
     def _next_k1(self, i: int) -> bool:
-        return i + 1 < len(self.views) and self._k2_layer(self.views[i + 1])
+        return i + 1 < len(self.views) and self._runs(i + 1)
 
     def precompile(self, rows: int, q_len: int = 8) -> None:
         """Compile every launch of a width (FlyDSL's disk cache then serves the
         other ranks and the next start)."""
-        if not self.use_kernels:
+        if not self.use_kernels or not any(self._runs(i) for i in range(len(self.views))):
+            return
+        if self.cover == "moe":
+            # SGLang's attention, then K2 and K3 (the bf16-expert layers: K2, then SGLang's experts)
+            compile_only(self.k2_kernel(rows))
+            if any(self._runs(i) and v.kind == "mxfp4" for i, v in enumerate(self.views)):
+                compile_only(self.k3_kernel(rows))
             return
         compile_only(self.k1_kernel(rows))
         if rows % q_len == 0:
@@ -642,7 +874,7 @@ class MuseMonoRunner:
             compile_only(self.k2_kernel(rows))
             compile_only(self.k3_kernel(rows))
         elif any(
-            not self.merged(i, rows, q_len) and self._k2_layer(self.views[i])
+            not self.merged(i, rows, q_len) and self._runs(i)
             for i in range(len(self.views))
         ):
             compile_only(self.k2_kernel(rows))
@@ -757,7 +989,7 @@ class MuseMonoRunner:
             ]  # fmt: skip
         if self.use_loop:
             self._build_desc_tables()
-        if TRACE_DIR:
+        if TRACE_DIR and self.use_kernels:
             # the pinned host buffers before any capture (no host allocation inside
             # one); the save thread is CPU-only, so it may run through the captures
             regions = {
@@ -882,7 +1114,7 @@ class MuseMonoRunner:
         layer's attention input)."""
         L = self.views[i]
         kernels = self.use_kernels and rows % q_len == 0
-        if not (kernels and self._k2_layer(L)):
+        if not (kernels and self._runs(i)):
             out = self.modules[i](
                 positions, stream, forward_batch, attn_input=attn_input,
                 ffn_boundary=self.boundaries[i], pre_norm_dtype=pre_norm_dtype,
@@ -916,21 +1148,28 @@ class MuseMonoRunner:
         m = self.swa_map
         cur = torch.cuda.current_stream()
         cos_sin = L.cos_sin if L.cos_sin is not None else self.any_cos_sin
+        if self.cover == "moe":
+            o, gate = self._stock_attention(i, positions, attn_input, forward_batch)
+            self.o[:rows].copy_(o)
+            self.g[:rows].copy_(gate)
+            return self._k2_k3(i, rows, stream, pre_norm_dtype, cur)
         if ATTN_PLAN:
             if self._plan_layer < 0:
                 self._plan_layer = next(
-                    j for j, v in enumerate(self.views) if self._k2_layer(v)
+                    j for j in range(len(self.views)) if self._runs(j)
                 )
             if i == self._plan_layer:
                 # the step's attention plan, ahead of its first kernel launch (every step reaches this layer once,
                 # before any attention: no state to go stale)
                 lens = forward_batch.seq_lens
-                self.plan_kernel(rows, q_len)(
+                self._go(
+                    self.plan_kernel(rows, q_len),
                     _ptr(lens), int(lens.dtype == torch.int64), q_len if forward_batch.forward_mode.is_target_verify() else 0,
                     max(self.windows), 0, _ptr(self.scratch_attn), stream=cur,
                 )  # fmt: skip
         if self._k1_done != i:  # else the previous merged launch ran this layer's K1
-            self.k1_kernel(rows)(
+            self._go(
+                self.k1_kernel(rows),
                 _ptr(attn_input), _ptr(L.w_qkvg), _ptr(cos_sin), _ptr(positions), _ptr(slots), _ptr(m),
                 k_cache, v_cache, _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
                 _ptr(self.scratch_k1), _ptr(self.epoch), i, int(L.use_rope), int(is_swa),
@@ -949,7 +1188,8 @@ class MuseMonoRunner:
             kern = self.layer_kernel(
                 rows, q_len, next_k1, self._kind(i, rows, q_len), bf16_exp=bf16_exp
             )
-            kern(
+            self._go(
+                kern,
                 _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
                 _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta), _ptr(L.pre_w),
                 _ptr(L.w_router), 0, _ptr(L.bias), _ptr(self._pool_w(i, rows)), _ptr(L.xn_w),
@@ -967,20 +1207,64 @@ class MuseMonoRunner:
             if CODE_PREFETCH:
                 self._pf_note(i, rows, kern)
             return stream, self.attn_in[:rows]
-        self.kattn_kernel(rows, q_len)(
+        self._go(
+            self.kattn_kernel(rows, q_len),
             _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
             _ptr(self.epoch), i, stream=cur,
         )  # fmt: skip
-        self.k2_kernel(rows)(
+        return self._k2_k3(i, rows, stream, pre_norm_dtype, cur)
+
+    def _stock_attention(self, i: int, positions, attn_input, forward_batch):
+        """The "moe" cover: layer ``i``'s attention front and attention on SGLang's modules, as
+        ``MuseSpark1xAttention.forward`` runs them on a decode / verify step before its o norm-gate (the fused
+        projection + q / k norms + RoPE + KV cache write where the model takes them, else the unfused ops): the
+        attention output and the o_gate rows, bf16 [rows, Q_K] each (K2's inputs)."""
+        from sglang.srt.rocm_muse_spark.attention_kv_write import (
+            FUSED_QKV_CACHE,
+            QK_ROPE_CACHE,
+            qk_norm_rope_kv_write,
+            qkv_proj_norm_rope_kv_write,
+        )
+        from sglang.srt.rocm_muse_spark.model import _USE_FUSED_QK_NORM
+
+        a = self.modules[i].self_attn
+        fused_qk = QK_ROPE_CACHE and _USE_FUSED_QK_NORM
+        projected = (
+            qkv_proj_norm_rope_kv_write(a, positions, attn_input, forward_batch)
+            if FUSED_QKV_CACHE and fused_qk
+            else None
+        )
+        if projected is not None:
+            q, k, v, gate = projected
+            written = True
+        else:
+            qkv, _ = a.qkv_proj(attn_input)
+            q, k, v, gate = qkv.split([a.q_size, a.kv_size, a.kv_size, a.q_size], dim=-1)
+            out = qk_norm_rope_kv_write(a, positions, q, k, v, forward_batch) if fused_qk else None
+            written = out is not None
+            q, k = out if written else a.qk_norm_rope(positions, q, k)
+        return a.attn(q, k, v, forward_batch, save_kv_cache=not written), gate
+
+    def _k2_k3(self, i: int, rows: int, stream, pre_norm_dtype, cur):
+        """Layer ``i``'s K2 and K3 launches on the attention output ``self.o`` and gate ``self.g`` (the bf16-expert
+        layers: K2, then SGLang's experts and FFN boundary on K2's bf16 ``xin``; the MXFP4 layers: K3 on K2's MX FP8
+        blocks): (stream, next layer's attention input)."""
+        L = self.views[i]
+        last = i == len(self.modules) - 1
+        self._go(
+            self.k2_kernel(rows),
             _ptr(self.o), _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta),
             _ptr(L.pre_w), _ptr(L.w_router), 0, _ptr(L.bias), _ptr(self._pool_w(i, rows)),
             _ptr(L.xn_w), _ptr(self.ids), _ptr(self.scores), _ptr(self.xin), _ptr(self.scratch_k2),
             self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i, stream=cur,
         )  # fmt: skip
+        if self.k2_tap is not None:
+            self.k2_tap[i] = stream[:rows].clone()
         if L.kind != "mxfp4":
             return self._bf16_experts(i, rows, stream, pre_norm_dtype)
-        self.k3_kernel(rows)(
-            _ptr(self.xin), _ptr(self.ids), _ptr(self.scores), int(self.modules[i].mlp.local_expert_start),
+        self._go(
+            self.k3_kernel(rows),
+            self.xinq, _ptr(self.ids), _ptr(self.scores), int(self.modules[i].mlp.local_expert_start),
             *self._experts(i), _ptr(L.pen_w), _ptr(stream), _ptr(L.pfw),
             _ptr(L.alpha2), _ptr(L.beta2), _ptr(L.npw), _ptr(L.w_unpool_fp8 if self.fp8_dense else L.w_unpool), _ptr(self.attn_in),
             _ptr(self.scratch_k3), self.peers.local, _ptr(self.peers.addresses), self.rank,
@@ -1075,7 +1359,7 @@ class MuseMonoRunner:
             entries = []
             last_idx = len(self.modules) - 1
             for i, L in enumerate(self.views):
-                if L.kind != "mxfp4" or not self._next_k1(i):
+                if L.kind != "mxfp4" or i not in self.covered or not self._next_k1(i):
                     entries.append(None)
                     continue
                 k_cache, v_cache, is_swa = self.caches[i]
@@ -1177,11 +1461,12 @@ class MuseMonoRunner:
         if ATTN_PLAN:
             if self._plan_layer < 0:
                 self._plan_layer = next(
-                    j for j, v in enumerate(self.views) if self._k2_layer(v)
+                    j for j in range(len(self.views)) if self._runs(j)
                 )
             if start <= self._plan_layer < end:
                 lens = forward_batch.seq_lens
-                self.plan_kernel(rows, q_len)(
+                self._go(
+                    self.plan_kernel(rows, q_len),
                     _ptr(lens), int(lens.dtype == torch.int64),
                     q_len if forward_batch.forward_mode.is_target_verify() else 0,
                     max(self.windows), 0, _ptr(self.scratch_attn), stream=cur,
@@ -1190,7 +1475,8 @@ class MuseMonoRunner:
             L0 = self.views[start]
             k_cache0, v_cache0, is_swa0 = self.caches[start]
             cos_sin0 = L0.cos_sin if L0.cos_sin is not None else self.any_cos_sin
-            self.k1_kernel(rows)(
+            self._go(
+                self.k1_kernel(rows),
                 _ptr(attn_input), _ptr(L0.w_qkvg), _ptr(cos_sin0), _ptr(positions), _ptr(slots), _ptr(m),
                 k_cache0, v_cache0, _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
                 _ptr(self.scratch_k1), _ptr(self.epoch), start, int(L0.use_rope), int(is_swa0),
@@ -1225,7 +1511,8 @@ class MuseMonoRunner:
         )
         local_start = int(self.modules[start].mlp.local_expert_start)
         kern = self.layer_loop_kernel(rows, q_len)
-        kern(
+        self._go(
+            kern,
             _ptr(self.epoch), _ptr(desc_table), _ptr(self.q), _ptr(self.o), _ptr(self.g),
             _ptr(lens), _ptr(self.scratch_attn), _ptr(self.scratch_k1),
             _ptr(full_table), _ptr(swa_table),

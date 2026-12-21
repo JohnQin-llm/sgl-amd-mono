@@ -1,7 +1,7 @@
-"""K2 and K3 on eight gfx1250 GPUs (a TP 8 / EP 8 group, one process a GPU, a gloo
-group for the peer buffer).
+"""K2 and K3 on TP gfx1250 GPUs (a TP / EP group of ``config.TP``: 8, or 4 under
+SGLANG_AMD_MONO_MUSE_TP=4; one process a GPU, a gloo group for the peer buffer).
 
-K3 (EP 8): each rank holds its 32 experts as SGLang keeps them on gfx1250
+K3 (EP 8 / EP 4): each rank holds its 32 / 64 experts as SGLang keeps them on gfx1250
 (``prepare_gfx1250_a8w4_weights``, read in place; the test fills each rank's first
 EXPERTS_USED and routes only to those), the same ids / scores / x on every rank;
 every rank's stream and next attention input against the reference: each rank's
@@ -14,7 +14,8 @@ order, one rounding; then the boundary, router and pooler (whole, or ``pshard``:
 each rank its contiguous row slice of the pooler, the pooled rows exchanged).
 
 ``python test/kernels/test_muse_spark_tp8_gfx1250.py k3|k2 [rows] [pshard] [trace]``
-(also collected by pytest when eight GPUs are present)."""
+(also collected by pytest when TP GPUs are present). Under SGLANG_AMD_MONO_K3_WAVE=2 (the server's form) K3
+is the ``xq_pre`` build, its input K2's MX FP8 blocks."""
 
 import os
 import sys
@@ -24,8 +25,10 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-NP = 8
-E_RANK = 32  # experts a rank
+from sgl_amd_mono.muse_spark.gfx1250.config import LOCAL_EXPERTS, TP  # noqa: E402
+
+NP = TP
+E_RANK = LOCAL_EXPERTS  # experts a rank
 EXPERTS_USED = 4  # experts a rank the test routes to (the table's prefix)
 K3_LAYER = 9
 K2_LAYER = 5
@@ -181,12 +184,20 @@ def _k3_worker(rank, rows, trace, q):
     scratch = torch.zeros(scratch_bytes(lay), dtype=torch.uint8, device=dev)
     peers = _peers(scratch_bytes(k3_sym_layout(NP)) + guard.FLAG_BYTES, rank, dev)
     epoch = T._epoch(dev, 5.0)
-    launch = build_k3(K3Build(tokens=rows, npes=NP, trace=trace))
+    from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import K3_WAVE
+
+    xq = K3_WAVE == 2  # the server's ring build reads K2's MX FP8 blocks
+    launch = build_k3(K3Build(tokens=rows, npes=NP, trace=trace, xq_pre=xq))
+    x_arg = xin
+    if xq:
+        from test_muse_spark_k2_gfx1250 import _xq_ref
+
+        x_arg = _xq_ref(xin)
     got = stream.clone()
 
     def once():
         launch(
-            xin.data_ptr(), ids.data_ptr(), scores.data_ptr(), rank * E_RANK,
+            x_arg.data_ptr(), ids.data_ptr(), scores.data_ptr(), rank * E_RANK,
             g13.data_ptr(), gs13.data_ptr(), g2.data_ptr(), gs2.data_ptr(),
             w["pen_w"].data_ptr(), got.data_ptr(), w["pfw"].data_ptr(),
             w["alpha"].data_ptr(), w["beta"].data_ptr(), w["npw"].data_ptr(),
@@ -417,7 +428,7 @@ def _assert_ok(res):
 
 eight = pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.cuda.device_count() >= NP),
-    reason="needs eight GPUs",
+    reason=f"needs {NP} GPUs",
 )
 
 
@@ -508,4 +519,7 @@ if __name__ == "__main__":
     rows = int(sys.argv[2]) if len(sys.argv) > 2 else 8
     pshard = "pshard" in sys.argv[3:]
     trace = "trace" in sys.argv[3:]
-    report(which, run(which, rows, pshard, trace))
+    res = run(which, rows, pshard, trace)
+    report(which, res)
+    _assert_ok(res)
+    print("PASS")
