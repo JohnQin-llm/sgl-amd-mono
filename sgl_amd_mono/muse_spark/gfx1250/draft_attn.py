@@ -5,7 +5,11 @@ attention.py``) at the draft's geometry: head_dim 128, one KV head a rank (8 que
 heads of it), fp8 page-16 cache [slot, 1, 128], the block's eight queries all see
 all eight block keys (an encoder-only layer) and the prefix's last ``window`` keys
 (the window from the prefix's end, not the row's), the page ids straight from
-``req_to_token`` (the slot of a page's first key / 16). A page is 2 KB, four async
+``req_to_token`` (the slot of a page's first key / 16). As SGLang's draft attention
+(``dflash_draft_splitkv``: the block's own K / V are the extend K / V), the block's
+keys come from the bf16 rows D-pre stored beside q, not from the fp8 cache: the
+chunk loop masks them, and each level-2 merge folds in the block's (m, l, O) in fp32
+(P not rounded). A page is 2 KB, four async
 copies a wave (32 lanes x 16 B); a chunk's K / V are sixteen; the key-split tree
 folds in two rounds (half the waves a round); the merge jobs fold 128 dims in two
 passes of 64. The gfx1250 operand layouts (WMMA, ``ds_load_tr8_b64``) are
@@ -26,13 +30,20 @@ from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     ballot,
+    bf2_f32,
+    butterfly,
     hw_exp2,
     lane_gather,
     permlane_swap,
     rsrc,
+    uniform,
+    uniform64,
     wmma_bf16,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, pair_layout
+from sgl_amd_mono.muse_spark import (
+    TP,  # a build's TP degree unless its key names another
+)
 from sgl_amd_mono.muse_spark.gfx1250.config import LOG2E, MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     TRACE_LAYERS,
@@ -55,28 +66,62 @@ from sgl_amd_mono.muse_spark.gfx1250.stages.attention import (
     tr8_offset,
 )
 
-# the draft's geometry (a rank of TP 8)
+# the draft's geometry (a rank of TP ``tp``: 8 KV heads in all, 8 query heads each)
 HEAD_DIM = 128
-LOCAL_KV_HEADS = 1
+ALL_KV_HEADS = 8
 GQA = 8  # query heads a KV head on a rank
-Q_K = GQA * LOCAL_KV_HEADS * HEAD_DIM  # 1024: the q and attention-output widths
+
+
+def local_kv_heads(tp: int) -> int:
+    assert tp in (4, 8), tp
+    return ALL_KV_HEADS // tp
+
+
+LOCAL_KV_HEADS = local_kv_heads(TP)  # 1 at TP 8
+Q_K = GQA * LOCAL_KV_HEADS * HEAD_DIM  # 1024: the q and attention-output widths at TP 8
 D_STEPS = HEAD_DIM // 32  # 4 WMMA k-steps over the dims
 D_TILES = HEAD_DIM // 16  # 8 dim tiles of the PV WMMA
 MAX_PARTS = (
     16  # partitions a request at most: a window of 2048 + 8 keys spans fewer chunks
 )
 IDS_CHUNKS = 16  # chunks whose page ids a task stages in LDS (the window's)
+# each merge's o flag in O_COPIES copies (``o_flag_stride`` pairs apart), D-post's CTA b polling copy
+# b % O_COPIES: a line's pollers BLOCKS / O_COPIES CTAs, not every CTA
+O_COPIES = 16
 PART_ROW = 4 + HEAD_DIM  # fp32 words a partial row: (m, l, pad, pad, O[128])
 Q_PITCH = HEAD_DIM + 8  # the Q tile's LDS pitch (bf16 elements, 16 B aligned rows)
+
+
+def o_flag_stride(n_flags: int) -> int:
+    """Pairs between two copies of the ``n_flags`` o flags: whole 128 B lines."""
+    return -(-n_flags // 16) * 16
 
 
 def attn_rows(q_len: int) -> int:
     return q_len * GQA
 
 
-def dattn_scratch_layout(tokens: int, q_len: int) -> dict:
+def _i32_at(buf, wide, i):
+    """int32 element i of ``buf`` (or the low word of its int64 element: ``wide`` != 0)."""
+    return fx.Int32(
+        bo.buffer_load(
+            rsrc(buf), (wide != 0).select(2 * i, i), vec_width=1, dtype=T.i32
+        )
+    )
+
+
+def _pick(vals, r):
+    """vals[r] for a traced index r (a select chain over a launch's few requests)."""
+    v = vals[0]
+    for i in range(1, len(vals)):
+        v = (r == i).select(vals[i], v)
+    return v
+
+
+def dattn_scratch_layout(tokens: int, q_len: int, tp: int = TP) -> dict:
     """D-attn's scratch (a "pair" is 8 bytes): the tasks' partial rows, a flag a
     task, the level-2 records and flags, the trace."""
+    LOCAL_KV_HEADS = local_kv_heads(tp)
     R = tokens // q_len
     rows = attn_rows(q_len)
     tiles = (rows + 15) // 16
@@ -114,6 +159,8 @@ SLOT_WORDS = (
     2 * KEY_TILES * PAGE_WORDS + V_SKEW
 )  # a ring slot: a wave's chunk, its K pages then its V pages
 TAU = 8.0  # a row's reference max moves only when a chunk's max exceeds it by this (log2 units): P <= 256
+# the CTA's first task's prefix pages issued before the head flags
+EARLY_KV = True
 DIRECT_MAX = (
     16  # partitions a level-2 job folds itself (four a lane); more go through level 1
 )
@@ -157,15 +204,25 @@ def lds_views(loop, tree):
 
 
 @flyc.jit
-def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
+def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
     """D-attn's work on this CTA for ``c["S"]`` rows, ``c["QL"]`` a request.
     ``o_flag`` (a mailbox region): each level-2 merge raises its (request, KV
     head, row tile)'s flag once its o rows are out (a launch that goes on to K2);
     ``o_box`` (a mailbox region, [token][Q_K] bf16 pairs): the o rows go there as
     tagged pairs instead (a launch whose o GEMV polls them). ``prefetch()`` (a
     later stage's weights) is issued after this CTA's attention tasks, before its
-    merge jobs; its result is returned."""
+    merge jobs; its result is returned.
+
+    ``c["plan"]`` (``dattn_plan``, the launch's): each request's keys and req_pool
+    row, and this CTA's first task's first block of page ids, read once before
+    D-draft's layer loop (the requests and the page table are the step's, every
+    layer's): a layer's task and merge math then reads no memory before its head
+    flags. ``plan_only``: return that plan (``dattn_plan``)."""
     S, QL = c["S"], c["QL"]
+    LOCAL_KV_HEADS = c["KVH"]  # the rank's KV heads
+    Q_K = GQA * LOCAL_KV_HEADS * HEAD_DIM
+    # a row of ``q``: q heads, the block's k heads, v heads
+    QKV_W = Q_K + 2 * LOCAL_KV_HEADS * HEAD_DIM
     tid, bid, lane, wave = c["tid"], c["bid"], c["lane"], c["wave"]
     put, put_bf, poll = c["put"], c["put_bf"], c["poll"]
     part_w, pflag, l2_w, l2flag = c["part"], c["pflag"], c["l2"], c["l2flag"]
@@ -188,41 +245,36 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         a["part_in"],
     )
     lens64, rpi64 = a["lens64"], a["rpi64"]
+    plan = c.get("plan")
+    if const_expr(plan_only):
+        # one round trip: every request's keys and row at once (wave-uniform)
+        plan = {
+            "lens": [uniform(_i32_at(a["seq_lens"], lens64, fx.Int32(rr))) + extra for rr in range(R)],
+            "rpis": [uniform(_i32_at(a["req_pool"], rpi64, fx.Int32(rr))) for rr in range(R)],
+        }  # fmt: skip
     qk_scale = a["scale_bits"].bitcast(fx.Float32) * fx.Float32(LOG2E)
     k_base, v_base = fx.Int64(a["k_cache"]), fx.Int64(a["v_cache"])
     r_pt = rsrc(a["page_table"], a["table_bytes"])
     r_q = rsrc(a["q"])
     r_part = rsrc(part_w.value)
     r_l2 = rsrc(l2_w.value)
-    # q and the block's K / V from this launch's D-pre (``hflag``): past the L2
+    # q and the block's K / V from this launch's D-pre (``hflag``): past the L2 (the
+    # prefix's K / V, from earlier launches, through it: ``issue``)
     hflag, xcm = c.get("hflag"), c.get("xcm", 0)
     kv_policy = CM_DEV if hflag is not None else 0
     stamp(c, 0)
 
     def req_pool_of(r):
         """Request r's row of ``req_to_token`` (int32, or the low word of its int64)."""
-        return fx.Int32(
-            bo.buffer_load(
-                rsrc(a["req_pool"]),
-                (rpi64 != 0).select(2 * r, r),
-                vec_width=1,
-                dtype=T.i32,
-            )
-        )
+        if const_expr(plan is not None):
+            return _pick(plan["rpis"], r)
+        return _i32_at(a["req_pool"], rpi64, r)
 
     def seq_len_of(r):
         """Request r's keys (int32, or the low word of its int64), the step's rows included."""
-        return (
-            fx.Int32(
-                bo.buffer_load(
-                    rsrc(a["seq_lens"]),
-                    (lens64 != 0).select(2 * r, r),
-                    vec_width=1,
-                    dtype=T.i32,
-                )
-            )
-            + extra
-        )
+        if const_expr(plan is not None):
+            return _pick(plan["lens"], r)
+        return _i32_at(a["seq_lens"], lens64, r) + extra
 
     def chunk_range(keys, qpos_lo):
         """The chunks [lo, hi) of a request with ``keys`` keys a window from its
@@ -314,10 +366,33 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         cc_i = fx.min(c_lo + idx // PPC, c_last)
         return fx.Int32(bo.buffer_load(r_pt, rpi * table_stride + (cc_i * PPC + idx % PPC) * 16, vec_width=1, dtype=T.i32))  # fmt: skip
 
+    def issue_pages_h(h, cc, sl, b_lo, policy: int):
+        """Chunk cc's four pages of KV head h (this wave's keys) -> ring slot sl (always
+        4 PAGE_DMAS copies: the counts), their page ids from ``ids`` (block b_lo's)."""
+        ks = wave
+        slot = wring + sl * SLOT_WORDS
+        for kt in range_constexpr(KEY_TILES):
+            pg = fx.ptr_load(ids + ((cc - b_lo) * PPC + 2 * ks + kt))  # uniform
+            row0 = (fx.Int64(pg) * 16 * LOCAL_KV_HEADS + h) * HEAD_DIM
+            for j in range_constexpr(PAGE_DMAS):
+                blk = j * WAVE + lane  # (key blk % 16, dims chunk blk / 16) of the page
+                voff = (blk % 16) * (LOCAL_KV_HEADS * HEAD_DIM) + (blk // 16) * 16
+                lds_dma_16(
+                    k_base + row0, slot + (kt * PAGE_WORDS + j * WAVE * 4), voff, policy
+                )
+                lds_dma_16(
+                    v_base + row0,
+                    slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW + j * WAVE * 4),
+                    voff,
+                    policy,
+                )
+
     # ============================================ attention tasks
-    def attn_task(r, h, rt0, p, pre_id, use_pre):
+    def attn_task(r, h, rt0, p, pre_id, use_pre, early=None):
         """Row tiles rt0 .. rt0 + NT of (request r, KV head h) over partition p: one
-        K / V load and one V^T staging a chunk serve every tile of the task."""
+        K / V load and one V^T staging a chunk serve every tile of the task. ``early``
+        (the CTA's first task): (e0, e1) whether this wave's pages of the first block's
+        first two chunks were issued before the head flags (``ids`` staged then too)."""
         keys = seq_len_of(r)
         ctx = keys - QL
         ks = wave  # this wave's key split
@@ -331,7 +406,11 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
             qv = fx.Vector(
                 bo.buffer_load(
                     r_q,
-                    (t * Q_K + (h * GQA + fx.min(row, ROWS - 1) % GQA) * HEAD_DIM + d0)
+                    (
+                        t * QKV_W
+                        + (h * GQA + fx.min(row, ROWS - 1) % GQA) * HEAD_DIM
+                        + d0
+                    )
                     // 2,
                     vec_width=4,
                     dtype=T.i32,
@@ -388,30 +467,20 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
             tr8_offset(lane) // 4
         )  # this lane's word in a V 16 x 16 tile (8 B aligned)
 
+        def issue_pages(cc, sl, b_lo, policy: int):
+            issue_pages_h(h, cc, sl, b_lo, policy)
+
         def issue(cc, sl, b_lo):
-            """Chunk cc's four pages -> ring slot sl (always 4 PAGE_DMAS copies: the counts)."""
-            slot = wring + sl * SLOT_WORDS
-            for kt in range_constexpr(KEY_TILES):
-                pg = fx.ptr_load(ids + ((cc - b_lo) * PPC + 2 * ks + kt))  # uniform
-                row0 = (fx.Int64(pg) * 16 * LOCAL_KV_HEADS + h) * HEAD_DIM
-                for j in range_constexpr(PAGE_DMAS):
-                    blk = (
-                        j * WAVE + lane
-                    )  # (key blk % 16, dims chunk blk / 16) of the page
-                    voff = (blk % 16) * (LOCAL_KV_HEADS * HEAD_DIM) + (blk // 16) * 16
-                    lds_dma_16(
-                        k_base + row0,
-                        slot + (kt * PAGE_WORDS + j * WAVE * 4),
-                        voff,
-                        kv_policy,
-                    )
-                    lds_dma_16(
-                        v_base + row0,
-                        slot
-                        + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW + j * WAVE * 4),
-                        voff,
-                        kv_policy,
-                    )
+            """Chunk cc's pages into ring slot sl: a chunk holding a key of the block
+            (whose K / V this launch's D-pre stored, ``kv_policy``) past the L2; the
+            prefix's chunks (earlier launches' K / V) through it, plain loads."""
+            if const_expr(kv_policy == 0):
+                issue_pages(cc, sl, b_lo, 0)
+            else:
+                if (cc + 1) * CHUNK > ctx:
+                    issue_pages(cc, sl, b_lo, kv_policy)
+                else:
+                    issue_pages(cc, sl, b_lo, 0)
 
         def pair_max(v):
             """The max over the two lanes sharing a row (l16, l16 + 16)."""
@@ -443,9 +512,17 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                     fx.ptr_store(slot0 // 16, ids + idx)
             gpu.barrier()
             # only real chunks go out; the wait below counts what is in flight
-            issue(b_lo, 0, b_lo)
-            if b_lo + 1 <= b_last:
-                issue(b_lo + 1, 1, b_lo)
+            if const_expr(early is None):
+                issue(b_lo, 0, b_lo)
+                if b_lo + 1 <= b_last:
+                    issue(b_lo + 1, 1, b_lo)
+            else:
+                first = use_pre & (b == 0)
+                if ~(first & early[0]):
+                    issue(b_lo, 0, b_lo)
+                if b_lo + 1 <= b_last:
+                    if ~(first & early[1]):
+                        issue(b_lo + 1, 1, b_lo)
             for cc in range(b_lo, b_hi):
                 sl = (cc - b_lo) % 2
                 slot = wring + sl * SLOT_WORDS
@@ -468,7 +545,9 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                         w = fx.Vector(fx.ptr_load(widx, result_type=V4I))
                         kb.append(fp8_words_to_bf16([w[e] for e in range(4)]))
                 # ---- S^T: tile (it, kt): row l16, keys 8 g2 + e of key tile kt; scaled and masked
-                inner = (cc != c_last) & (cc != lo)  # a chunk with no masked key
+                # (the prefix's keys only: the block's are the merge's, in bf16)
+                # (a chunk with no masked key)
+                inner = (cc != lo) & ((cc + 1) * CHUNK <= ctx)
                 sc = []  # [it][kt * 8 + e]
                 mx = []
                 for it in range_constexpr(NT):
@@ -479,7 +558,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                             st = wmma_bf16(kb[kt * D_STEPS + step], qa[it][step], st)
                         for e in range_constexpr(8):
                             kidx = key0 + kt * TILE + 8 * g2 + e
-                            ok = row_live[it] & (inner | ((kidx < keys) & ((window == 0) | ((ctx - kidx) <= window))))  # fmt: skip
+                            ok = row_live[it] & (inner | ((kidx < ctx) & ((window == 0) | ((ctx - kidx) <= window))))  # fmt: skip
                             vals.append(
                                 ok.select(fx.Float32(st[e]) * qk_scale, fx.Float32(NEG))
                             )
@@ -656,17 +735,51 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
             local % np_r,
         )
 
+    # the tasks from the first CTA past D-pre's head-row jobs (``draft_attn_half.stage_heads_w``:
+    # job j on CTA j, (GQA + 2) KV heads' rows a token), wrapping: in D-draft those CTAs have no
+    # heads stage, so their page ids and early pages are in before the head flags
+    head_jobs = (GQA + 2) * LOCAL_KV_HEADS * S
+    tb = (bid + (BLOCKS - head_jobs if head_jobs < BLOCKS else 0)) % BLOCKS
     # this CTA's first task's first block of page ids, loaded before the head flags (the
     # request's req_to_token row does not depend on this launch): the dependent
     # req_pool -> table round trips overlap the wait instead of following Q
-    rq0, hq0, rtq0, pq0 = job_of(fx.min(bid, total - 1))
-    pre_id = first_ids(rq0, pq0)
+    rq0, hq0, rtq0, pq0 = job_of(fx.min(tb, total - 1))
+    if const_expr(plan_only):
+        return {**plan, "pre_id": first_ids(rq0, pq0)}
+    if const_expr(plan is None):
+        pre_id = first_ids(rq0, pq0)
+    else:
+        pre_id = plan["pre_id"]
+    early = None
+    if const_expr(hflag is not None and EARLY_KV):
+        # the first task's first two chunks' pages of the prefix (an earlier launch's K / V)
+        # in flight over the head flags: a wave's pages hold no key of the block (``ctx`` on)
+        keys0 = seq_len_of(rq0)
+        ctx0 = keys0 - QL
+        lo0, hi0 = chunk_range(keys0, 0)
+        c_lo0 = fx.max(lo0, lo0 + pq0 * (part // CHUNK))
+        c_hi0 = fx.min(hi0, lo0 + (pq0 + 1) * (part // CHUNK))
+        b_last0 = fx.min(c_lo0 + IDS_CHUNKS, c_hi0) - 1
+        k_end = (wave + 1) * KEYS_PER_WAVE
+        e0 = (tb < total) & (c_lo0 * CHUNK + k_end <= ctx0)
+        e1 = e0 & (c_lo0 + 1 <= b_last0) & ((c_lo0 + 1) * CHUNK + k_end <= ctx0)
+        early = (e0, e1)
+        if tb < total:
+            if tid < IDS_CHUNKS * PPC:
+                fx.ptr_store(pre_id // 16, ids + tid)
+            gpu.barrier()
+            if e0:
+                issue_pages_h(hq0, c_lo0, 0, c_lo0, 0)
+            if e1:
+                issue_pages_h(hq0, c_lo0 + 1, 1, c_lo0, 0)
+    stamp(c, 8)  # the first task's page ids staged (its early pages issued)
     if const_expr(hflag is not None):
-        if bid < total:
+        if tb < total:
             poll_flags(c, [(hflag, c["h_flags"])])
-    for job in range(bid, total, BLOCKS):
+        stamp(c, 6)  # the head flags in
+    for job in range(tb, total, BLOCKS):
         r, h, rt0, p = job_of(job)
-        attn_task(r, h, rt0, p, pre_id, job == bid)
+        attn_task(r, h, rt0, p, pre_id, job == tb, early)
     stamp(c, 1)  # the attention tasks done
     pre = prefetch() if prefetch is not None else None
 
@@ -745,6 +858,72 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
             m, l, o0, o1 = mn, l * a1 + l2 * a2, o0 * a1 + p0 * a2, o1 * a1 + p1 * a2
         return m, l, o0, o1
 
+    def own_record(r, h, row, d0s):
+        """(m, l, O at dims ``d0s[i]`` .. + 7 a pass) of row ``row`` of (request r, KV head h) over the
+        block's own QL keys, as SGLang's last split: K / V the bf16 rows D-pre stored in ``q`` (not the
+        fp8 cache), fp32 products, scores and P. A row's 32 lanes (dch, pl): the scores of keys pl and
+        pl + 4 over dims 16 dch .. + 15, summed over the dch lanes, then every lane gathers all QL."""
+        assert QL == 8 and MERGE_LANES == 4 and WAVE == 32
+
+        def raw8(i):
+            """bf16 elements i .. i + 7 of ``q``: one 16 B load (four words)."""
+            return fx.Vector(
+                bo.buffer_load(
+                    r_q, i // 2, vec_width=4, dtype=T.i32, cache_modifier=xcm
+                )
+            )
+
+        def f32s(w):
+            vals = []
+            for e in range_constexpr(4):
+                lo_, hi_ = bf2_f32(fx.Int32(w[e]))
+                vals += [lo_, hi_]
+            return vals
+
+        t = r * QL + row // GQA
+        q_at = t * QKV_W + (h * GQA + row % GQA) * HEAD_DIM + dch * 16
+        k_at = (r * QL) * QKV_W + (GQA * LOCAL_KV_HEADS + h) * HEAD_DIM + dch * 16
+        v_at = (r * QL) * QKV_W + (GQA * LOCAL_KV_HEADS + LOCAL_KV_HEADS + h) * HEAD_DIM
+        # every load in flight at once (words, unpacked where used)
+        qw = [raw8(q_at), raw8(q_at + 8)]
+        kw = [[raw8(k_at + (pl + 4 * k2) * QKV_W + 8 * x) for x in range(2)] for k2 in range(2)]  # fmt: skip
+        vw = [[raw8(v_at + j * QKV_W + d0) for j in range(QL)] for d0 in d0s]
+        qv = f32s(qw[0]) + f32s(qw[1])
+        part = []
+        for k2 in range_constexpr(2):
+            kv = f32s(kw[k2][0]) + f32s(kw[k2][1])
+            s_ = qv[0] * kv[0]
+            for e in range_constexpr(1, 16):
+                s_ = s_ + qv[e] * kv[e]
+            part.append(butterfly(s_, (4, 8, 16)))
+        q0 = lane - pl  # the quad's first lane
+        sc = [None] * QL
+        for src in range_constexpr(MERGE_LANES):
+            for k2 in range_constexpr(2):
+                g = lane_gather(part[k2].bitcast(fx.Int32), q0 + src)
+                sc[src + 4 * k2] = g.bitcast(fx.Float32) * qk_scale
+        m_o = sc[0]
+        for j in range_constexpr(1, QL):
+            m_o = fx.max(m_o, sc[j])
+        ps = [hw_exp2(sc[j] - m_o) for j in range(QL)]
+        l_o = ps[0]
+        for j in range_constexpr(1, QL):
+            l_o = l_o + ps[j]
+        outs = []
+        for pi in range_constexpr(len(d0s)):
+            v0 = f32s(vw[pi][0])
+            acc = [ps[0] * v0[e] for e in range(8)]
+            for j in range_constexpr(1, QL):
+                vj = f32s(vw[pi][j])
+                acc = [acc[e] + ps[j] * vj[e] for e in range(8)]
+            outs.append(
+                (
+                    fx.Vector.from_elements(acc[:4], fx.Float32),
+                    fx.Vector.from_elements(acc[4:], fx.Float32),
+                )
+            )
+        return m_o, l_o, outs
+
     def merge_l1(r, h, rt, g):
         """Level-1 job: partitions [g PPG, (g + 1) PPG) of (request r, head h) for
         row tile rt, folded four lanes a (row, 8 dims) -> a level-2 record (two
@@ -801,10 +980,23 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         np_r = n_parts_of(r)
         direct = np_r <= DIRECT_MAX
         row = fx.min(rt * 16 + row16, ROWS - 1)
+        if const_expr(one_pass is None):
+            passes = list(range(D_PASSES))
+        else:
+            passes = [
+                one_pass
+            ]  # (this CTA's pass of the dims; another CTA does the other)
+        # the block's own keys first, while the tasks run: D-pre's rows (this launch's
+        # with a head flag region: their flags first)
+        if const_expr(hflag is not None):
+            poll_flags(c, [(hflag, c["h_flags"])])
+        m_o, l_o, o_own = own_record(r, h, row, [(dch + 8 * dp) * 8 for dp in passes])
+        stamp(c, 11)  # (trace) the block's own record issued
         # the source records: the partitions themselves (at most GROUPS of them), or
         # the level-1 records; one resource over the selected base address
         if direct:
             poll_flags(c, [(pflag, pflag_at(r, h, rt, 0), np_r)])
+            stamp(c, 7)  # a merge job's partition flags in
         else:
             poll_flags(
                 c,
@@ -816,11 +1008,13 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                     )
                 ],
             )
-        lay = dattn_scratch_layout(S, QL)
+        lay = dattn_scratch_layout(S, QL, c["tp"])
         nb = direct.select(
             fx.Int64(lay["attn_part"][1] * 8), fx.Int64(lay["attn_l2"][1] * 8)
         )
-        r_src = rsrc(direct.select(part_w.value, l2_w.value), nb)
+        # (wave-uniform: from a select the compiler takes as divergent, each load went in a
+        # waterfall loop that first waits for every earlier load, a round trip a record)
+        r_src = rsrc(uniform64(direct.select(part_w.value, l2_w.value)), uniform64(nb))
         # both passes' records in flight at once; a lane's records past the partitions
         # (groups) load from past the region's end: zeros, no traffic (they were clamped
         # repeats, folded out by ``ok``)
@@ -829,15 +1023,13 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         ]  # partitions (direct) or groups (g < GROUPS)
         dead = fx.Int32(0x3FFFFF00)
         idxs = [direct.select(g < np_r, g < GROUPS).select(direct.select(part_row(r, h, fx.min(g, np_r - 1), row), l2_row(r, h, rt, fx.min(g, GROUPS - 1), row16)), dead) for g in gs]  # fmt: skip
-        if const_expr(one_pass is None):
-            passes = list(range(D_PASSES))
-        else:
-            passes = [
-                one_pass
-            ]  # (this CTA's pass of the dims; another CTA does the other)
         recs = [
             [load_rec(r_src, idx, (dch + 8 * dp) * 8) for idx in idxs] for dp in passes
         ]
+        if const_expr(c.get("trace_on", False)):
+            # (trace builds: the stamp after the records' arrival)
+            rocdl.s_wait_loadcnt(0)
+            stamp(c, 12)  # (trace) the records (and the block's K / V) in
         for pi in range_constexpr(len(passes)):
             dp = passes[pi]
             d0 = (dch + 8 * dp) * 8
@@ -849,6 +1041,16 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                 ok = direct.select(gs[k] < np_r, gs[k] < GROUPS)
                 m, l, o0, o1 = fold_rec(m, l, o0, o1, recs[pi][k], ok)
             m, l, o0, o1 = combine_lanes(m, l, o0, o1)
+            if const_expr(pi == 0):
+                stamp(c, 13)  # (trace) pass 0's records folded, lanes combined
+            # the block's record (its max a real score: no "no key yet" case)
+            mn = fx.max(m, m_o)
+            a1 = hw_exp2(m - mn)
+            a2 = hw_exp2(m_o - mn)
+            m, l = mn, l * a1 + l_o * a2
+            o0, o1 = o0 * a1 + o_own[pi][0] * a2, o1 * a1 + o_own[pi][1] * a2
+            if const_expr(pi == 0):
+                stamp(c, 14)  # (trace) the first pass's block record folded in
             if (pl == 0) & (rt * 16 + row16 < ROWS):
                 inv = fx.Float32(1.0) / l
                 t = r * QL + (rt * 16 + row16) // GQA
@@ -865,12 +1067,14 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                         at,
                         cache_modifier=CM_DEV,
                     )
+        stamp(c, 9)  # (trace) the records folded, the o rows' stores issued
         if const_expr(o_flag is not None):
             # the (request, head, row tile)'s o rows are out: its flag, for the og tasks
             release_stores()
             gpu.barrier()
-            if tid == 0:
-                put(o_flag, (r * LOCAL_KV_HEADS + h) * ROW_TILES + rt, fx.Int32(1))
+            stamp(c, 10)  # (trace) the o rows' stores done
+            if tid < O_COPIES:
+                put(o_flag, tid * o_flag_stride(R * LOCAL_KV_HEADS * ROW_TILES) + (r * LOCAL_KV_HEADS + h) * ROW_TILES + rt, fx.Int32(1))  # fmt: skip
 
     for j in range(mbid, n_l1, BLOCKS):
         g = j % GROUPS
@@ -910,6 +1114,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple  # noqa: E402
 from sgl_amd_mono.common.sync import Mailbox, sreg  # noqa: E402
 from sgl_amd_mono.muse_spark.gfx950 import compat  # noqa: E402
 from sgl_amd_mono.muse_spark.gfx1250.device import step_tag  # noqa: E402
+from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import DEV_GAP, PEER_GAP  # noqa: E402
 
 BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
@@ -928,6 +1133,7 @@ class DAttnBuild(msgspec.Struct, frozen=True):
     fault_site: int = 0
     fault_after: int = 0
     trace: bool = False
+    tp: int = TP
 
 
 def _attn_views(lds):
@@ -938,7 +1144,7 @@ def dattn_context(
     key: DAttnBuild, lds, args: dict, scratch, tag, layout: dict, layer=None
 ) -> dict:
     tid = fx.thread_idx.x
-    mb = Mailbox(tag)
+    mb = Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP)
     c = {
         "S": key.tokens,
         "QL": key.q_len,
@@ -954,6 +1160,8 @@ def dattn_context(
         "args": args,
         "trace_on": key.trace,
         "layer": layer,
+        "tp": key.tp,
+        "KVH": local_kv_heads(key.tp),
     }
     for region in ("attn_part", "attn_pflag", "attn_l2", "attn_l2flag", "attn_trace"):
         c[region[5:]] = sreg(
@@ -962,10 +1170,19 @@ def dattn_context(
     return c
 
 
+def dattn_plan(key: DAttnBuild, lds, args: dict, scratch) -> dict:
+    """``run_dattn``'s plan for a launch (``args``: its D-attn arguments, the caches
+    any layer's), for ``c["plan"]`` of each of its D-attn stages."""
+    c = dattn_context(key, lds, args, scratch, 0, dattn_scratch_layout(key.tokens, key.q_len, key.tp))  # fmt: skip
+    c["trace_on"] = False
+    return run_dattn(c, plan_only=True)
+
+
 def build_dattn(key: DAttnBuild):
     """``@flyc.jit`` launcher of D-attn for ``key.tokens`` rows, ``key.q_len`` a request.
-    Arguments: ``q`` bf16 [S, Q_K] (normed, rotated), ``o`` bf16 [S, Q_K], the layer's
-    fp8 ``k_cache`` / ``v_cache`` [slots, 1, 128], ``req_to_token`` int32 [rows,
+    Arguments: ``q`` bf16 [S, QKV_ROWS] (q normed and rotated, then the block's k, v:
+    D-pre's), ``o`` bf16 [S, Q_K], the layer's
+    fp8 ``k_cache`` / ``v_cache`` [slots, 8 / tp, 128], ``req_to_token`` int32 [rows,
     ``table_stride``] (``table_bytes`` its size), ``req_pool`` (int32 / int64 [R]:
     each request's row; ``rpi64``), ``seq_lens`` (the prefix lengths; ``lens64``),
     ``extra`` (QL: the block's keys past the prefix), ``window``, ``part_in`` (0: sized
@@ -976,11 +1193,12 @@ def build_dattn(key: DAttnBuild):
     NT = min(NT, row_tiles)
     assert row_tiles % NT == 0, (row_tiles, NT)
     name = kernel_symbol(
-        "muse_spark_dattn", s=S, q=QL, n=NT, f=key.fault_site, t=int(key.trace)
-    )
+        "muse_spark_dattn", s=S, q=QL, n=NT, f=key.fault_site, t=int(key.trace),
+        **({} if key.tp == TP else {"p": key.tp}),
+    )  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
-    layout = dattn_scratch_layout(S, QL)
+    layout = dattn_scratch_layout(S, QL, key.tp)
     Loop, Tree = dattn_lds(NT)
 
     @fx.union

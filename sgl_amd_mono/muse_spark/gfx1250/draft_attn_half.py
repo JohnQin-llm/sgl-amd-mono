@@ -7,9 +7,10 @@ request)::
           h    = RMSNorm(res') w_in                 (eps 1e-5, bf16)
           delta = h W_kp^T                           (2048: the attention conv's coefficients, both sides -> ``coef``)
           hc   = conv0(h)                            (side 0)
-          qkv  = hc W_qkv^T                          (1280 rows a rank: 8 q heads, k, v of 128)
+          qkv  = hc W_qkv^T                          (QKV_ROWS a rank: 64 / tp q heads, 8 / tp k, v heads of 128)
           q, k : per-head RMSNorm (weights, eps 1e-5) -> bf16 -> neox RoPE from the table
-          q -> ``q`` bf16 [S, 1024]; k, v -> the layer's fp8 cache at the rows' slots
+          q, k, v -> ``q`` bf16 [S, QKV_ROWS] (D-attn's queries and the block's own K / V);
+          k, v -> the layer's fp8 cache at the rows' slots (later steps' prefix)
   D-post: d   = o W_o^T                              (this rank's partial, 8192)
           d   = sum over the ranks (bf16 pairs through the peer regions, rank order)
           attn_out = conv1(d) with side 1's coefficients (bf16 [S, 8192])
@@ -40,15 +41,17 @@ from sgl_amd_mono.common.ops import (
     lane_gather,
     peer_bases,
     rsrc,
+    uniform,
 )
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
+    WAVES,
     kernel_sources,
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import Mailbox, preg, sreg
+from sgl_amd_mono.common.sync import POLL_MAX, Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
@@ -59,7 +62,10 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     stamp,
     step_tag,
 )
+from sgl_amd_mono.muse_spark.gfx1250.draft_attn import O_COPIES, o_flag_stride
 from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import (
+    DEV_GAP,
+    PEER_GAP,
     BLOCK,
     COEF_ROWS,
     EPS,
@@ -73,21 +79,31 @@ from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import (
     RGS,
     RING_BYTES,
     ROWS,
+    SS_COPIES,
     TAPS,
+    TP,
+    TP_SIZES,
     XP,
     XPAD,
     H,
     cf1_item,
+    coef_head,
+    coef_prefetch,
     coef_shard,
     col_block,
     conv0_base,
     gemv,
+    gemv_head,
+    gemv_prefetch,
+    kpart_head,
     kpart_tiles,
     lds_rows_b,
     stage_coef,
     stage_coef_reduce,
     stage_conv0,
     stage_norm,
+    symbol_params,
+    tp_shapes,
     tp_sum_conv1,
 )
 from sgl_amd_mono.muse_spark.gfx1250.layout import scratch_bytes
@@ -96,26 +112,62 @@ BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
 
-# the attention geometry (a rank of TP 8)
+# the attention geometry (a rank of TP ``tp``: 64 q heads and 8 KV heads in all)
 HEAD_DIM = 128
-Q_HEADS = 8
-Q_K = Q_HEADS * HEAD_DIM  # 1024
-QKV_ROWS = Q_K + 2 * HEAD_DIM  # 1280: q heads, k, v
-QKV_HEADS = Q_HEADS + 2  # head-rows a token of the qkv reduce
+ALL_Q_HEADS = 64
+ALL_KV_HEADS = 8
+
+
+def q_heads(tp: int) -> int:
+    assert tp in TP_SIZES, tp
+    return ALL_Q_HEADS // tp
+
+
+def kv_heads(tp: int) -> int:
+    assert tp in TP_SIZES, tp
+    return ALL_KV_HEADS // tp
+
+
+def q_k(tp: int) -> int:
+    """The q and attention-output widths a rank."""
+    return q_heads(tp) * HEAD_DIM
+
+
+def qkv_rows(tp: int) -> int:
+    """The fused projection's rows a rank: q heads, k heads, v heads."""
+    return q_k(tp) + 2 * kv_heads(tp) * HEAD_DIM
+
+
+Q_HEADS = q_heads(TP)  # 8 at TP 8
+Q_K = q_k(TP)  # 1024
+QKV_ROWS = qkv_rows(TP)  # 1280: q heads, k, v
+QKV_HEADS = Q_HEADS + 2 * kv_heads(TP)  # head-rows a token of the qkv reduce
 XO = Q_K + XPAD  # the o rows' LDS pitch
 DIMS = HEAD_DIM // WAVE  # dims a lane of a head-row: lane + WAVE m
 assert HEAD_DIM == 2 * 64 and DIMS % 2 == 0
 
 
-def dp_scratch_layout() -> dict:
+def attn_shapes(tp: int) -> dict:
+    """The ``c`` entries of a rank's attention widths."""
+    qh, kvh = q_heads(tp), kv_heads(tp)
+    return {
+        "QH": qh,
+        "KVH": kvh,
+        "Q_K": q_k(tp),
+        "QKV_ROWS": qkv_rows(tp),
+        "QKV_HEADS": qh + 2 * kvh,
+    }
+
+
+def dp_scratch_layout(tp: int = TP) -> dict:
     """D-pre's scratch regions (pairs): the K parts' sums of squares, the coefficient
     partials, the qkv partials, the trace."""
     return pair_layout(
         [
-            ("dp_ss", K_PARTS * MAX_TOKENS),
+            ("dp_ss", SS_COPIES * K_PARTS * MAX_TOKENS),
             ("dp_cpart", K_PARTS * MAX_TOKENS * COEF_ROWS),
             ("dp_coef", MAX_TOKENS * COEF_ROWS),
-            ("dp_apart", K_PARTS * MAX_TOKENS * QKV_ROWS),
+            ("dp_apart", K_PARTS * MAX_TOKENS * qkv_rows(tp)),
             ("dp_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
         ],
         align=256,
@@ -160,15 +212,16 @@ def dp_lds(tokens: int):
     return Lds
 
 
-def do_lds(tokens: int):
+def do_lds(tokens: int, tp: int = TP):
     S = tokens
+    xo_pitch = q_k(tp) + XPAD
 
     @fx.struct
     class Lds:
         ring: fx.Array[fx.Int32, RING_BYTES // 4, 16]
         red: fx.Array[fx.Float32, RED_FLOATS, 16]
         xo: fx.Array[
-            fx.BFloat16, S * XO, 16
+            fx.BFloat16, S * xo_pitch, 16
         ]  # the attention output rows (the o GEMV's B)
         dbuf: fx.Array[fx.Float32, S * MAXC, 16]
         cf1: fx.Array[fx.Float32, S * TAPS * MAXG, 16]
@@ -188,14 +241,17 @@ def _cs(r_cs, idx):
 
 # ---------------------------------------------------------------- D-pre stages
 @flyc.jit
-def stage_qkv(c, bid):
+def stage_qkv(c, bid, pre=False):
     """The qkv GEMV task: this CTA's row tiles of W_qkv over its K part against hc;
-    fp32 partials to ``apart`` [kp][token][row]."""
-    put, apart = c["put"], c["apart"]
-    kp, lo, n, mt = kpart_tiles(c, QKV_ROWS // ROWS, bid)
+    fp32 partials to ``apart`` [kp][token][row] (``pre``: its head issued)."""
+    put, apart, rows = c["put"], c["apart"], c["QKV_ROWS"]
+    kp, lo, n, mt = kpart_tiles(c, rows // ROWS, bid)
 
     def publish(r, tk, v):
-        put(apart, (kp * MAX_TOKENS + tk) * QKV_ROWS + r, v)
+        put(apart, (kp * MAX_TOKENS + tk) * rows + r, v)
+
+    def rows_at(tk):
+        return apart, (kp * MAX_TOKENS + tk) * rows
 
     gemv(
         c,
@@ -208,45 +264,66 @@ def stage_qkv(c, bid):
         mt,
         lds_rows_b(c, c["xhc"], XP),
         publish,
+        pre,
+        rows_at,
     )
 
 
 @flyc.jit
 def stage_heads_w(c, bid):
-    """Head-rows (token, head) 10 S in all, one a wave (CTA ``bid``'s wave w takes job
-    bid + w BLOCKS), on the wave's lanes (no LDS, no barrier): lane l holds dims l + WAVE m of the head-row. The K parts' qkv partials
-    summed in part order, bf16 (the GEMM's output); q / k: the head's RMSNorm with its
-    weight, bf16, neox RoPE (dims d, d + 64: one lane's) from the table at the row's
-    position, bf16; q -> ``q`` (bf16 pairs), k / v -> the fp8 cache at the row's slot
-    (quads: the neighbours' outputs by lane gathers)."""
+    """Head-rows (token, head) QKV_HEADS S in all (q heads, k heads, v heads), CTA ``bid``'s job slot j taking job
+    bid + j BLOCKS (a slot a CTA, or two: JPC); the slot's JW waves poll the K parts' qkv partials of the head-row,
+    KPW parts a wave and DIMS dims a lane (one poll batch: one round trip), into ``red``; the slot's first wave
+    then holds dims l + WAVE m of the head-row on lane l: the partials summed in part order, bf16 (the GEMM's
+    output); q / k: the head's RMSNorm with its weight, bf16, neox RoPE (dims d, d + 64: one lane's) from the
+    table at the row's position, bf16; q, k, v -> ``q`` [S, QKV_ROWS] (bf16 pairs), k / v also -> the fp8 cache
+    at the row's slot (quads: the neighbours' outputs by lane gathers)."""
     S, lane, wave, poll = c["S"], c["lane"], c["wave"], c["poll"]
-    apart = c["apart"]
+    QH, KVH, NH, QR = c["QH"], c["KVH"], c["QKV_HEADS"], c["QKV_ROWS"]
+    apart, red = c["apart"], c["red"]
     a = c["args"]
     r_cs = rsrc(a["cos_sin"])
     r_q = rsrc(a["q"])
     xcm = c.get("xcm", 0)
-    N = QKV_HEADS * S
-    if wave < -(
-        -N // BLOCKS
-    ):  # (a job a wave: the CTAs' first waves, then their second ..)
-        for p in range_constexpr(1):
-            job = bid + wave * BLOCKS
-            live = job < N
-            jb = fx.min(job, N - 1)
-            t, hd = jb // QKV_HEADS, jb % QKV_HEADS
-            row0 = hd * HEAD_DIM
-            ds = [lane + WAVE * m for m in range(DIMS)]
+    N = NH * S
+    JPC = -(-N // BLOCKS)  # job slots a CTA
+    JW = WAVES // JPC  # waves a slot
+    KPW = K_PARTS // JW  # K parts a wave polls
+    assert WAVES % JPC == 0 and K_PARTS % JW == 0 and KPW * DIMS <= POLL_MAX
+    assert JPC * K_PARTS * HEAD_DIM <= RED_FLOATS
+    if bid < N:  # (CTA-uniform: a live slot)
+        jl, wj = wave // JW, wave % JW
+        job = bid + jl * BLOCKS
+        live = job < N
+        # (wave-uniform: from the wave index the compiler takes it as divergent, and the
+        # norm weights' and the cache's buffer descriptors chosen by it went in waterfall
+        # loops, one waiting for every earlier load)
+        jb = uniform(fx.min(job, N - 1))
+        t, hd = jb // NH, jb % NH
+        row0 = hd * HEAD_DIM
+        ds = [lane + WAVE * m for m in range(DIMS)]
+        if live:
+            kps = [wj * KPW + k for k in range(KPW)]
             got = poll(
-                [(apart, (kp * MAX_TOKENS + t) * QKV_ROWS + row0 + d, 1) for d in ds for kp in range(K_PARTS)]
+                [(apart, (kp * MAX_TOKENS + t) * QR + row0 + d, 1) for kp in kps for d in ds]
             )  # fmt: skip
+            for k in range_constexpr(KPW):
+                for m in range_constexpr(DIMS):
+                    fx.ptr_store(got[k * DIMS + m][0].bitcast(fx.Float32), red + ((jl * K_PARTS + kps[k]) * HEAD_DIM + ds[m]))  # fmt: skip
+        gpu.barrier()
+        if live & (wj == 0):
             vs = []
             for m in range_constexpr(DIMS):
-                v = got[m * K_PARTS][0].bitcast(fx.Float32)
+                v = fx.ptr_load(red + (jl * K_PARTS * HEAD_DIM + ds[m]))
                 for kp in range_constexpr(1, K_PARTS):
-                    v = v + got[m * K_PARTS + kp][0].bitcast(fx.Float32)
+                    v = v + fx.ptr_load(red + ((jl * K_PARTS + kp) * HEAD_DIM + ds[m]))
                 vs.append(bf16_round(v))
-            is_v = hd == QKV_HEADS - 1
-            is_k = hd == QKV_HEADS - 2
+            if const_expr(KVH == 1):
+                is_v = hd == NH - 1
+                is_k = hd == NH - 2
+            else:
+                is_v = hd >= QH + KVH
+                is_k = (hd >= QH) & (hd < QH + KVH)
             sq = vs[0] * vs[0]
             for m in range_constexpr(1, DIMS):
                 sq = sq + vs[m] * vs[m]
@@ -276,12 +353,16 @@ def stage_heads_w(c, bid):
 
             nbs = [[nb(o, k) for k in range(1, 4)] for o in outs]
             if live:
-                if hd < Q_HEADS:
-                    if (lane % 2) == 0:
-                        for m in range_constexpr(DIMS):
-                            bo.buffer_store(fx.Vector.from_elements([outs[m], nbs[m][0]], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0], r_q, (t * Q_K + row0 + ds[m]) // 2, cache_modifier=xcm)  # fmt: skip
-                else:
+                # every head-row bf16 -> ``q`` [S, QKV_ROWS]: the queries, and the block's own k / v,
+                # which D-attn reads from here (SGLang's extend K / V: not the fp8 cache)
+                if (lane % 2) == 0:
+                    for m in range_constexpr(DIMS):
+                        bo.buffer_store(fx.Vector.from_elements([outs[m], nbs[m][0]], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0], r_q, (t * QR + row0 + ds[m]) // 2, cache_modifier=xcm)  # fmt: skip
+                if hd >= QH:
                     slot = fx.Int32(bo.buffer_load(rsrc(a["slots"]), (a["slot64"] != 0).select(2 * t, t), vec_width=1, dtype=T.i32))  # fmt: skip
+                    if const_expr(KVH > 1):
+                        # the cache [slot, KVH, HEAD_DIM]: the row of the head's KV head
+                        slot = slot * KVH + is_v.select(hd - (QH + KVH), hd - QH)
                     if (lane % 4) == 0:
                         for m in range_constexpr(DIMS):
                             q4 = [outs[m]] + nbs[m]
@@ -300,22 +381,27 @@ def run_dpre(c):
     kp = bid % K_PARTS
     a = c["args"]
     stamp(c, 0)
+    coef_head(c, bid, c["w_kp"])  # (in flight over the waits of the norm)
+    coef_prefetch(c, bid, c["w_kp"])
     xflag = c.get("xflag")
     c["in_cm"] = c.get("xcm", 0)
     if const_expr(xflag is not None):
         # x / res from this launch's previous layer (its D-MLP CTAs of this K part)
         if a["first"] == 0:
             poll_flags(c, [(xflag, kp * RGS, RGS)])
+    stamp(c, 14)  # the K part's input flags in
     stage_norm(c, kp, add_first=a["first"] != 0)
     stamp(c, 1)
-    stage_coef(c, bid)
+    stage_coef(c, bid, True)
     b0 = conv0_base(c, kp)
     stamp(c, 2)
     stage_coef_reduce(c, bid)
     stamp(c, 3)
+    # (over conv0's waits; not over the reduce's: its polls would queue behind the copies)
+    kpart_head(c, bid, a["w_qkv"], c["QKV_ROWS"])
     stage_conv0(c, kp, b0)
     stamp(c, 4)
-    stage_qkv(c, bid)
+    stage_qkv(c, bid, True)
     stamp(c, 5)
     stage_heads_w(c, bid)
     hflag, put = c.get("hflag"), c["put"]
@@ -329,13 +415,30 @@ def run_dpre(c):
 
 
 # ---------------------------------------------------------------- D-post stages
+def o_prefetch(c, bid, w_o, q_k: int):
+    """``gemv_prefetch`` of the whole of this CTA's share of ``stage_o``."""
+    g_lo, n_g = col_block(bid)
+    gemv_prefetch(c, w_o, q_k, 0, q_k, g_lo, n_g, MAXG)
+
+
 @flyc.jit
 def stage_o(c, bid):
-    """The o GEMV task: this CTA's column block of W_o rows over the whole K (1024)
-    against the attention output (``o``, or the tagged pairs of ``c["o_box"]``), staged
-    in LDS rows; this rank's partial rows -> ``dbuf`` [token][MAXC]."""
+    """The o GEMV task: this CTA's column block of W_o rows over the whole K (Q_K)
+    against the attention output (``o``, after its ``c["o_flags"]`` flags of
+    ``c["o_flag"]`` if given, or the tagged pairs of ``c["o_box"]``), staged in LDS
+    rows; this rank's partial rows -> ``dbuf`` [token][MAXC]."""
     S, tid, xo, dbuf, o_box = c["S"], c["tid"], c["xo"], c["dbuf"], c.get("o_box")
+    o_flag = c.get("o_flag")
+    Q_K = c["Q_K"]
+    XO = Q_K + XPAD
     a = c["args"]
+    g_lo, n_g = col_block(bid)
+    gemv_head(c, a["w_o"], Q_K, 0, Q_K, g_lo, n_g, MAXG)  # (in flight over the waits)
+    if const_expr(o_flag is not None):
+        # this CTA's copy of the flags (``draft_attn.O_COPIES``)
+        n_of = c["o_flags"]
+        poll_flags(c, [(o_flag, (bid % O_COPIES) * o_flag_stride(n_of), n_of)])
+    stamp(c, 4)  # the o flags in
     r_o = rsrc(a["o"])
     Q = Q_K // 8  # 16 B (eight bf16) a thread item
     N = S * Q
@@ -354,12 +457,12 @@ def stage_o(c, bid):
         if tid + q * THREADS < N:
             fx.ptr_store(v.bitcast(fx.BFloat16), xo + (t * XO + 8 * k8))
     gpu.barrier()
-    g_lo, n_g = col_block(bid)
+    stamp(c, 3)  # o in (the GEMV after)
 
     def publish(r, tk, v):
         fx.ptr_store(v, dbuf + (tk * MAXC + r - g_lo * GROUP))
 
-    gemv(c, a["w_o"], Q_K, 0, Q_K, g_lo, n_g, MAXG, lds_rows_b(c, xo, XO), publish)
+    gemv(c, a["w_o"], Q_K, 0, Q_K, g_lo, n_g, MAXG, lds_rows_b(c, xo, XO), publish, True)  # fmt: skip
     gpu.barrier()
 
 
@@ -367,8 +470,8 @@ def stage_o(c, bid):
 def stage_post(c, bid):
     """The block's rank partial summed over the ranks, conv1 with side 1's coefficients
     (D-pre's: the plain ``coef`` [S, 2048] fp32 tensor, or the ranks' pushed rows of
-    ``c["coef_box"]``), attn_out (bf16); with ``c["ao_box"]`` (TP > 1) a reduce-scatter
-    and an all-gather (``draft_mlp.tp_sum_conv1``)."""
+    ``c["coef_box"]``), attn_out (bf16); with ``c["ao_box"]`` (``RS_NPES`` ranks or
+    more) a reduce-scatter and an all-gather (``draft_mlp.tp_sum_conv1``)."""
     a = c["args"]
     box = c.get("coef_box")
 
@@ -400,6 +503,9 @@ def run_dpost(c, ws=None):
     stamp(c, 0)
     stage_o(c, bid)
     stamp(c, 1)
+    pf = c.get("pf_next")
+    if const_expr(pf is not None):
+        pf(c)  # (the next stage's weights in flight over the TP sum's waits)
     stage_post(c, bid)
     aflag, put = c.get("aflag"), c["put"]
     if const_expr(aflag is not None):
@@ -417,6 +523,7 @@ class DPreBuild(msgspec.Struct, frozen=True):
     fault_site: int = 0
     fault_after: int = 0
     trace: bool = False
+    tp: int = TP
 
 
 class DPostBuild(msgspec.Struct, frozen=True):
@@ -425,15 +532,17 @@ class DPostBuild(msgspec.Struct, frozen=True):
     fault_site: int = 0
     fault_after: int = 0
     trace: bool = False
+    tp: int = TP
 
 
 def _common(key, lds_members: dict, args: dict, tag, extra: dict, layer=None) -> dict:
     tid = fx.thread_idx.x
-    mb = Mailbox(tag)
+    mb = Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP)
     c = {
         "S": key.tokens, "tid": tid, "bid": fx.block_idx.x, "lane": tid % WAVE, "wave": tid // WAVE,
-        "put": mb.put, "put_bf": mb.put_bf, "poll": mb.poll, "args": args, "trace_on": key.trace,
-        "layer": layer,
+        "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words, "poll": mb.poll, "args": args,
+        "trace_on": key.trace,
+        "layer": layer, **tp_shapes(key.tp, key.tokens), **attn_shapes(key.tp),
     }  # fmt: skip
     c.update(lds_members)
     c.update(extra)
@@ -461,19 +570,19 @@ def do_members(lds) -> dict:
 
 
 def build_dpre(key: DPreBuild):
-    """``@flyc.jit`` launcher of D-pre for ``key.tokens`` rows. Arguments: ``x`` /
-    ``res`` bf16 [S, H] (``first``: res is x), ``w_in`` bf16 [H], ``w_kp`` bf16 [2048,
-    H], ``base`` bf16 [2, 2, H], ``w_qkv`` bf16 [1280, H], ``q_norm`` / ``k_norm`` bf16
-    [128], ``cos_sin`` fp32 [*, 128], ``positions`` (int32 / int64 [S]; ``pos64``),
-    ``slots`` (int32 / int64 [S]: the rows' cache slots; ``slot64``), ``k_cache`` /
-    ``v_cache`` fp8 [slots, 1, 128], ``res_out`` bf16 [S, H], ``q`` bf16 [S, 1024],
-    ``coef`` fp32 [S, 2048], ``scratch``, ``epoch``, ``layer``."""
+    """``@flyc.jit`` launcher of D-pre for ``key.tokens`` rows (a rank of TP ``key.tp``).
+    Arguments: ``x`` / ``res`` bf16 [S, H] (``first``: res is x), ``w_in`` bf16 [H],
+    ``w_kp`` bf16 [2048, H], ``base`` bf16 [2, 2, H], ``w_qkv`` bf16 [QKV_ROWS, H],
+    ``q_norm`` / ``k_norm`` bf16 [128], ``cos_sin`` fp32 [*, 128], ``positions`` (int32
+    / int64 [S]; ``pos64``), ``slots`` (int32 / int64 [S]: the rows' cache slots;
+    ``slot64``), ``k_cache`` / ``v_cache`` fp8 [slots, KV heads, 128], ``res_out`` bf16
+    [S, H], ``q`` bf16 [S, QKV_ROWS] (q, k, v), ``coef`` fp32 [S, 2048], ``scratch``, ``epoch``, ``layer``."""
     S = key.tokens
     assert S % BLOCK == 0 and 1 <= S <= MAX_TOKENS
-    name = kernel_symbol("muse_spark_dpre", s=S, f=key.fault_site, t=int(key.trace))
+    name = kernel_symbol("muse_spark_dpre", s=S, f=key.fault_site, t=int(key.trace), **symbol_params(key))  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
-    layout = dp_scratch_layout()
+    layout = dp_scratch_layout(key.tp)
     Lds = dp_lds(S)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -524,18 +633,18 @@ def build_dpre(key: DPreBuild):
 
 def build_dpost(key: DPostBuild):
     """``@flyc.jit`` launcher of D-post for ``key.tokens`` rows on a rank of a
-    ``key.npes``-way TP group. Arguments: ``o`` bf16 [S, 1024], ``w_o`` bf16 [H, 1024],
-    ``coef`` fp32 [S, 2048] (D-pre's), ``base`` bf16 [2, 2, H], ``attn_out`` bf16 [S,
-    H], ``scratch``, ``sym``, ``peers``, ``rank``, ``epoch``, ``layer``."""
+    ``key.npes``-way TP group (a rank of TP ``key.tp``). Arguments: ``o`` bf16 [S, Q_K],
+    ``w_o`` bf16 [H, Q_K], ``coef`` fp32 [S, 2048] (D-pre's), ``base`` bf16 [2, 2, H],
+    ``attn_out`` bf16 [S, H], ``scratch``, ``sym``, ``peers``, ``rank``, ``epoch``, ``layer``."""
     S, npes = key.tokens, key.npes
     assert S % BLOCK == 0 and 1 <= S <= MAX_TOKENS
     name = kernel_symbol(
-        "muse_spark_dpost", s=S, w=npes, f=key.fault_site, t=int(key.trace)
-    )
+        "muse_spark_dpost", s=S, w=npes, f=key.fault_site, t=int(key.trace), **symbol_params(key)
+    )  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     layout, sym_layout = do_scratch_layout(), do_sym_layout(npes)
-    Lds = do_lds(S)
+    Lds = do_lds(S, key.tp)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def dpost(

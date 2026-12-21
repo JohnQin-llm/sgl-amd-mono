@@ -3,6 +3,7 @@ compile a row bucket, whose call also launches, then positional calls of the
 compiled function. An ordinary call of the ``@flyc.jit`` launch traces the kernel
 again on every call on FlyDSL >= 0.5, and D-FC runs eagerly every decode step."""
 
+import importlib
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -10,7 +11,9 @@ from unittest import mock
 import torch
 
 from sgl_amd_mono.muse_spark import draft as muse_draft
-from sgl_amd_mono.muse_spark import gfx950
+
+# the ISA package ``draft._k`` resolves on this machine (gfx950, or gfx1250 on one)
+ISA = importlib.import_module(muse_draft._PKG)
 
 BUCKETS = (8, 16, 32)
 H = 4
@@ -58,7 +61,7 @@ def _runner():
 
 
 def test_d_fc_compiles_once_a_bucket_and_then_calls_the_compiled_function():
-    dfc = ModuleType("sgl_amd_mono.muse_spark.gfx950.draft_fc")
+    dfc = ModuleType(f"{muse_draft._PKG}.draft_fc")
     dfc.H = H
     dfc.fc_bucket = lambda rows: next(b for b in BUCKETS if rows <= b)
     compiles = []
@@ -68,7 +71,7 @@ def test_d_fc_compiles_once_a_bucket_and_then_calls_the_compiled_function():
         compiles.append(_Compiled(launch, args))
         return compiles[-1]
 
-    runner = ModuleType("sgl_amd_mono.muse_spark.gfx950.runner")
+    runner = ModuleType(f"{muse_draft._PKG}.runner")
     runner._ptr = lambda t: t.data_ptr()
     flyc = ModuleType("flydsl.compiler")
     flyc.compile = compile_
@@ -87,8 +90,8 @@ def test_d_fc_compiles_once_a_bucket_and_then_calls_the_compiled_function():
                 "flydsl.compiler": flyc,
             },
         ),
-        mock.patch.object(gfx950, "draft_fc", dfc, create=True),
-        mock.patch.object(gfx950, "runner", runner, create=True),
+        mock.patch.object(ISA, "draft_fc", dfc, create=True),
+        mock.patch.object(ISA, "runner", runner, create=True),
     ):
         for rows in rows_seq:
             x = torch.zeros(rows, 16, dtype=torch.bfloat16)

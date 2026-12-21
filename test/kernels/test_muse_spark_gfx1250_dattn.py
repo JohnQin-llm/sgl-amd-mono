@@ -1,7 +1,8 @@
 """The DFlash2 draft's D-attn launch on one gfx1250 GPU against the draft layer's
-attention in torch: a block of 8 rows a request, 8 query heads of one KV head of
-128 dims, every block row sees the prefix's last ``window`` keys and all 8 block
-keys (an encoder-only layer), fp8 page-16 cache [slot, 1, 128], page ids through
+attention in torch: a block of 8 rows a request, 8 query heads a KV head of 128
+dims (8 / tp KV heads a rank: TP 8 and TP 4), every block row sees the prefix's last ``window`` keys (the fp8
+page-16 cache [slot, KV heads, 128]) and all 8 block keys (an encoder-only layer; their bf16 rows beside q, as
+SGLang's extend K / V), page ids through
 ``req_to_token`` (per-token slots, pages contiguous); and that it compiles for the
 served widths."""
 
@@ -36,34 +37,37 @@ def _epoch(device, deadline_s=20.0):
 
 
 def _reference(
-    q, k_cache, v_cache, req_to_token, req_pool, prefix_lens, ql, window, scale
+    qkv, k_cache, v_cache, req_to_token, req_pool, prefix_lens, ql, window, scale
 ):
-    """Per request and head: softmax attention of each block row over the prefix's
-    last ``window`` keys and the whole block; K / V exact in fp32, P rounded to bf16."""
-    from sgl_amd_mono.muse_spark.gfx1250.draft_attn import GQA, HEAD_DIM, Q_K
+    """Per request and head, in float64: softmax attention of each block row over the
+    prefix's last ``window`` keys (from the fp8 cache) and the block's own keys (the
+    bf16 k, v rows beside q, as SGLang's extend K / V; the cache's block slots unread)."""
+    from sgl_amd_mono.muse_spark.gfx1250.draft_attn import GQA, HEAD_DIM
 
-    rows, _ = q.shape
+    rows = qkv.shape[0]
+    kvh = k_cache.shape[1]
+    QK = GQA * kvh * HEAD_DIM
     R = rows // ql
-    out = torch.zeros(rows, Q_K, device=q.device)
+    out = torch.zeros(rows, QK, device=qkv.device, dtype=torch.float64)
     for r in range(R):
         ctx = int(prefix_lens[r])
-        keys = ctx + ql
-        slots = req_to_token[int(req_pool[r]), :keys].long()
-        K = k_cache[slots, 0].float()  # [keys, 128]
-        V = v_cache[slots, 0].float()
-        kidx = torch.arange(keys, device=q.device)
-        ok = (
-            (kidx >= ctx) | ((ctx - kidx) <= window)
-            if window
-            else torch.ones(keys, dtype=torch.bool, device=q.device)
-        )
-        for qpos in range(ql):
-            t = r * ql + qpos
-            qh = q[t].float().reshape(GQA, HEAD_DIM)  # [8, 128]
-            s = scale * (qh @ K.T)
-            s = torch.where(ok[None, :], s, torch.full_like(s, float("-inf")))
-            p = torch.softmax(s, dim=-1).to(torch.bfloat16).float()
-            out[t] = (p @ V).reshape(-1)
+        slots = req_to_token[int(req_pool[r]), :ctx].long()
+        kidx = torch.arange(ctx, device=qkv.device)
+        ok = (ctx - kidx) <= window if window else torch.ones(ctx, dtype=torch.bool, device=qkv.device)  # fmt: skip
+        ok = torch.cat([ok, torch.ones(ql, dtype=torch.bool, device=qkv.device)])
+        blk = qkv[r * ql : (r + 1) * ql].double()
+        for h in range(kvh):
+            K = torch.cat([k_cache[slots, h].double(), blk[:, QK + h * HEAD_DIM : QK + (h + 1) * HEAD_DIM]])  # fmt: skip
+            V = torch.cat([v_cache[slots, h].double(), blk[:, QK + (kvh + h) * HEAD_DIM : QK + (kvh + h + 1) * HEAD_DIM]])  # fmt: skip
+            for qpos in range(ql):
+                t = r * ql + qpos
+                qh = qkv[t, :QK].double().reshape(kvh, GQA, HEAD_DIM)[h]  # [8, 128]
+                s = scale * (qh @ K.T)
+                s = torch.where(ok[None, :], s, torch.full_like(s, float("-inf")))
+                p = torch.softmax(s, dim=-1)
+                out[t, h * GQA * HEAD_DIM : (h + 1) * GQA * HEAD_DIM] = (p @ V).reshape(
+                    -1
+                )
     return out
 
 
@@ -76,12 +80,20 @@ def _reference(
         (8, 2048, 0, None),  # the kernel sizes the partition
         (8, 2048, 0, [6000, 300, 8, 7000, 4096, 2048, 2047, 9]),
         (2, 2048, 0, [8000, 6000]),
+        # short prefixes: the block's own keys carry most of the weight
+        (1, 0, 0, [0]),
+        (2, 0, 0, [1, 5]),
+        (4, 2048, 0, [17, 60, 33, 2]),
+        (8, 0, 0, [3, 64, 15, 16, 1, 40, 9, 24]),
     ],
 )
-def test_dattn_matches_the_block_attention(R, window, part, lens):
+@pytest.mark.parametrize("tp", [8, 4])
+def test_dattn_matches_the_block_attention(R, window, part, lens, tp):
     from sgl_amd_mono.muse_spark.gfx1250 import draft_attn as D
     from sgl_amd_mono.muse_spark.gfx1250.layout import scratch_bytes
 
+    KVH = D.local_kv_heads(tp)
+    QK = D.GQA * KVH * D.HEAD_DIM
     ql = 8
     part = -(-part // D.CHUNK) * D.CHUNK  # (the kernel's partitions are whole chunks)
     torch.manual_seed(11 * R + window)
@@ -91,11 +103,19 @@ def test_dattn_matches_the_block_attention(R, window, part, lens):
     if lens is None:
         lens = [int(x) for x in torch.randint(0, 2600, (R,))]  # prefix lengths
     prefix = torch.tensor(lens, dtype=torch.int32, device=dev)
-    q = (torch.randn(S, D.Q_K, device=dev) * 0.4).to(bf)
-    k_cache = (
-        torch.randn(PAGES * 16, D.LOCAL_KV_HEADS, D.HEAD_DIM, device=dev) * 1.5
-    ).to(torch.float8_e4m3fn)
-    v_cache = torch.randn(PAGES * 16, D.LOCAL_KV_HEADS, D.HEAD_DIM, device=dev).to(
+    # q, then the block's own k, v (D-pre's bf16 rows)
+    qkv = torch.cat(
+        [
+            torch.randn(S, QK, device=dev) * 0.4,
+            torch.randn(S, KVH * D.HEAD_DIM, device=dev) * 1.5,
+            torch.randn(S, KVH * D.HEAD_DIM, device=dev),
+        ],
+        dim=1,
+    ).to(bf)
+    k_cache = (torch.randn(PAGES * 16, KVH, D.HEAD_DIM, device=dev) * 1.5).to(
+        torch.float8_e4m3fn
+    )
+    v_cache = torch.randn(PAGES * 16, KVH, D.HEAD_DIM, device=dev).to(
         torch.float8_e4m3fn
     )
     # per-token slots: distinct pages a request, the rows at shuffled pool indices
@@ -114,16 +134,16 @@ def test_dattn_matches_the_block_attention(R, window, part, lens):
         req_to_token[int(req_pool[r]), :keys] = slots.to(torch.int32)
         at += n
     scale = D.HEAD_DIM**-0.5
-    o = torch.full((S, D.Q_K), float("nan"), device=dev, dtype=bf)
+    o = torch.full((S, QK), float("nan"), device=dev, dtype=bf)
     scratch = torch.zeros(
-        scratch_bytes(D.dattn_scratch_layout(S, ql)), dtype=torch.uint8, device=dev
+        scratch_bytes(D.dattn_scratch_layout(S, ql, tp)), dtype=torch.uint8, device=dev
     )
     epoch = _epoch(dev)
-    launch = D.build_dattn(D.DAttnBuild(tokens=S, q_len=ql))
+    launch = D.build_dattn(D.DAttnBuild(tokens=S, q_len=ql, tp=tp))
     scale_bits = struct.unpack("i", struct.pack("f", scale))[0]
     for step in range(2):
         launch(
-            q.data_ptr(), o.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+            qkv.data_ptr(), o.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
             req_to_token.data_ptr(), MAX_CTX, req_to_token.numel() * 4, req_pool.data_ptr(), 1,
             prefix.data_ptr(), 0, ql, window, part, scale_bits, scratch.data_ptr(), epoch.data_ptr(), LAYER,
             stream=torch.cuda.current_stream(),
@@ -131,9 +151,9 @@ def test_dattn_matches_the_block_attention(R, window, part, lens):
         epoch[0] += 1
     torch.cuda.synchronize()
     ref = _reference(
-        q, k_cache, v_cache, req_to_token, req_pool, prefix, ql, window, scale
+        qkv, k_cache, v_cache, req_to_token, req_pool, prefix, ql, window, scale
     )
-    got = o.float()
+    got = o.double()
     assert not got.isnan().any(), "NaN in the attention output"
     err = (got - ref).abs()
     tol = ref.abs() * (1 / 32) + 2e-2
@@ -141,11 +161,16 @@ def test_dattn_matches_the_block_attention(R, window, part, lens):
     assert bad == 0.0, f"{bad:.2%} of the outputs off (max err {err.max().item():.4f})"
     cos = torch.nn.functional.cosine_similarity(got, ref, dim=-1).min().item()
     assert cos > 0.999, f"least row cosine {cos}"
+    # vs the float64 attention: the prefix's P in bf16 (the PV WMMA) and the bf16 output;
+    # the block's own K / V from the fp8 cache would be ~2e-2 at short prefixes
+    rel = ((got - ref).norm() / ref.norm()).item()
+    assert rel < 4e-3, f"relative L2 error {rel:.2e} vs the float64 attention"
 
 
+@pytest.mark.parametrize("tp", [8, 4])
 @pytest.mark.parametrize("rows", [8, 16, 32, 64])
-def test_widths_compile(rows):
+def test_widths_compile(rows, tp):
     from sgl_amd_mono.muse_spark.gfx1250 import draft_attn as D
     from sgl_amd_mono.muse_spark.gfx1250.runner import compile_only
 
-    compile_only(D.build_dattn(D.DAttnBuild(tokens=rows, q_len=8)))
+    compile_only(D.build_dattn(D.DAttnBuild(tokens=rows, q_len=8, tp=tp)))

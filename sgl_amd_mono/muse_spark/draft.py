@@ -54,6 +54,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.common.arch import GFX1250
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.muse_spark import DRAFT_TOKENS, TP
+from sgl_amd_mono.muse_spark import draft_ref
 from sgl_amd_mono.muse_spark import spec as target
 from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
 
@@ -189,13 +190,25 @@ def _attn_views(layer) -> dict:
     )
 
 
+def _tp_kw() -> dict:
+    """The draft builds' TP degree (``muse_spark.TP``): gfx1250 keys carry it."""
+    return {"tp": TP} if GFX1250 else {}
+
+
+def _q_k() -> int:
+    """The q and attention-output widths a rank."""
+    DH = _k("draft_attn_half")
+    return DH.q_k(TP) if GFX1250 else DH.Q_K
+
+
 def _attn_view_reasons(i: int, views: dict) -> list[str]:
     DH = _k("draft_attn_half")
     D = _k("draft_mlp")
 
+    qkv_rows = DH.qkv_rows(TP) if GFX1250 else DH.QKV_ROWS
     shapes = {
-        "w_in": (D.H,), "w_kpa": (D.COEF_ROWS, D.H), "base_a": (2, D.TAPS, D.H), "w_qkv": (DH.QKV_ROWS, D.H),
-        "q_norm": (DH.HEAD_DIM,), "k_norm": (DH.HEAD_DIM,), "w_o": (D.H, DH.Q_K),
+        "w_in": (D.H,), "w_kpa": (D.COEF_ROWS, D.H), "base_a": (2, D.TAPS, D.H), "w_qkv": (qkv_rows, D.H),
+        "q_norm": (DH.HEAD_DIM,), "k_norm": (DH.HEAD_DIM,), "w_o": (D.H, _q_k()),
     }  # fmt: skip
     reasons = []
     for name, want in shapes.items():
@@ -222,8 +235,9 @@ def _attn_view_reasons(i: int, views: dict) -> list[str]:
 def _mlp_view_reasons(i: int, views: dict) -> list[str]:
     D = _k("draft_mlp")
 
+    i_rank = D.inter(TP) if GFX1250 else D.I
     shapes = {
-        "w_post": (D.H,), "w_kp": (D.COEF_ROWS, D.H), "base": (2, D.TAPS, D.H), "w_gu": (D.GU_ROWS, D.H), "w_down": (D.H, D.I),
+        "w_post": (D.H,), "w_kp": (D.COEF_ROWS, D.H), "base": (2, D.TAPS, D.H), "w_gu": (2 * i_rank, D.H), "w_down": (D.H, i_rank),
     }  # fmt: skip
     reasons = []
     for name, t in views.items():
@@ -257,7 +271,9 @@ class DraftRunner:
         dev = self.device
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
         self.scratch = torch.zeros(
-            scratch_bytes(D.dm_scratch_layout()), dtype=torch.uint8, device=dev
+            scratch_bytes(D.dm_scratch_layout(**_tp_kw())),
+            dtype=torch.uint8,
+            device=dev,
         )
         # the peer handshake is collective: every rank gets here (attach agreed first)
         self.peers = PeerBuffer(
@@ -270,9 +286,8 @@ class DraftRunner:
         self._fc: dict = {}
         self._fc_cs: dict = {}
         self.fc_epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
-        if not GFX1250 and SHARD_FC and npes == TP:
-            from sgl_amd_mono.muse_spark.gfx950 import draft_fc as DFC
-
+        if SHARD_FC and npes == TP:
+            DFC = _k("draft_fc")
             self.fc_scratch = torch.zeros(
                 scratch_bytes(DFC.dfc_scratch_layout(npes)),
                 dtype=torch.uint8,
@@ -292,9 +307,11 @@ class DraftRunner:
 
             self.aviews = [_attn_views(layer) for layer in layers]
             self.scratch_pre = torch.zeros(
-                scratch_bytes(DH.dp_scratch_layout()), dtype=torch.uint8, device=dev
+                scratch_bytes(DH.dp_scratch_layout(**_tp_kw())),
+                dtype=torch.uint8,
+                device=dev,
             )
-            self.scratch_attn = torch.zeros(scratch_bytes(DA.dattn_scratch_layout(MAX_TOKENS, DRAFT_TOKENS)), dtype=torch.uint8, device=dev)  # fmt: skip
+            self.scratch_attn = torch.zeros(scratch_bytes(DA.dattn_scratch_layout(MAX_TOKENS, DRAFT_TOKENS, **_tp_kw())), dtype=torch.uint8, device=dev)  # fmt: skip
             self.scratch_post = torch.zeros(
                 scratch_bytes(DH.do_scratch_layout()), dtype=torch.uint8, device=dev
             )
@@ -302,8 +319,10 @@ class DraftRunner:
                 DH.do_sym_bytes(npes) + guard.FLAG_BYTES, cpu_group, rank, npes, dev
             )
             self.peers_post.bytes.zero_()
-            self.q = torch.empty(MAX_TOKENS, DH.Q_K, dtype=torch.bfloat16, device=dev)
-            self.o = torch.empty(MAX_TOKENS, DH.Q_K, dtype=torch.bfloat16, device=dev)
+            # (gfx1250: q, then the block's k, v: D-pre's bf16 rows, D-attn's own keys)
+            q_w = _k("draft_attn_half").qkv_rows(TP) if GFX1250 else _q_k()
+            self.q = torch.empty(MAX_TOKENS, q_w, dtype=torch.bfloat16, device=dev)
+            self.o = torch.empty(MAX_TOKENS, _q_k(), dtype=torch.bfloat16, device=dev)
             self.coef = torch.empty(
                 MAX_TOKENS, D.COEF_ROWS, dtype=torch.float32, device=dev
             )
@@ -321,7 +340,9 @@ class DraftRunner:
             DL = _k("draft_layer")
 
             self.flags = torch.zeros(
-                scratch_bytes(DL.dl_flags_layout()), dtype=torch.uint8, device=dev
+                scratch_bytes(DL.dl_flags_layout(**_tp_kw())),
+                dtype=torch.uint8,
+                device=dev,
             )
             # D-draft's weight table: the layers' weights (bound for the server's life)
             ptrs = [
@@ -347,7 +368,9 @@ class DraftRunner:
         if rows not in self._launch:
             D = _k("draft_mlp")
 
-            self._launch[rows] = D.build_dmlp(D.DMLPBuild(tokens=rows, npes=self.npes))
+            self._launch[rows] = D.build_dmlp(
+                D.DMLPBuild(tokens=rows, npes=self.npes, **_tp_kw())
+            )
         return self._launch[rows]
 
     def attn_kernels(self, rows: int):
@@ -355,12 +378,12 @@ class DraftRunner:
         DH = _k("draft_attn_half")
 
         if rows not in self._pre:
-            self._pre[rows] = DH.build_dpre(DH.DPreBuild(tokens=rows))
+            self._pre[rows] = DH.build_dpre(DH.DPreBuild(tokens=rows, **_tp_kw()))
             self._attn[rows] = DA.build_dattn(
-                DA.DAttnBuild(tokens=rows, q_len=DRAFT_TOKENS)
+                DA.DAttnBuild(tokens=rows, q_len=DRAFT_TOKENS, **_tp_kw())
             )
             self._post[rows] = DH.build_dpost(
-                DH.DPostBuild(tokens=rows, npes=self.npes)
+                DH.DPostBuild(tokens=rows, npes=self.npes, **_tp_kw())
             )
         return self._pre[rows], self._attn[rows], self._post[rows]
 
@@ -369,14 +392,13 @@ class DraftRunner:
             DL = _k("draft_layer")
 
             self._draft[rows] = DL.build_ddraft(
-                DL.DDraftBuild(tokens=rows, npes=self.npes)
+                DL.DDraftBuild(tokens=rows, npes=self.npes, **_tp_kw())
             )
         return self._draft[rows]
 
     def fc_kernel(self, bucket: int):
         if bucket not in self._fc:
-            from sgl_amd_mono.muse_spark.gfx950 import draft_fc as DFC
-
+            DFC = _k("draft_fc")
             self._fc[bucket] = DFC.build_dfc(
                 DFC.DFCBuild(tokens=bucket, npes=self.npes)
             )
@@ -385,9 +407,7 @@ class DraftRunner:
     def launch_fc(
         self, x: torch.Tensor, ws: torch.Tensor, w_norm: torch.Tensor, stream
     ) -> torch.Tensor:
-        from sgl_amd_mono.muse_spark.gfx950 import draft_fc as DFC
-        from sgl_amd_mono.muse_spark.gfx950.runner import _ptr
-
+        DFC, _ptr = _k("draft_fc"), _k("runner")._ptr
         rows = int(x.shape[0])
         bucket = DFC.fc_bucket(rows)
         out = torch.empty((rows, DFC.H), dtype=torch.bfloat16, device=x.device)
@@ -423,9 +443,9 @@ class DraftRunner:
         else:
             compile_only(self.kernel(rows))
         if self.fc_peers is not None:
-            from sgl_amd_mono.muse_spark.gfx950 import draft_fc as DFC
-
-            compile_only(self.fc_kernel(DFC.fc_bucket(rows)))
+            DFC = _k("draft_fc")
+            if rows <= DFC.MAX_FC_ROWS:
+                compile_only(self.fc_kernel(DFC.fc_bucket(rows)))
 
     def _backend(self):
         """The draft's attention backend (the forward context's: the draft runner is forwarding),
@@ -435,15 +455,16 @@ class DraftRunner:
         return get_attn_backend()
 
     def _check_cache(self, backend) -> None:
-        """D-pre / D-attn read the draft's fp8 [slots, 1, 128] caches and its int32 page table once."""
+        """D-pre / D-attn read the draft's fp8 [slots, KV heads, 128] caches and its int32 page table once."""
         DA = _k("draft_attn")
 
+        kvh = DA.local_kv_heads(TP) if GFX1250 else DA.LOCAL_KV_HEADS
         pool = backend.token_to_kv_pool
         for i, layer in enumerate(self.layers):
             k, v = pool.get_kv_buffer(layer.self_attn.attn.layer_id)
             for t, what in ((k, "K"), (v, "V")):
-                if not (t.dtype == torch.float8_e4m3fn and t.is_contiguous() and t.dim() == 3 and tuple(t.shape[-2:]) == (DA.LOCAL_KV_HEADS, DA.HEAD_DIM)):  # fmt: skip
-                    raise RuntimeError(f"Muse Spark draft layer {i} {what} cache: {t.dtype} {tuple(t.shape)}, the kernels take contiguous fp8 [*, {DA.LOCAL_KV_HEADS}, {DA.HEAD_DIM}]")  # fmt: skip
+                if not (t.dtype == torch.float8_e4m3fn and t.is_contiguous() and t.dim() == 3 and tuple(t.shape[-2:]) == (kvh, DA.HEAD_DIM)):  # fmt: skip
+                    raise RuntimeError(f"Muse Spark draft layer {i} {what} cache: {t.dtype} {tuple(t.shape)}, the kernels take contiguous fp8 [*, {kvh}, {DA.HEAD_DIM}]")  # fmt: skip
             a = layer.self_attn.attn
             if a.k_scale is not None or a.v_scale is not None:
                 raise RuntimeError(
@@ -554,9 +575,7 @@ class DraftRunner:
         ):
             raise RuntimeError(f"Muse Spark draft: slots {tuple(slots.shape)} positions {tuple(positions.shape)} seq_lens {tuple(lens.shape)} for {rows} rows")  # fmt: skip
         res_out, out = self.res_out[:rows], self.out[:rows]
-        extra = (
-            () if GFX1250 else (_ptr(self.w_final) if self.w_final is not None else 0,)
-        )
+        extra = (_ptr(self.w_final) if self.w_final is not None else 0,)
         self.draft_kernel(rows)(
             _ptr(self.wtab), *kv, _ptr(hidden), _ptr(self.aviews[0]["cos_sin"]), _ptr(positions),
             int(positions.dtype == torch.int64), _ptr(slots), int(slots.dtype == torch.int64), _ptr(self.res_pre),
@@ -649,8 +668,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             )
         if a.v_scale is not None or a.attention_sink_bias is not None:
             reasons.append(f"draft layer {i}: a V scale or attention sinks")
-    if not GFX1250 and USE_KERNELS and STAGE >= 2:
-        from sgl_amd_mono.muse_spark.gfx950 import draft_mlp as D
+    if USE_KERNELS and STAGE >= 2:
+        D = _k("draft_mlp")
 
         nw = getattr(getattr(model, "norm", None), "weight", None)
         if (
@@ -734,7 +753,9 @@ class _Draft:
                     trace=check,
                 )
                 if check:
-                    _log_check_pair(i, "attn", (attn_out, residual), self._attention_reference(layer, h_in, None if first else r_in, positions, forward_batch))  # fmt: skip
+                    stock = self._attention_reference(layer, h_in, None if first else r_in, positions, forward_batch)  # fmt: skip
+                    _log_check_pair(i, "attn", (attn_out, residual), stock)
+                    draft_ref.attn(self.runner, i, layer, h_in, r_in, first, positions, forward_batch, (attn_out, residual), stock)  # fmt: skip
             else:
                 # the attention half, as DFlashDecoderLayer.forward runs it
                 if residual is None:
@@ -750,11 +771,15 @@ class _Draft:
                 )
                 attn_out = layer.attention_conv.finish(attn_out, kernel)
             ref = self._reference(layer, attn_out, residual) if check else None
+            r_mlp = residual
             hidden, residual = self.runner.launch(
                 i, rows, attn_out.contiguous(), residual.contiguous(), stream
             )
             if ref is not None:
                 _log_check(i, (hidden, residual), ref)
+                draft_ref.mlp(self.runner, i, layer, attn_out, r_mlp, (hidden, residual), ref)  # fmt: skip
+        if check:
+            draft_ref.end_step()
         self.runner.end_step()
         hidden, _ = m.norm(hidden, residual)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
@@ -857,7 +882,7 @@ def _shard_fc(model, runner=None) -> bool:
         if (
             runner is not None
             and runner.fc_peers is not None
-            and 1 <= x.shape[0] <= 32
+            and 1 <= x.shape[0] <= _k("draft_fc").MAX_FC_ROWS
             and w.shape == (8192, 40960)
             and abs(float(norm.variance_epsilon) - 1e-5) <= 1e-12
             and ws.is_contiguous()
@@ -908,7 +933,7 @@ def _build(model, hf_config, ctx) -> _Draft:
         p.tp_size,
         p.tp_group.cpu_group,
         model.norm.weight.device,
-        w_final=None if GFX1250 else model.norm.weight,
+        w_final=model.norm.weight,
     )
     runner.set_deadline(ctx.deadline_s)
     widths = list(ctx.widths)
