@@ -37,9 +37,9 @@ def _first_load(load_all, first):
 
 
 @flyc.jit
-def _spin(load_all, pending, guarded=True, first=None):
+def _spin(load_all, pending, guarded=True, first=None, gap=1):
     """Re-issue ``load_all`` until ``pending`` clears (``first``: the first load's
-    words, issued already).
+    words, issued already), ``s_sleep(gap)`` between the polls.
 
     Under a guard (``guard.scope``) the wait also stops once its deadline passes
     or once this GPU or a peer failed: a timeout sets the error word and the
@@ -50,7 +50,7 @@ def _spin(load_all, pending, guarded=True, first=None):
     if const_expr(g is None or not guarded):
         v = _first_load(load_all, first)
         while pending(v):
-            rocdl.s_sleep(1)
+            rocdl.s_sleep(gap)
             v = load_all()
         return v
     site = g.next_site()
@@ -64,7 +64,7 @@ def _spin(load_all, pending, guarded=True, first=None):
         t0 = fx.Int64(0)
         polls = fx.Int32(0)
         while pending(v):
-            rocdl.s_sleep(1)
+            rocdl.s_sleep(gap)
             v = load_all()
             polls = uniform(polls + 1)
             if (polls & (CHECK_POLLS - 1)) == 0:
@@ -84,7 +84,7 @@ def _spin(load_all, pending, guarded=True, first=None):
         t0 = guard.clock()
         deadline = deadline_of()
         while armed & (stop == 0):
-            rocdl.s_sleep(1)
+            rocdl.s_sleep(gap)
             v = load_all()
             late = (guard.clock() - t0) > deadline
             stop = late.select(fx.Int32(1), stopped().select(fx.Int32(2), fx.Int32(0)))
@@ -93,7 +93,7 @@ def _spin(load_all, pending, guarded=True, first=None):
     t0 = fx.Int64(0)
     polls = fx.Int32(0)
     while pending(v) & (stop == 0):
-        rocdl.s_sleep(1)
+        rocdl.s_sleep(gap)
         v = load_all()
         polls = polls + 1
         if (polls & (CHECK_POLLS - 1)) == 0:
@@ -117,7 +117,7 @@ def _spin_masked(load, pending, gap, first=None):
     ``_spin`` does."""
     g = guard.current()
     if const_expr(g is None or not g.stop or g.fault_site == g._sites + 1):
-        return _spin(lambda: load(None), pending, first=first)
+        return _spin(lambda: load(None), pending, first=first, gap=gap)
     site = g.next_site()
     scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
     stopped, fail, note_peer = g.stopped, g.fail, g.note_peer
@@ -172,10 +172,19 @@ _SCOPE_CM = {Space.SCRATCH: CM_DEV, Space.PEER: CM_SYS}
 
 
 class Mailbox:
-    """Tagged-pair hand-off between CTAs or GPUs: each value is stored next to the launch tag."""
+    """Tagged-pair hand-off between CTAs or GPUs: each value is stored next to the launch tag.
+    ``peer_gap``: the ``s_sleep`` between the re-polls of a peer (system-scope) batch; ``dev_gap``: of a
+    device-scope batch. Many waves re-polling peers back to back can starve the producers' stores; every CTA
+    re-polling one device-scope line back to back does the same within the GPU."""
 
-    def __init__(self, tag):
+    def __init__(self, tag, peer_gap: int = 1, dev_gap: int = 1):
         self.tag = tag
+        self.peer_gap = peer_gap
+        self.dev_gap = dev_gap
+
+    def _gap(self, specs, gap: int = 1) -> int:
+        """The sleep between the re-polls of batch ``specs`` (one space)."""
+        return max(gap, self.peer_gap if specs[0][0].space == Space.PEER else self.dev_gap)
 
     def put(self, a, i, v):
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
@@ -217,7 +226,7 @@ class Mailbox:
         if const_expr(len(specs) > batch):
             return self.poll(specs[:batch], batch) + self.poll(specs[batch:], batch)
         load_all, pending, unpack = self._batch(specs)
-        return unpack(_spin(load_all, pending))
+        return unpack(_spin(load_all, pending, gap=self._gap(specs)))
 
     def poll_masked(self, specs, gap=1, limit=POLL_MAX):
         """``poll(specs)`` (one batch) whose re-polls skip the specs already current:
@@ -269,7 +278,7 @@ class Mailbox:
                 e += 2 * n
             return fx.Vector.from_elements(words, fx.Int32)
 
-        return unpack(_spin_masked(load, pending, gap))
+        return unpack(_spin_masked(load, pending, self._gap(specs, gap)))
 
     def poll_issue(self, specs):
         """Issue the first loads of ``poll(specs)`` (at most ``POLL_MAX``) now, ahead of
@@ -281,7 +290,101 @@ class Mailbox:
     def poll_wait(self, specs, first):
         """``poll(specs)`` from the words ``poll_issue(specs)`` returned."""
         load_all, pending, unpack = self._batch(specs)
-        return unpack(_spin(load_all, pending, first=first))
+        return unpack(_spin(load_all, pending, first=first, gap=self._gap(specs)))
+
+    # ------------------------------------------------ sentinel words: half a tagged pair's bytes
+    # A bulk hand-off (a partial row to every rank) as plain words in a sentinel region (``SENT`` below): no tag
+    # word, so half the bytes on the fabric. The region's rules (``poll_sent_words``): every word is read by one
+    # thread, which re-arms it (SENT back); a word is pushed again only after that re-arm is performed. The
+    # reading thread's next ``release_stores`` must come before anything the pusher waits for ahead of its next
+    # push to the word (or keep two copies of the region, alternated by layer, with a hop between their uses).
+    # The host arms a region once (``arm_sent_regions``); an integer payload must never be SENT (-1).
+
+    def put_sent_words(self, a, i, words):
+        """Words i .. i + len(words) (1, 2 or 4 Int32 / Float32 words: one store, 16 B at most) of sentinel
+        region ``a`` := ``words``, each through ``sent_word``."""
+        assert len(words) in (1, 2, 4), len(words)
+        ws = [sent_word(w) for w in words]
+        bo.buffer_store(
+            ws[0] if len(ws) == 1 else fx.Vector.from_elements(ws, fx.Int32),
+            rsrc(a.value),
+            fx.Int32(i),
+            cache_modifier=_SCOPE_CM[a.space],
+        )
+
+    def put_sent_bf(self, a, i, vs):
+        """Values ``vs`` (2, 4 or 8) as packed bf16 pairs at word i .. of sentinel region ``a``."""
+        self.put_sent_words(a, i, [bf16_pair(vs[2 * j], vs[2 * j + 1]).bitcast(fx.Int32) for j in range(len(vs) // 2)])  # fmt: skip
+
+    def poll_sent_words(self, specs, rearm=True, gap=1, limit=POLL_MAX):
+        """The words of sentinel specs [(region, word index, n words: 1, 2 or 4)] (one space, at most ``limit``
+        specs) once none is SENT: a list of n words a spec. Re-polls load only the specs still pending (as
+        ``poll_masked``); the guard bounds the wait as ``poll``'s. Each spec is re-armed after unless ``rearm`` is
+        off (``rearm_sent_words`` then, before this thread's next release)."""
+        assert 0 < len(specs) <= limit, len(specs)
+        spaces = {a.space for a, _, _ in specs}
+        assert len(spaces) == 1, f"one poll batch spans {spaces}"
+        cm = _SCOPE_CM[spaces.pop()]
+        bases = [a.value for a, _, _ in specs]
+        assert all(n in (1, 2, 4) for _, _, n in specs), specs
+        nw = sum(n for _, _, n in specs)
+        sent = fx.Int32(SENT)
+
+        def pending(v):
+            bad = v[0] == sent
+            for e in range_constexpr(1, nw):
+                bad = bad | (v[e] == sent)
+            return bad
+
+        def load(prev):
+            # every spec's load issued before any select (``poll_masked``)
+            ws, dones, e = [], [], 0
+            for b, (_, i, n) in zip(bases, specs):
+                off = fx.Int32(i)
+                if const_expr(prev is not None):
+                    done = prev[e] != sent
+                    for q in range_constexpr(1, n):
+                        done = done & (prev[e + q] != sent)
+                    off = done.select(fx.Int32(MASK_OOB // 4), off)
+                    dones.append(done)
+                r = bo.buffer_load(rsrc(b, MASK_OOB), off, vec_width=n, dtype=T.i32, cache_modifier=cm)
+                if const_expr(n == 1):
+                    ws.append([fx.Int32(r)])
+                else:
+                    r = fx.Vector(r)
+                    ws.append([r[q] for q in range(n)])
+                e += n
+            if const_expr(prev is not None):
+                rocdl.sched_barrier(0)
+            words, e = [], 0
+            for k, (_, _, n) in enumerate(specs):
+                for q in range_constexpr(n):
+                    if const_expr(prev is None):
+                        words.append(ws[k][q])
+                    else:
+                        words.append(dones[k].select(prev[e + q], ws[k][q]))
+                e += n
+            return fx.Vector.from_elements(words, fx.Int32)
+
+        v = _spin_masked(load, pending, self._gap(specs, gap))
+        if const_expr(rearm):
+            self.rearm_sent_words(specs)
+        outs, e = [], 0
+        for _, _, n in specs:
+            outs.append([v[e + q] for q in range(n)])
+            e += n
+        return outs
+
+    def rearm_sent_words(self, specs):
+        """SENT back into sentinel specs [(region, word index, n words)] this thread read."""
+        for a, i, n in specs:
+            s = [fx.Int32(SENT) for _ in range(n)]
+            bo.buffer_store(
+                s[0] if n == 1 else fx.Vector.from_elements(s, fx.Int32),
+                rsrc(a.value),
+                fx.Int32(i),
+                cache_modifier=_SCOPE_CM[a.space],
+            )
 
     def _batch(self, specs):
         spaces = {a.space for a, _, _ in specs}
@@ -340,6 +443,14 @@ def publish(put, a, i, v, who):
 # pushed again before its reader re-armed it: the caller alternates two copies.
 SENT = -1
 SENT_NAN = -4128832  # 0xFFC0FFC0: what a pushed SENT word becomes
+
+
+def arm_sent_regions(buf, layout) -> None:
+    """Host: every sentinel region of ``layout`` (name -> (byte offset, bytes); a name ending in ``_s``) of the
+    byte buffer ``buf`` := SENT words. Once, after the buffer is zeroed; a region's readers re-arm it after."""
+    for name, (off, nb) in layout.items():
+        if name.endswith("_s"):
+            buf[off : off + nb].fill_(0xFF)
 
 
 def sent_word(w):

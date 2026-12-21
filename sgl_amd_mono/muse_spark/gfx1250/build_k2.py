@@ -16,8 +16,8 @@ from sgl_amd_mono.common.ops import peer_bases
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
-from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
-from sgl_amd_mono.muse_spark.gfx1250.device import step_tag
+from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS, TP
+from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, PEER_GAP, step_tag
 from sgl_amd_mono.muse_spark.gfx1250.stages import post_attn
 from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import (
     k2_scratch_layout,
@@ -73,6 +73,30 @@ class K2Build(msgspec.Struct, frozen=True):
     kshard: bool = (
         False  # (not built on gfx1250: the K-sharded boundary of the gfx950 kernels)
     )
+    tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
+    peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
+    dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
+    # every rank computes every expert's router logits on ``rlocal`` CTAs a K part (16 or 32; 0: its own experts,
+    # pushed to every rank's ``lgx``): the route reads this GPU's ``k2_lgl``, no cross-GPU hop. Bit-identical
+    rlocal: int = 0
+    # a CTA without a router job skips its (unused) router weight loads: an empty buffer resource. Bit-identical
+    rskip: bool = False
+    # the router weights' register loads issued before the norm sums' wait instead of after it. Bit-identical
+    rw_early: bool = False
+    # the pooler groups before the router job on every CTA (their pred / xn hand-off starts sooner). Bit-identical
+    pfirst: bool = False
+    # a merged launch's o hand-off (KAttnBuild.og_tag / msplit, set together by LayerBuild): the merge also writes
+    # its og words as tagged pairs to ``k2_og`` and raises its o flags as a hint (no release); K2 polls the flags,
+    # then the pairs. ``msplit``: merge jobs a (request, KV head, row tile), a flag each
+    og_tag: bool = False
+    msplit: int = 1
+    # the og rows (the o GEMV's B rows) in LDS at a token pitch of Q_K / 2 + 4 floats, not Q_K / 2: a 16 B skew a
+    # token spreads the tokens' B-operand loads over the banks (at Q_K / 2 every token's row starts on one bank).
+    # Bit-identical
+    og_skew: bool = False
+    # (pshard) the boundary CTAs take no router / pooler job (their tiles spread over the part's other CTAs): their
+    # pred task starts right after the boundary part, not behind a pass that waited for x late. Bit-identical
+    bfree: bool = False
 
 
 def k2_context(
@@ -90,8 +114,10 @@ def k2_context(
     """K2's context: LDS views, the mailbox, the scratch and peer regions, the
     ranks' peer buffer bases (loaded once a CTA) and the arguments."""
     tid = fx.thread_idx.x
-    mb = Mailbox(tag)
+    mb = Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP)
     sy = sym_layout(key.npes)
+    assert key.rlocal in (0, 16, 32) and (not key.rlocal or key.tokens <= 16), key
+    assert key.msplit in (1, 2, 4) and (not key.og_tag or post_attn.OG_ONCE), key
     c = {
         "S": key.tokens,
         "W": key.npes,
@@ -104,11 +130,12 @@ def k2_context(
         "misc": lds.misc.ptr,
         "sig": lds.sig.ptr,
         "ring": lds.ring.ptr,
-        "rdump": lds.rdump.ptr,
+        "rdump": post_attn.k2_rdump(lds, key.tokens),
         "put": mb.put,
         "put_bf": mb.put_bf,
         "put_words": mb.put_words,
         "poll": mb.poll,
+        "poll_masked": mb.poll_masked,
         "args": args,
         "rank": rank,
         "sym": sym,
@@ -122,6 +149,14 @@ def k2_context(
         "xq_pre": key.xq_pre,
         "pshard": key.pshard,
         "kshard": key.kshard,
+        "rl": key.rlocal,
+        "rskip": key.rskip,
+        "rw_early": key.rw_early,
+        "pfirst": key.pfirst,
+        "og_tag": key.og_tag,
+        "msplit": key.msplit,
+        "og_skew": key.og_skew,
+        "bfree": key.bfree,
         "sy": sy,
         "own_kss": preg(sym, sy["kss"][0], "kss"),
         "own_vx2": preg(sym, sy["vx2"][0], "vx2"),
@@ -154,11 +189,15 @@ def build_k2(key: K2Build):
     # K-eighth copies) are not built
     if key.fp8_pool or key.kshard:
         raise NotImplementedError(f"gfx1250 K2: {key} (fp8_pool / kshard)")
+    assert not key.bfree or key.pshard, key  # (bfree: the boundary CTAs' pred task, a pshard one)
     assert not key.kshard or (key.pshard and S == 8 and W == 8), (
         "the K-sharded boundary: 8 rows at TP 8"
     )
+    assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
+    assert key.peer_gap == PEER_GAP and key.dev_gap == DEV_GAP, (key, PEER_GAP, DEV_GAP)
     name = kernel_symbol(
         "muse_spark_k2",
+        **({"tp": key.tp} if key.tp != 8 else {}),
         s=S,
         w=W,
         f=key.fault_site,
@@ -168,6 +207,14 @@ def build_k2(key: K2Build):
         xq=int(key.xq_pre),
         ps=int(key.pshard),
         ks=int(key.kshard),
+        **({"rl": key.rlocal} if key.rlocal else {}),
+        **({"rs": 1} if key.rskip else {}),
+        **({"re": 1} if key.rw_early else {}),
+        **({"pq": 1} if key.pfirst else {}),
+        **({"ogt": 1} if key.og_tag else {}),
+        **({"ms": key.msplit} if key.msplit != 1 else {}),
+        **({"sk": 1} if key.og_skew else {}),
+        **({"bfr": 1} if key.bfree else {}),
     )
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after

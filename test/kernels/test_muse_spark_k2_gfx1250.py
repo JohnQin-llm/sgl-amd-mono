@@ -427,12 +427,13 @@ def test_k2_routes_ties_on_every_score_bit(rows, case):
 
 
 @pytest.mark.parametrize("rows", [8, 16])
-def test_k2_compiles_at_tp8(rows):
+def test_k2_compiles_at_the_tp_size(rows):
     from sgl_amd_mono.muse_spark.gfx1250.build_k2 import K2Build, build_k2
+    from sgl_amd_mono.muse_spark.gfx1250.config import TP
     from sgl_amd_mono.muse_spark.gfx1250.runner import compile_only
 
-    compile_only(build_k2(K2Build(tokens=rows, npes=8, xq_pre=True)))
-    compile_only(build_k2(K2Build(tokens=rows, npes=8, xq_pre=True, pshard=True)))
+    compile_only(build_k2(K2Build(tokens=rows, npes=TP, xq_pre=True)))
+    compile_only(build_k2(K2Build(tokens=rows, npes=TP, xq_pre=True, pshard=True)))
 
 
 def test_a_fault_site_compiles():

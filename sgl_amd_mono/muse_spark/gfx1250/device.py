@@ -17,6 +17,7 @@ from flydsl.expr.typing import T, as_ir_value
 from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.ops import CM_DEV, clock, rsrc, uniform, wait_stores
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
+from sgl_amd_mono.muse_spark import TP
 from sgl_amd_mono.muse_spark.gfx1250.config import HIDDEN, LAYER_SLOTS
 
 
@@ -161,6 +162,15 @@ def rank_base(bases, dest):
 
 
 FLAG_STRIDE = 8  # pairs between a broadcast flag and the next: a 64 B line each (every CTA polls them)
+# the s_sleep between a peer (cross-GPU) poll's re-polls (``Mailbox.peer_gap``): with s_sleep 1 the waves of
+# every CTA re-polling the fabric back to back starved the producers' stores and hung a persistent MI455X MoE
+# kernel (an earlier MI455X K2); 32 is ~1 us at most a wait. TP4 defaults to 8 (~0.25 us a wait): K3 alone -0.9 us/layer at
+# 8 rows (4x MI455X), bit-identical, 100k-call stress clean at 8; TP8 keeps 32 (its ISA unchanged). The env overrides.
+PEER_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_PEER_GAP", "8" if TP == 4 else "32"))
+# the s_sleep between a device-scope (in-launch) poll's re-polls (``Mailbox.dev_gap``): the waits every CTA polls
+# (K2's x, K3's entry flags, the merged launch's stage hand-offs) re-polled with s_sleep 1 serialized on their few
+# lines and starved the producers: a merged TP4 layer took 849 us at 1, 686 at 4, 118 at 16 and 119 at 32 (8 rows, 4x MI455X)
+DEV_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DEV_GAP", "16"))
 
 
 @flyc.jit
