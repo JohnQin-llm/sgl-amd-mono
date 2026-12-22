@@ -81,7 +81,7 @@ from sgl_amd_mono.common.ops import (
     wmma_bf16,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, cdiv, pair_layout
-from sgl_amd_mono.common.sync import preg
+from sgl_amd_mono.common.sync import POLL_MAX, Mailbox, preg
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     TP,
     EXPERTS,
@@ -101,6 +101,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     FLAG_STRIDE,
     PF_LINE,
     PUSH_SET,
+    acquire_loads,
     async_copy4,
     async_copy4_at,
     async_copy16,
@@ -160,33 +161,77 @@ assert not (K3_FSYM and K3_FREP > 1), "fbs holds one copy"
 # XCD's CTAs do not all request the same lines at once.
 K3_UROT = TP == 4 and os.environ.get("SGLANG_AMD_MONO_K3_UROT", "0") == "1"
 FBUF_REP_W = MAX_TOKENS * MOE_HIDDEN // 2  # dwords a copy of ``k3_fbuf``
-# SGLANG_AMD_MONO_K3_PLAIN (TP4; default 1): a standalone K3 launch (no routing flag: K2 ran in an earlier launch)
-# reads the picks, the scores and K2's MX FP8 expert input with plain loads. A launch starts with its caches
-# invalidated, so the data of earlier launches needs no device scope, and every CTA reads the same 33 KB of input
-# (8 rows): plain, an XCD's L2 serves its CTAs after the first; device-scope, each CTA's reads go to memory.
-K3_PLAIN = TP == 4 and os.environ.get("SGLANG_AMD_MONO_K3_PLAIN", "1") == "1"
-# SGLANG_AMD_MONO_K3_UNPW_BAR (TP4; default 1): an unpool CTA's first job's weights (128 KB a CTA into registers) go
-# out once every wave of the CTA is past its dn items (a barrier), not as each wave finishes. Without it, at 8 rows
-# the 128 unpool CTAs ended their dn items ~3.5 us after the fin and idle CTAs (real routing, same dn work): their
-# early waves' unpooler loads shared the CU's memory path with the late waves' dn streams. Measured (MI455X, K3
-# alone, npes=4, 8 rows, us/layer p50): uniform 52.75 / 53.48 -> 50.73 / 50.56, real 45.54 / 45.42 -> 41.05 / 43.19,
-# correlated20 41.06 -> 37.11; bit-identical
-K3_UNPW_BAR = TP == 4 and os.environ.get("SGLANG_AMD_MONO_K3_UNPW_BAR", "1") == "1"
+# SGLANG_AMD_MONO_K3_PLAIN (TP4 default 1; past TP4 opt-in, default 0): a standalone K3 launch (no routing flag: K2 ran
+# in an earlier launch) reads the picks, the scores and K2's MX FP8 expert input with plain loads. A launch starts with
+# its caches invalidated, so the data of earlier launches needs no device scope, and every CTA reads the same 33 KB of
+# input (8 rows): plain, an XCD's L2 serves its CTAs after the first; device-scope, each CTA's reads go to memory.
+K3_PLAIN = os.environ.get("SGLANG_AMD_MONO_K3_PLAIN", "1" if TP == 4 else "0") == "1"
+# SGLANG_AMD_MONO_K3_UNPW_BAR (TP4 default 1; past TP4 opt-in, default 0): an unpool CTA's first job's weights (128 KB a
+# CTA into registers) go out once every wave of the CTA is past its dn items (a barrier), not as each wave finishes.
+# Without it, at 8 rows the 128 unpool CTAs ended their dn items ~3.5 us after the fin and idle CTAs (real routing, same
+# dn work): their early waves' unpooler loads shared the CU's memory path with the late waves' dn streams. Measured
+# (MI455X, K3 alone, npes=4, 8 rows, us/layer p50): uniform 52.75 / 53.48 -> 50.73 / 50.56, real 45.54 / 45.42 -> 41.05
+# / 43.19, correlated20 41.06 -> 37.11; bit-identical
+K3_UNPW_BAR = os.environ.get("SGLANG_AMD_MONO_K3_UNPW_BAR", "1" if TP == 4 else "0") == "1"
 # SGLANG_AMD_MONO_K3_FINQ (TP4; default 0): at S >= 8 (WA == TOP_K) only the fin CTA's WA active waves poll the
 # token's y rows / sums of squares / scores; the idle waves (the push's, ``FIN_IDLE``) issue no polls (they re-polled
 # one clamped column of every y row and the token's ss / score lines, at device scope, with the 4 part CTAs).
 K3_FINQ = int(os.environ.get("SGLANG_AMD_MONO_K3_FINQ", "0")) if TP == 4 else 0
 PF_UNP = UNP_FULL and os.environ.get("SGLANG_AMD_MONO_PF_UNP", "0") == "1"
-# SGLANG_AMD_MONO_K3_SENT (TP4; default 3), a bit mask of K3's cross-GPU hand-offs as sentinel words (``sync.Mailbox``
+# SGLANG_AMD_MONO_K3_UP3 (TP4, with UNP_FULL; default 0): UNP_FULL v3, every unpooler byte read before the fin flags.
+# v1 issued them after the flags on every CU (~72 GB/s a CU), ahead of the fin result's staging: the fin CTAs'
+# whole two jobs, the other CTAs' second job and a dead tile's loads joined into the first (a forced wait), so the
+# rows landed 4-6 us after the flags instead of ~1.2 [measured, MI455X, real +2.2 us/layer]. v3: the jobs go
+# on the CTAs without a fin task only (slot s: jobs s, s + stride, s + 2 stride, ``ku`` <= 3); job 0's weights
+# into registers behind the dn items (``K3_UNPW_BAR``) as before; once the rank's dn reads are over (``k3_pflag``,
+# put by every fin task once its token's y rows are in) job 1's into registers and job 2's by async copies into
+# the wave's ring (free after the dn; a live job only: a CTA-uniform branch, no address past the unpooler). After
+# the flags: the rows' staging, then the jobs' WMMAs and own-row stores. Bitwise (the same products and sums).
+K3_UP3 = TP == 4 and UNP_FULL and os.environ.get("SGLANG_AMD_MONO_K3_UP3", "0") == "1"
+UP3_PITCH = MOE_HIDDEN // WAVES * 2 + 16  # LDS bytes a staged unpooler row's wave slice (16 B skew)
+# SGLANG_AMD_MONO_K3_UP3_GUARD (diagnostic, with K3_UP3; default 0): every UP3 copy's global range and every UP3
+# put's index is checked against its buffer first; a lane out of range skips it and writes (1, address, gtask,
+# layer) to its CTA's slot of site 0 (job 2's weights) / 1 (the rows) / 2 (the unpl puts) / 3 (the pflag put) in
+# ``k3_up3g`` (int64 [BLOCKS][4 sites][4]).
+K3_UP3G = K3_UP3 and os.environ.get("SGLANG_AMD_MONO_K3_UP3_GUARD", "0") == "1"
+assert not (K3_UP3 and (K3_FSYM or K3_FINV or K3_UROT or K3_FREP > 1 or PF_UNP)), "K3_UP3 stages k3_fbuf as default"
+# SGLANG_AMD_MONO_K3_SENT (TP4 default 3; past TP4 bit 1 only, default 0), a bit mask of K3's cross-GPU hand-offs as
+# sentinel words (``sync.Mailbox``
 # ``put_sent_*`` / ``poll_sent_words``: a bf16 pair a 4 B word, no tag word, half the bytes): 1 the fin partials
 # (``ffn_s``, read and re-armed by the fin thread of those columns), 2 the unpooled rows (``unp_s``, by the bnd
 # thread). The re-arm lands before the readers' release (the fin flag; the bnd's x flag or the launch's end), which
 # every rank's next push to the word follows. The host arms the regions (``post_attn.sym_init``): a runner must
 # call it. Bit 2 excludes defer_k1 and bnd32 (``build_k3`` asserts). [measured, MI455X, 8 rows, gap 8] bitwise (the
 # outputs' shas equal SENT=0's; 100k-call stress errs 0); K3 alone real -0.8 us/layer; merged layer full 32K -0.95,
-# sliding -0.15.
-K3_SENT = int(os.environ.get("SGLANG_AMD_MONO_K3_SENT", "3")) if TP == 4 else 0
-assert K3_SENT in (0, 1, 2, 3), K3_SENT
+# sliding -0.15. Past TP4 (TP8 / EP8, opt-in): bit 1 only; nothing in the fin push / poll reads the TP size (W
+# sources a word, the same element order and sums), its ``ffn_s`` region goes after the TP8 layout's last region
+# (the default TP8 offsets and guard flags stay); the unpool's bit 2 stays TP4-only.
+K3_SENT = int(os.environ.get("SGLANG_AMD_MONO_K3_SENT", "3" if TP == 4 else "0"))
+assert K3_SENT in ((0, 1, 2, 3) if TP == 4 else (0, 1)), (TP, K3_SENT)
+# SGLANG_AMD_MONO_K3_XFIRST (TP4; default 1) / K3_MIDFIRST (TP4; default 0; A/B): a CU's loads queue behind its own earlier async
+# copies (~72 GB/s a CU, measured on MI455X), so a poll or a staged read issued right behind a ring
+# prologue (16 waves x 8 KB) waits ~1.8 us for it. XFIRST: the ug's x loads (``xq_all_loads``) go out before the ug
+# prologue; MIDFIRST: the dn's mids poll (``stage_mid_q``) runs before the dn prologue (which then streams after the
+# mids). Bitwise (the same loads and products, issued in another order). [measured, MI455X, 8 rows,
+# us/layer p50, two rounds] real b0 41.27 / 41.24, XFIRST 40.52 / 40.66, MIDFIRST 41.88 / 41.93 (the dn weights
+# then land after the mids); uniform b0 50.04, XFIRST 49.83, MIDFIRST 50.74. MIDFIRST=2: only the mids poll's first
+# round goes out ahead of the dn prologue (``poll_issue``), its re-polls after (``poll_wait``): a CTA whose mids
+# are all in when it gets there (the tile's latest ug CTA, whose dn is the tile's last) sees them at once, and the
+# dn weights still stream during the wait (<= POLL_MAX specs a thread: 8 rows; else the default order).
+K3_XFIRST = os.environ.get("SGLANG_AMD_MONO_K3_XFIRST", "1") == "1" and TP == 4  # TP4 default on
+K3_MIDFIRST = int(os.environ.get("SGLANG_AMD_MONO_K3_MIDFIRST", "0")) if TP == 4 else 0
+assert K3_MIDFIRST in (0, 1, 2), K3_MIDFIRST
+# SGLANG_AMD_MONO_K3_UGROT (TP4; DIAGNOSTIC, default 0): the ug item ranges rotated by this many CTA slots (CTA bid
+# takes slot (bid + UGROT) % BLOCKS's items), to tell whether a CTA's persistently late ug stream follows its items
+# (memory side) or stays with the CTA (CU side). Not bitwise at odd item counts (a moved item may change K split).
+K3_UGROT = int(os.environ.get("SGLANG_AMD_MONO_K3_UGROT", "0")) if TP == 4 else 0
+assert 0 <= K3_UGROT < 256, K3_UGROT
+# SGLANG_AMD_MONO_K3_WPAD / K3_SPAD (TP4; BENCH-ONLY, default 0): bytes added to the per-expert stride of the MXFP4
+# weights (w13 and w2) / of their E8M0 scales (s13 and s2), so the same expert items sit at other addresses (a K3 bench's
+# --wpad / --spad lays the tables out to match): does a persistently late ug item stay late at another address?
+K3_WPAD = int(os.environ.get("SGLANG_AMD_MONO_K3_WPAD", "0")) if TP == 4 else 0
+K3_SPAD = int(os.environ.get("SGLANG_AMD_MONO_K3_SPAD", "0")) if TP == 4 else 0
+assert K3_WPAD % 256 == 0 and K3_SPAD % 256 == 0, (K3_WPAD, K3_SPAD)
 assert not (K3_SENT & 1 and RSAG), "RSAG3's owner pushes and polls tagged pairs"
 assert not (K3_SENT & 2 and UNP_FULL), "UNP_FULL pushes no unpooled rows"
 
@@ -195,15 +240,19 @@ COLS = MAX_TOKENS  # picking columns an expert can have: a token picks it at mos
 TILE_COLS = 16  # columns an expert item takes: the WMMA's N
 TILES_PER_EXPERT = COLS // TILE_COLS  # 4
 MAX_TILES = LOCAL_EXPERTS * TILES_PER_EXPERT
-# Ring-buddy experts (``K3Build.buddy``, TP4): rank r also holds a copy of rank r - 1's 64 experts (their addresses
-# in ``k3_budtab``), and every rank derives the same owner of each picked expert from the step's picks
-# (``plan_buddy_map``): x[h] of home h's distinct picked experts (its highest-indexed) go to rank h + 1, the x
-# minimising the busiest rank's count. An expert's whole y is computed on its owner, so the hops are EP4's; which
-# rank's bf16 partial an expert's term joins changes with the routing. A rank owns at most 64 experts a step (the cap
-# never exceeds the busiest home's count), so the plan keeps EP4's 64 slots: the owned experts in global order, slot
-# -> expert in ``cnt_of[BUD_RAW ..]`` (own expert e: e, the copy of rank r - 1's expert e: 64 + e).
+# Ring-buddy experts (``K3Build.buddy``, EP4 and EP8): rank r also holds a copy of rank r - 1's LOCAL_EXPERTS experts
+# (their addresses in ``k3_budtab``), and every rank derives the same owner of each picked expert from the step's
+# picks (``plan_buddy_map``): x[h] of home h's distinct picked experts (its highest-indexed) go to rank h + 1, the x
+# minimising the busiest rank's count. An expert's whole y is computed on its owner, so the hops are EP's; which
+# rank's bf16 partial an expert's term joins changes with the routing. A rank owns at most LOCAL_EXPERTS experts a
+# step (the cap never exceeds the busiest home's count), so the plan keeps EP's slots: the owned experts in global
+# order, slot -> expert in ``cnt_of[BUD_RAW ..]`` (own expert e: e, the copy of rank r - 1's expert e:
+# LOCAL_EXPERTS + e).
 # SGLANG_AMD_MONO_MUSE_K3_BUDDY=1: the runner loads the copies and builds K3 / the layer with buddy=True
-K3_BUDDY_ENV = TP == 4 and os.environ.get("SGLANG_AMD_MONO_MUSE_K3_BUDDY", "0") == "1"
+K3_BUDDY_ENV = os.environ.get("SGLANG_AMD_MONO_MUSE_K3_BUDDY", "0") == "1"
+# the scratch layout has ``k3_budtab`` at TP4 always (its offsets as they were) and past TP4 with the buddy switch on
+# (TP8's layout unchanged without it)
+K3_BUDTAB = TP == 4 or K3_BUDDY_ENV
 BUD_MAP = LOCAL_EXPERTS + MAX_TOKENS * TOP_K  # buddy ``cnt_of``: counts, the held table, the expert -> slot map (EXPERTS) ..
 BUD_RAW = BUD_MAP + EXPERTS  # .. then the slot -> local expert table (LOCAL_EXPERTS)
 
@@ -333,12 +382,14 @@ def k3_bases(tokens: int, npes: int) -> dict:
     parts = ar_parts(tokens)
     fin0 = tokens
     unp0 = fin0 + tokens * parts
-    stride = BLOCKS if UNP_FULL else BLOCKS - tokens * parts
+    stride = BLOCKS if UNP_FULL and not K3_UP3 else BLOCKS - tokens * parts
     tasks = UNP_TASKS if UNP_FULL else UNP_TASKS // npes
     passes = cdiv(tokens, unp_tokens(tokens))  # token passes: a job each
     assert UNP_TASKS % npes == 0 and stride > 0, (
         f"K3 at {tokens} rows needs more than the {BLOCKS} resident CTAs"
     )
+    if K3_UP3:
+        assert passes == 1 and cdiv(tasks, stride) <= 3, (tokens, passes, tasks, stride)
     return {
         "ar_parts": parts,
         "fin0": fin0,
@@ -370,9 +421,10 @@ def k3_scratch_layout() -> dict:
             ("k3_unpl", MAX_TOKENS * HIDDEN // 2),  # UNP_FULL: this rank's whole unpooled rows (tagged bf16 pairs)
             ("k3_pflag", MAX_TOKENS * AR_PARTS_MAX),  # PF_UNP: a fin task's flag once its token's y rows are in
         ]
-        # (TP4) ``K3Build.buddy``: a layer's row (layer % LAYER_SLOTS) of the buddy copies' addresses, w13 / s13 /
-        # w2 / s2 of rank r - 1's experts, int64, written by the host once the copies are loaded
-        + ([("k3_budtab", LAYER_SLOTS * 4)] if TP == 4 else []),
+        # (``K3_BUDTAB``) ``K3Build.buddy``: a layer's row (layer % LAYER_SLOTS) of the buddy copies' addresses, w13 /
+        # s13 / w2 / s2 of rank r - 1's experts, int64, written by the host once the copies are loaded
+        + ([("k3_budtab", LAYER_SLOTS * 4)] if K3_BUDTAB else [])
+        + ([("k3_up3g", BLOCKS * 16)] if K3_UP3G else []),
         align=256,
     )  # fmt: skip
 
@@ -422,7 +474,9 @@ def k3_sym_layout(npes: int) -> dict:
             ]
             if TP == 4
             else []
-        ),
+        )
+        # (past TP4, ``K3_SENT`` bit 1) the fin partials as sentinel words, after the TP8 layout's regions
+        + ([("ffn_s", npes * MAX_TOKENS * MOE_HIDDEN // 4)] if TP != 4 and K3_SENT & 1 else []),
         align=256,
     )
 
@@ -669,8 +723,8 @@ def w_addrs(c, e, dn):
         w = own.select(w, a["w2b"] if dn else a["w13b"])
         s = own.select(s, a["s2b"] if dn else a["s13b"])
         e = own.select(e, e - LOCAL_EXPERTS)
-    return w + fx.Int64(e) * (rows * W_ROW_BYTES), s + fx.Int64(e) * (
-        rows * W_SCALE_COLS
+    return w + fx.Int64(e) * (rows * W_ROW_BYTES + K3_WPAD), s + fx.Int64(e) * (
+        rows * W_SCALE_COLS + K3_SPAD
     )
 
 
@@ -809,7 +863,7 @@ def unp_gtask(c, k, before_fin=False):
     b = c["bases"]
     bid = c["bid"]
     fin = (bid >= b["fin0"]) & (bid < b["unp0"])
-    if UNP_FULL:
+    if UNP_FULL and not K3_UP3:
         job = bid + BLOCKS * k
         if before_fin:
             job = fin.select(fx.Int32(-1), job)
@@ -824,6 +878,8 @@ def unp_gtask(c, k, before_fin=False):
     live = (job >= 0) & (job < b["unp_jobs"])
     tile = job // b["unp_passes"]
     ps = job % b["unp_passes"]
+    if K3_UP3:  # every row tile on this rank
+        return job, live.select(tile, fx.Int32(UNP_TASKS)), ps
     return job, live.select(c["rank"] * b["unp_tasks"] + tile, fx.Int32(UNP_TASKS)), ps
 
 
@@ -912,18 +968,40 @@ def plan_picks_poll(c):
             )
 
 
+def _lfold(vals, op):
+    """((v0 op v1) op v2) .. (Python at trace time: the DSL ops in the order a written-out chain issues them)."""
+    acc = vals[0]
+    for v in vals[1:]:
+        acc = op(acc, v)
+    return acc
+
+
+def _tfold(vals, op):
+    """op(op(v0, v1), op(v2, v3)) ..: a balanced tree, left half first."""
+    if len(vals) == 1:
+        return vals[0]
+    h = len(vals) // 2
+    return op(_tfold(vals[:h], op), _tfold(vals[h:], op))
+
+
+BUD_ITS = 7  # the cap search's fixpoint iterations (six updates of rank 0's intake): optimal vs max-flow at EP4
+# (n in [0, 12]^4) and EP8 (11,940 recorded step-layers' picks, 20k random loads)
+
+
 @flyc.jit
 def plan_buddy_map(c, p_ids, PICKS: int, local_start):
     """Buddy builds: the step's global expert -> local slot map at ``cnt_of[BUD_MAP ..]`` (every CTA the same).
-    Home h's distinct picked experts n[h] (the four EP4 ranks' 64 each); x[h] of them, home h's highest-indexed,
-    go to rank h + 1. Lane i of wave 0 tries the cap T = min(T0 + i, max n) (T0 = ceil(sum n / 4)): the fewest
-    moves under T by a fixpoint on x[3] (rank 0's intake), the first feasible lane's x wins (none: no moves).
-    This rank keeps its home's first n - x and takes home r - 1's last x[r - 1]: its slots, in global expert order,
-    and each slot's local expert (``BUD_RAW``: 64 + e for the copy of rank r - 1's expert e)."""
+    Home h's distinct picked experts n[h] (the NP = EXPERTS / LOCAL_EXPERTS EP ranks' LOCAL_EXPERTS each); x[h] of
+    them, home h's highest-indexed, go to rank h + 1. Lane i of wave 0 tries the cap T = min(T0 + i, max n)
+    (T0 = ceil(sum n / NP)): the fewest moves under T by a fixpoint on x[NP - 1] (rank 0's intake), the first
+    feasible lane's x wins (none: no moves). This rank keeps its home's first n - x and takes home r - 1's last
+    x[r - 1]: its slots, in global expert order, and each slot's local expert (``BUD_RAW``: LOCAL_EXPERTS + e for
+    the copy of rank r - 1's expert e)."""
     lane, wave, tid, cnt_of = c["lane"], c["wave"], c["tid"], c["cnt_of"]
     mp = cnt_of + BUD_MAP
+    NP = EXPERTS // LOCAL_EXPERTS  # homes: 4 (EP4), 8 (EP8)
     NR = EXPERTS // WAVE  # rounds of 32 experts: 8
-    HR = LOCAL_EXPERTS // WAVE  # rounds a home: 2
+    HR = LOCAL_EXPERTS // WAVE  # rounds a home: 2 (EP4), 1 (EP8)
     if tid < EXPERTS:
         fx.ptr_store(fx.Int32(0), mp + tid)
     lds_barrier()
@@ -935,26 +1013,30 @@ def plan_buddy_map(c, p_ids, PICKS: int, local_start):
     if wave == 0:
         ms = [ballot(fx.ptr_load(mp + (i * WAVE + lane)) != 0) for i in range(NR)]
         pcs = [uniform(popcount(m)) for m in ms]
-        n = [pcs[h * HR] + pcs[h * HR + 1] for h in range(4)]
-        tot = n[0] + n[1] + n[2] + n[3]
-        mx = fx.max(fx.max(n[0], n[1]), fx.max(n[2], n[3]))
-        cap = fx.min((tot + 3) // 4 + lane, mx)
+        n = [_lfold([pcs[h * HR + j] for j in range(HR)], lambda p, q: p + q) for h in range(NP)]
+        tot = _lfold(n, lambda p, q: p + q)
+        mx = _tfold(n, fx.max)
+        cap = fx.min((tot + (NP - 1)) // NP + lane, mx)
         a = fx.Int32(0)
-        x0, x1, x2, x3 = a, a, a, a
-        for it in range_constexpr(7):  # six fixpoint rounds on rank 0's intake a, then the moves under it
-            x0 = fx.max(n[0] + a - cap, fx.Int32(0))
-            x1 = fx.max(n[1] + x0 - cap, fx.Int32(0))
-            x2 = fx.max(n[2] + x1 - cap, fx.Int32(0))
-            x3 = fx.max(n[3] + x2 - cap, fx.Int32(0))
-            if const_expr(it < 6):
-                a = fx.max(a, x3)
-        feas = ballot((x0 <= n[0]) & (x1 <= n[1]) & (x2 <= n[2]) & (a <= n[3]) & (x3 <= a))
+        x = []  # x[r]: home r's moves to rank r + 1 under rank 0's intake a
+        for it in range_constexpr(BUD_ITS):  # fixpoint rounds on rank 0's intake a, then the moves under it
+            x = []
+            prev = a
+            for r in range_constexpr(NP):
+                prev = fx.max(n[r] + prev - cap, fx.Int32(0))
+                x.append(prev)
+            if const_expr(it < BUD_ITS - 1):
+                a = fx.max(a, x[NP - 1])
+        ok = x[0] <= n[0]
+        for r in range_constexpr(1, NP - 1):
+            ok = ok & (x[r] <= n[r])
+        feas = ballot(ok & (a <= n[NP - 1]) & (x[NP - 1] <= a))
         first = uniform(popcount((feas & (fx.Int64(0) - feas)) - fx.Int64(1)))  # the lowest feasible lane
         some = feas != fx.Int64(0)
         sel = fx.min(first, fx.Int32(WAVE - 1))
-        xs = [some.select(read_lane_i32(v, sel), fx.Int32(0)) for v in (x0, x1, x2, a)]
+        xs = [some.select(read_lane_i32(v, sel), fx.Int32(0)) for v in x[: NP - 1] + [a]]
         home = local_start // LOCAL_EXPERTS
-        bhome = (home + 3) % 4
+        bhome = (home + (NP - 1)) % NP
         base = fx.Int32(0)  # slots taken by the earlier rounds (the owned experts in global order)
         for i in range_constexpr(NR):
             h = i // HR
@@ -1040,7 +1122,7 @@ def stage_plan(c):
         fx.Int32(0) for _ in range(EPW)
     ]  # this wave's experts' picks so far (uniform)
     if const_expr(buddy):
-        assert TP == 4 and EXPERTS == 4 * LOCAL_EXPERTS and PICKS <= MAX_TOKENS * TOP_K, (S, TP)
+        assert EXPERTS == TP * LOCAL_EXPERTS and LOCAL_EXPERTS % WAVE == 0 and PICKS <= MAX_TOKENS * TOP_K, (S, TP)
         plan_buddy_map(c, p_ids, PICKS, local_start)
     else:
         assert PICKS <= EXPERTS - LOCAL_EXPERTS, (
@@ -1145,10 +1227,12 @@ def stage_xq_cols(c, e, col0, n, xv=None):
 
 
 @flyc.jit
-def stage_mid_q(c, e, col0, n):
+def stage_mid_q(c, e, col0, n, first=None, issue_only=False):
     """Expert e's columns col0 .. col0 + n's mid blocks (MX FP8, from the ug items)
     into LDS in ``stage_xq_cols``' layout; every round polled in one spin (a column
-    past n polls the last one's, its store skipped)."""
+    past n polls the last one's, its store skipped). ``issue_only``: issue the poll's
+    first round and return its words (``Mailbox.poll_issue``); ``first``: those words
+    (``Mailbox.poll_wait``)."""
     S, tid, xcol, poll, mid = c["S"], c["tid"], c["xcol"], c["poll"], c["mid"]
     XR = cdiv(tile_cols(S) * UG_T, THREADS)
 
@@ -1158,7 +1242,13 @@ def stage_mid_q(c, e, col0, n):
         base = (pick_at(c, e, col0 + j) * UG_T + v % UG_T) * MID_W
         return [(mid, base + 2 * w, 2) for w in range(4)] + [(mid, base + 8, 1)]
 
-    got = poll([sp for i in range(XR) for sp in specs(i)], batch=5 * XR)
+    all_specs = [sp for i in range(XR) for sp in specs(i)]
+    if const_expr(issue_only):
+        return c["mb"].poll_issue(all_specs)
+    if const_expr(first is not None):
+        got = c["mb"].poll_wait(all_specs, first)
+    else:
+        got = poll(all_specs, batch=5 * XR)
     for i in range_constexpr(XR):
         v = tid + THREADS * i
         g = 5 * i
@@ -1562,14 +1652,16 @@ K3_NOMATH = os.environ.get("SGLANG_AMD_MONO_K3_NOMATH", "0") == "1"
 K3_PROBE_TILES = int(os.environ.get("SGLANG_AMD_MONO_K3_PROBE_TILES", "4"))
 assert K3_PROBE_TILES in (1, 2, 4)
 assert K3_WSLOT in (0, 1, 2) and WAVES == 16, (K3_WSLOT, WAVES)
-# SGLANG_AMD_MONO_K3_BAL (TP4; default 1): the K-split ug / dn rounds from 3 to 16 rows (the ring build had them
-# at 3-8 rows only): a CTA with n <= 4 items splits K in four (all 16 waves stream), n <= 8 in two; 9-12 items two
-# rounds (8 split in two, the rest in four) at <= 4 rows only, else whole items. [measured, MI455X npes=1, us/layer]
-# 16 rows correlated20 54.5 -> 48.7 (5-6 items a CTA ran whole items on 5-6 of 16 waves), 8 rows correlated20
-# 41.8 -> 41.2; the two-round form at 8 rows uniform (8 or 9 items) ended the 9-item CTAs' ug at 21.2 against 18.2
-# whole (its second round streams 8 chunks on 4 waves after a barrier), so above 4 rows 9-12 items stay whole.
-# The K-split items sum their parts' fp32 accumulators in part order (the S <= 4 forms' order).
-K3_BAL = TP == 4 and os.environ.get("SGLANG_AMD_MONO_K3_BAL", "1") == "1"
+# SGLANG_AMD_MONO_K3_BAL (TP4 default 1; past TP4 opt-in, default 0): the K-split ug / dn rounds from 3 to 16 rows (the
+# ring build had them at 3-8 rows only): a CTA with n <= 4 items splits K in four (all 16 waves stream), n <= 8 in two;
+# 9-12 items two rounds (8 split in two, the rest in four) at <= 4 rows only, else whole items. [measured, MI455X npes=1,
+# us/layer] 16 rows correlated20 54.5 -> 48.7 (5-6 items a CTA ran whole items on 5-6 of 16 waves), 8 rows correlated20
+# 41.8 -> 41.2; the two-round form at 8 rows uniform (8 or 9 items) ended the 9-item CTAs' ug at 21.2 against 18.2 whole
+# (its second round streams 8 chunks on 4 waves after a barrier), so above 4 rows 9-12 items stay whole. The K-split
+# items sum their parts' fp32 accumulators in part order (the S <= 4 forms' order). K3_PLAIN, K3_UNPW_BAR and K3_BAL
+# read no TP size (a CTA's items, its waves, the launch's inputs): past TP4 they are the TP8 port of the TP4 served K3,
+# opt-in until the TP8 gate (the TP8 defaults' ISA stays).
+K3_BAL = os.environ.get("SGLANG_AMD_MONO_K3_BAL", "1" if TP == 4 else "0") == "1"
 
 
 def wave_slot(c):
@@ -2200,6 +2292,80 @@ def dn_epilogue(c, accs, e, col0, n, blk):
 PF_EXP = os.environ.get("SGLANG_AMD_MONO_PF_EXP", "0") == "1"
 PF_EXP_CH = min(int(os.environ.get("SGLANG_AMD_MONO_PF_EXP_CH", "8")), K_CHUNKS - 4)
 PF_EXP_MB = int(os.environ.get("SGLANG_AMD_MONO_PF_EXP_MB", "48"))
+# ``SGLANG_AMD_MONO_K3_PFX`` (merged launch, PLAN_IDX, default 0; any TP: nothing in it reads the TP size): K3 plans
+# from the tagged picks alone (wave 0 polls them, no route flag), issues the ug ring prologue, and only then waits for
+# the expert input (and K2's stream flags), right before the x staging: the plan and the first weights go out while
+# the input's all-gather is still on its way. Bitwise: the same plan, items, K splits and x, only the issue order
+# moves (PF_EXP took the kp1 path at every item count, another K split). The ug is ``stage_ug_r``, the item form
+# (``stage_ug_a`` takes it too from 3 rows on, the tile form only at 1 and 2). 1: every wave issues its prologue,
+# thread 0 .. polls, every wave stages x (``xq_all_loads``). 2: wave 0 holds its own prologue back, polls with no
+# copies of its own in flight, copies x into LDS alone (async), then issues its prologue (gfx950's poll-wave rule; a
+# CU's loads still queue behind the other waves' copies).
+K3_PFX = int(os.environ.get("SGLANG_AMD_MONO_K3_PFX", "0"))
+# SGLANG_AMD_MONO_K3_FIN_GAP / K3_BND_GAP (TP4; default 0 = the launch's PEER_GAP): the s_sleep between the re-polls
+# of the fin tasks' sentinel words (the ranks' partials, 32 CTAs, each thread its own words) / the bnd tasks' (every
+# rank's unpooled rows, 8 CTAs): few pollers on distinct lines, so a shorter sleep than the 256-CTA sites' (the
+# per-site sleeps of an earlier MI455X K2). The Mailbox takes the max of a site's gap and its own, so these sites get their
+# own Mailbox (the launch's tag).
+K3_FIN_GAP = int(os.environ.get("SGLANG_AMD_MONO_K3_FIN_GAP", "0")) if TP == 4 else 0
+K3_BND_GAP = int(os.environ.get("SGLANG_AMD_MONO_K3_BND_GAP", "0")) if TP == 4 else 0
+# SGLANG_AMD_MONO_K3_FFL_GAP (TP4; default 0 = the launch's DEV_GAP): the s_sleep between the unpool CTAs' re-polls of
+# the fin flags (S x parts flags, a thread each, device scope; the CTA's rows staging waits on it). K3_BND_GAP also
+# sets the tagged bnd poll's sleeps (UNP_FULL's own rows, device scope; SENT without bit 2: the peers' pushes).
+K3_FFL_GAP = int(os.environ.get("SGLANG_AMD_MONO_K3_FFL_GAP", "0")) if TP == 4 else 0
+# SGLANG_AMD_MONO_K3_FCHUNK (TP4; default 0): an unpool CTA stages the fin result a (token, AR part) piece at a time as
+# each piece's fin flag lands (wave w: pieces w PPW ..), instead of every wave waiting for all S x parts flags and
+# then the whole 64 KB (at 8 rows; ~0.9 us on the CU's ~72 GB/s path) going out at once: the staging overlaps the
+# last fin tasks' (fin done p50 -> max ~0.6 us). The same rows in the same LDS places (bitwise).
+K3_FCHUNK = TP == 4 and os.environ.get("SGLANG_AMD_MONO_K3_FCHUNK", "0") == "1"
+
+
+def site_mb(c, gap: int, dev: bool = False):
+    """The launch's Mailbox, or (``gap`` > 0) one with peer re-poll sleep ``gap`` (same tag and device gap; ``dev``:
+    the device gap ``gap`` too)."""
+    mb = c["mb"]
+    return mb if gap <= 0 else Mailbox(mb.tag, peer_gap=gap, dev_gap=gap if dev else mb.dev_gap)
+
+
+def site_c(c, gap: int):
+    """``c`` with its ``poll`` from ``site_mb(c, gap, dev=True)`` (``poll_flags``' sites); ``c`` itself at gap 0."""
+    return c if gap <= 0 else {**c, "poll": site_mb(c, gap, dev=True).poll}
+assert K3_PFX in (0, 1, 2), K3_PFX
+PFX_WAVE = 0  # K3_PFX 2's polling wave (``plan_picks_poll``'s and ``poll_flags``' first threads)
+
+
+@flyc.jit
+def xq_dma_wave(c):
+    """``K3_PFX`` 2: every token's MX FP8 blocks (``xq_all_loads``'s) into ``stage_xq_all``'s LDS layout as async
+    copies of this wave alone (a token: 8 x 512 B of code words, then its 128 B of scale words on lanes 0 .. 7);
+    the caller waits ``wait_lds_dma(0)`` and the barrier."""
+    S, lane, xcol = c["S"], c["lane"], c["xcol"]
+    xq = c["args"]["xinq"]
+    cm = 0 if c.get("entry_plain") else CM_DEV
+    W_TOK = XQW + XSW
+    assert (XQW * 4) % 512 == 0 and XSW * 4 <= 512 and (XQP * 4) % 16 == 0 and (XS_BASE * 4) % 16 == 0
+    for t in range_constexpr(S):
+        for j in range_constexpr(XQW * 4 // 512):
+            lds_dma_16(xq + fx.Int64(t * W_TOK * 4 + j * 512), xcol + (t * XQP + j * 128), lane * 16, cm)
+        if lane < XSW * 4 // 16:
+            lds_dma_16(xq + fx.Int64(t * W_TOK * 4 + XQW * 4), xcol + (XS_BASE + t * XSW), lane * 16, cm)
+
+
+@flyc.jit
+def pfx_stage_x(c):
+    """``K3_PFX``: wait for the expert input (``c["pfx_wait"]``'s flags, threads 0 ..), then stage x
+    (``stage_xq_all``'s layout, one barrier)."""
+    if const_expr(K3_PFX == 2):
+        poll_flags(c, c["pfx_wait"], sync=False)  # (<= 32 flags: wave 0 alone)
+        acquire_loads()
+        if c["wave"] == PFX_WAVE:
+            xq_dma_wave(c)
+            wait_lds_dma(0)
+        lds_barrier()
+    else:
+        poll_flags(c, c["pfx_wait"])
+        stage_xq_all(c, xq_all_loads(c))
+    stamp(c, 18)  # the expert input arrived and staged (K3_PFX)
 
 
 @flyc.jit
@@ -2324,8 +2490,9 @@ def stage_ug_r(c, n_tiles, issued=False):
     ``n_items <= 12``, splits K across 2/4 waves per item so all 16 waves/CTA stream."""
     S, bid, wave = c["S"], c["bid"], c["wave"]
     xq_staged = c.get("xq_staged", False)
+    pfx = c.get("pfx_wait") is not None  # (K3_PFX: the expert input's wait is the x staging's)
     TU = n_tiles * UG_T
-    q0, n_items = item_range(bid, TU)
+    q0, n_items = item_range((bid + K3_UGROT) % BLOCKS if K3_UGROT else bid, TU)
     end = q0 + n_items
     last = fx.max(TU - 1, fx.Int32(0))
 
@@ -2338,15 +2505,31 @@ def stage_ug_r(c, n_tiles, issued=False):
         else:
             kp1_end = end
         qs = [q0 + wave_slot(c) + WAVES * i for i in range(K3W_ITEMS)]
-        if const_expr(not issued):
+        xl = xq_all_loads(c) if (K3_XFIRST and not xq_staged and not pfx) else None
+        hold = pfx and K3_PFX == 2 and not xq_staged and not issued  # (PFX_WAVE's prologue after the x)
+
+        def _pro():
             ring_prologue(
                 c,
                 ug_srcs(c, fx.min(qs[0], last), n_tiles)[4][
                     : 1 if K3_PROBE_TILES < 4 else 2
                 ],
             )
+
+        if const_expr(not issued):
+            if const_expr(hold):
+                if c["wave"] != PFX_WAVE:
+                    _pro()
+            else:
+                _pro()
         if const_expr(not xq_staged):
-            stage_xq_all(c, xq_all_loads(c))
+            if const_expr(pfx):
+                pfx_stage_x(c)
+            else:
+                stage_xq_all(c, xl if xl is not None else xq_all_loads(c))
+        if const_expr(hold):
+            if c["wave"] == PFX_WAVE:
+                _pro()
         for i in range_constexpr(K3W_ITEMS):
             if qs[i] < kp1_end:
                 e, col0, n, blk, srcs = ug_srcs(c, qs[i], n_tiles)
@@ -2392,10 +2575,22 @@ def stage_ug_r(c, n_tiles, issued=False):
         q = fx.max(fx.min(q0 + qi, last), fx.Int32(0))
         live = (n_tiles > 0) & (qi < n_items)
         e, col0, n, blk, srcs = ug_srcs(c, q, n_tiles)
-        if live:
-            ring_prologue_raw(c, srcs, kc_lo=kc_lo, n_chunks=n_chunks)
+        xl = xq_all_loads(c) if (K3_XFIRST and stage_x and not xq_staged and not pfx) else None
+        hold = pfx and K3_PFX == 2 and stage_x and not xq_staged  # (PFX_WAVE's prologue after the x)
+        if const_expr(hold):
+            if live & (c["wave"] != PFX_WAVE):
+                ring_prologue_raw(c, srcs, kc_lo=kc_lo, n_chunks=n_chunks)
+        else:
+            if live:
+                ring_prologue_raw(c, srcs, kc_lo=kc_lo, n_chunks=n_chunks)
         if const_expr(stage_x and not xq_staged):
-            stage_xq_all(c, xq_all_loads(c))
+            if const_expr(pfx):
+                pfx_stage_x(c)
+            else:
+                stage_xq_all(c, xl if xl is not None else xq_all_loads(c))
+        if const_expr(hold):
+            if live & (c["wave"] == PFX_WAVE):
+                ring_prologue_raw(c, srcs, kc_lo=kc_lo, n_chunks=n_chunks)
         a0 = fx.Vector.filled(ACC, 0.0, fx.Float32)
         a1 = fx.Vector.filled(ACC, 0.0, fx.Float32)
         a2 = fx.Vector.filled(ACC, 0.0, fx.Float32)
@@ -2790,6 +2985,9 @@ def stage_dn_r(c, n_tiles):
 
     def _run_kp1():
         blks = [sub_ + my_cpt * (wave_slot(c) + WAVES * i) for i in range(K3W_ITEMS)]
+        if const_expr(K3_MIDFIRST == 1):
+            if ti < n_tiles:
+                stage_mid_q(c, *tile_info(c, ti, n_tiles))
         ring_prologue(
             c, dn_srcs(c, tic, fx.min(blks[0], fx.Int32(DN_T - 1)), n_tiles)[3]
         )
@@ -2799,7 +2997,8 @@ def stage_dn_r(c, n_tiles):
                     dn_prefetch(c, dn_srcs(c, ti, blks[i], n_tiles)[3])
         if ti < n_tiles:
             e, col0, n = tile_info(c, ti, n_tiles)
-            stage_mid_q(c, e, col0, n)
+            if const_expr(K3_MIDFIRST != 1):
+                stage_mid_q(c, e, col0, n)
             stamp(c, 12)  # the tile's mids arrived (trace builds)
             col = fx.min(c["lane"] % 16, n - 1)
             for i in range_constexpr(K3W_ITEMS):
@@ -2825,13 +3024,27 @@ def stage_dn_r(c, n_tiles):
         blk = sub_ + my_cpt * (item_off + grp)
         blkc = fx.min(blk, fx.Int32(DN_T - 1))
         live = (ti < n_tiles) & (blk < DN_T)
-        if live:
-            ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
+        mid_first = K3_MIDFIRST == 1 and stage_mid
+        # (MIDFIRST 2: the poll's first round, the prologue, then the poll's wait; all inside the tile's branch, as
+        # the prologue only runs there)
+        mid_issue = K3_MIDFIRST == 2 and stage_mid and 5 * cdiv(tile_cols(S) * UG_T, THREADS) <= POLL_MAX
+        if const_expr(not (mid_first or mid_issue)):
+            if live:
+                ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
         if ti < n_tiles:
             e, col0, n = tile_info(c, ti, n_tiles)
-            if const_expr(stage_mid):
+            if const_expr(mid_issue):
+                first = stage_mid_q(c, e, col0, n, issue_only=True)
+                if live:
+                    ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
+                stage_mid_q(c, e, col0, n, first=first)
+                stamp(c, 12)  # the tile's mids arrived (trace builds)
+            elif const_expr(stage_mid):
                 stage_mid_q(c, e, col0, n)
                 stamp(c, 12)  # the tile's mids arrived (trace builds)
+            if const_expr(mid_first):
+                if live:
+                    ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
             col = fx.min(c["lane"] % 16, n - 1)
             acc0 = fx.Vector.filled(ACC, 0.0, fx.Float32)
             acc1 = fx.Vector.filled(ACC, 0.0, fx.Float32)
@@ -4025,7 +4238,14 @@ def stage_fin(c, t, part):
                 if const_expr(NV == 4):
                     a2 = a2 + sc * vs[sl][2]
                     a3 = a3 + sc * vs[sl][3]
-    if const_expr(PF_UNP):
+    if const_expr(K3_UP3G):
+        if tid == 0:
+            ip = t * AP + part
+            if (ip >= 0) & (ip < MAX_TOKENS * AR_PARTS_MAX):
+                put(c["pflag"], ip, fx.Int32(1))
+            else:
+                up3g_rec(c, 3, c["pflag"].value + fx.Int64(ip) * 8, fx.Int32(-1))
+    elif const_expr(PF_UNP or K3_UP3):
         if tid == 0:
             put(
                 c["pflag"], t * AP + part, fx.Int32(1)
@@ -4077,7 +4297,7 @@ def stage_fin(c, t, part):
             # poll all PPT pairs per peer in one round-trip (16 B CM_SYS load when PPT == 2)
             if const_expr(K3_SENT & 1):
                 # (re-armed here; the release before the fin flag below orders the re-arms ahead of it)
-                ws = c["mb"].poll_sent_words([(c["own_ffn_s"], ((src * MAX_TOKENS + t) * MOE_HIDDEN + col) // 2, PPT) for src in range(W)])  # fmt: skip
+                ws = site_mb(c, K3_FIN_GAP).poll_sent_words([(c["own_ffn_s"], ((src * MAX_TOKENS + t) * MOE_HIDDEN + col) // 2, PPT) for src in range(W)])  # fmt: skip
             else:
                 ws = poll(
                     [
@@ -4131,7 +4351,13 @@ def unp_push_first(c, live_k, t0, gtask, nt: int):
         tk = tid // (UNP_ROWS // 2)
         rr = (tid % (UNP_ROWS // 2)) * 2
         v0, v1 = acc_pair(red, 0, rr, tk)
-        if const_expr(UNP_FULL):
+        if const_expr(K3_UP3G):
+            ix = (t0 + tk) * HIDDEN + gtask * UNP_ROWS + rr
+            if (ix >= 0) & (ix + 2 <= MAX_TOKENS * HIDDEN):
+                put_bf(c["unpl"], ix, [v0, v1])
+            else:
+                up3g_rec(c, 2, c["unpl"].value + fx.Int64(ix) * 4, gtask)
+        elif const_expr(UNP_FULL):
             put_bf(
                 c["unpl"], (t0 + tk) * HIDDEN + gtask * UNP_ROWS + rr, [v0, v1]
             )  # this rank's own rows
@@ -4184,6 +4410,34 @@ def unp_push_all(c, live_k, t0, gtask, nt: int):
                 )
 
 
+def fchunk_stage(c, fbuf):
+    """``K3_FCHUNK``: this wave's (token, AR part) pieces of the fin result into ``xcol`` (row t at ``UNP_PITCH``
+    t, as the whole staging places it), each once its fin flag is in; no wait for the copies, no barrier (the
+    caller's ``wait_lds_dma`` and barrier close it). One pass (t0 0). Raw copies, ``wait_xcnt_keep`` a piece
+    (``up3_w_copies``')."""
+    S, lane, wave, xcol = c["S"], c["lane"], c["wave"], c["xcol"]
+    AP = c["ar_parts"]
+    NP = S * AP
+    CWB = MOE_HIDDEN // AP * 2  # a piece's bytes
+    assert NP % WAVES == 0 and CWB % 512 == 0, (NP, CWB)
+    PPW = NP // WAVES
+    poll = site_c(c, K3_FFL_GAP)["poll"]
+    for q in range_constexpr(PPW):
+        pc = wave * PPW + q
+        poll([(c["fflag"], pc, 1)])
+        acquire_loads()
+        t, part = pc // AP, pc % AP
+        rk = raw_rows(
+            lds_addr(xcol) + (t * UNP_PITCH * 4 + part * CWB) + lane * 16,
+            fbuf + fx.Int64(t * (MOE_HIDDEN * 2) + part * CWB + lane * 16),
+            CWB // 512,
+            512,
+            512,
+            " scope:SCOPE_DEV",
+        )
+        wait_xcnt_keep(rk)
+
+
 @flyc.jit
 def stage_unpool(c, first_w):
     """This CTA's unpool jobs (``first_w``: the first's weights, issued before the
@@ -4213,8 +4467,14 @@ def stage_unpool(c, first_w):
                 c, (bid < b["fin0"]).select(bid, bid - S * AP), BLOCKS - S * AP
             )
         stamp(c, 12)  # the unpooler's prefetch issued (PF_UNP)
+    fch = K3_FCHUNK and not UNP_FULL
+    if const_expr(fch):
+        assert b["unp_passes"] == 1 and K3_FREP == 1 and not (K3_FSYM or K3_FINV or K3_UROT), "K3_FCHUNK: one plain pass"
     if live:
-        poll_flags(c, [(c["fflag"], S * AP)])
+        if const_expr(fch):
+            fchunk_stage(c, fbuf)
+        else:
+            poll_flags(site_c(c, K3_FFL_GAP), [(c["fflag"], S * AP)])
         stamp(c, 22)  # (trace builds) the fin flags' poll returned (before the invalidate)
         if const_expr(K3_FINV):
             if wave == 0:
@@ -4238,7 +4498,7 @@ def stage_unpool(c, first_w):
             tl = fx.min(lane % 16, nt - 1)
             # the pass's rows by async copies: round i is token t0 + i, 16 B a thread (one pass: staged once)
             restage = k == 0 or b["unp_passes"] > 1
-            if const_expr(restage):
+            if const_expr(restage and not fch):
                 NRD = nt * (MOE_HIDDEN // 8) // THREADS  # rounds: a row each
                 for i in range_constexpr(NRD):
                     ii = (fx.Int32(i) + (c["bid"] // 8)) % NRD if K3_UROT else i
@@ -4293,6 +4553,160 @@ def stage_unpool(c, first_w):
                 cur = nxt
 
 
+NT_MOD = " th:TH_LOAD_NT"  # ``copy16_raw``'s modifier for ``CM_NT``
+
+
+def copy16_raw(lds_reg, g64, off: int, mod: str):
+    """``async_copy16_at`` with any cache modifier ``mod`` (" th:TH_LOAD_NT", " scope:SCOPE_DEV"): LDS[``lds_reg`` +
+    ``off``] <- memory[``g64`` + ``off``], the operand registers as given."""
+    assert 0 <= off < (1 << 20), off
+    llvm.inline_asm(
+        None,
+        [as_ir_value(fx.Int32(lds_reg)), as_ir_value(fx.Int64(g64))],
+        f"global_load_async_to_lds_b128 $0, $1, off offset:{off}{mod}",
+        "v,v",
+        has_side_effects=True,
+    )
+
+
+def wait_xcnt_keep(vals):
+    """``wait_xcnt`` that also reads ``vals`` (raw copies' operand lane values, i32 / i64), so their registers are not
+    reused before it. The compiler neither waits XCNT for async-to-LDS copies (intrinsic or raw) nor keeps their
+    operand registers: it rewrites them right behind the copies, and a copy replayed before its address is taken
+    (CWSR / XNACK) reads the new value (a global address pair rewritten behind 8 copies in flight: an earlier UP3
+    build's memory access fault)."""
+    llvm.inline_asm(
+        None, [as_ir_value(v) for v in vals], "s_wait_xcnt 0x0", ",".join(["v"] * len(vals)), has_side_effects=True
+    )
+
+
+def up3g_rec(c, site: int, addr, gtask):
+    """``K3_UP3G``: this lane's out-of-range record in its CTA's slot of ``site``."""
+    base = c["up3g"].value + fx.Int64((c["bid"] * 16 + site * 4) * 8)
+    for k, v in enumerate((fx.Int64(1), fx.Int64(addr), fx.Int64(gtask), fx.Int64(c["layer"]))):
+        ptr = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), as_ir_value(base + fx.Int64(k * 8))).result
+        llvm.StoreOp(as_ir_value(v), ptr, alignment=8)
+
+
+@flyc.jit
+def up3g_copy(c, site: int, lds_reg, g64, off: int, lo, hi, gtask):
+    """``K3_UP3G``: ``copy16_raw`` (site 0: NT, 1: device scope) if [g64 + off, + 16) lies in [lo, hi), else the record."""
+    a = g64 + fx.Int64(off)
+    ok = (a >= lo) & (a + fx.Int64(16) <= hi)
+    if ok:
+        copy16_raw(lds_reg, g64, off, NT_MOD if site == 0 else " scope:SCOPE_DEV")
+    else:
+        up3g_rec(c, site, a, gtask)
+
+
+def raw_rows(lds0, g0, n: int, lds_step: int, g_step: int, mod: str, guard=None):
+    """``n`` async copies of 16 B a lane, copy i from ``g0`` + ``g_step`` i to ``lds0`` + ``lds_step`` i, as raw
+    copies off one pinned global base (copy i's offset ``g_step`` i in the instruction) and a pinned LDS register a
+    copy (``lds0`` + (``lds_step`` - ``g_step``) i); returns the registers for ``wait_xcnt_keep``."""
+    g = pin64(g0)
+    l0 = fresh(lds0)
+    keep = [g, l0]
+    for i in range_constexpr(n):
+        li = l0
+        if const_expr(i and lds_step != g_step):
+            li = pin_add(l0, i * (lds_step - g_step))
+            keep.append(li)
+        if guard is None:
+            copy16_raw(li, g, i * g_step, mod)
+        else:
+            up3g_copy(guard[0], guard[1], li, g, i * g_step, guard[2], guard[3], guard[4])
+    return keep
+
+
+def up3_w_copies(c, gtask):
+    """``K3_UP3``: unpooler row tile ``gtask``'s wave slice (16 rows x MOE_HIDDEN / WAVES bf16) into this wave's ring
+    by async copies, a row an instruction (512 B: whole lines), row r at ``UP3_PITCH`` r. A live tile only (the
+    copies take global addresses: no bounds check). Raw copies and ``wait_xcnt_keep`` (in flight until the rows'
+    ``wait_lds_dma``)."""
+    assert K3_WAVE == 2 and UNP_ROWS * UP3_PITCH <= RING_W_BYTES, (K3_WAVE, UNP_ROWS * UP3_PITCH, RING_W_BYTES)
+    ring0 = lds_addr(c["ring"]) + c["wave"] * RING_W_BYTES
+    lane = c["lane"]
+    base = fx.Int64(c["args"]["w_unpool"]) + fx.Int64(gtask * UNP_ROWS) * (MOE_HIDDEN * 2) + fx.Int64(
+        c["wave"] * (MOE_HIDDEN // WAVES * 2) + lane * 16
+    )
+    wu = fx.Int64(c["args"]["w_unpool"])
+    gd = (c, 0, wu, wu + fx.Int64(HIDDEN * MOE_HIDDEN * 2), gtask) if K3_UP3G else None
+    wait_xcnt_keep(raw_rows(ring0 + lane * 16, base, UNP_ROWS, UP3_PITCH, MOE_HIDDEN * 2, NT_MOD, guard=gd))
+
+
+def up3_w_lds(c):
+    """``up3_w_copies``' tile as ``unp_w_loads``' operands (row l16, this wave's K slice, 16 values a step)."""
+    ring0 = lds_addr(c["ring"]) + c["wave"] * RING_W_BYTES
+    lane = c["lane"]
+    at = ring0 + (lane % 16) * UP3_PITCH + (lane // 16) * 32
+    return [cat([lds_load16(at + kc * 64), lds_load16(at + (kc * 64 + 16))]) for kc in range(UNP_STEPS)]
+
+
+@flyc.jit
+def stage_unpool3(c, w0):
+    """``K3_UP3``: a CTA without a fin task's unpool jobs (``w0``: job 0's weights, in flight). Jobs 1 / 2's weights
+    go out once the rank's dn reads are over (``k3_pflag``), all before the fin flags' wait; then the rows'
+    staging (one pass) and the jobs' WMMAs, each job's rows to this rank's own ``unpl``."""
+    S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    xcol = c["xcol"]
+    b = c["bases"]
+    AP, KU = c["ar_parts"], b["ku"]
+    h = lane // 16
+    fbuf = c["fbuf"].value
+    nt = unp_tokens(S)
+    assert b["unp_passes"] == 1 and 1 <= KU <= 3, (b["unp_passes"], KU)
+    jobs = [unp_gtask(c, k) for k in range(KU)]
+    lives = [(j >= 0) & (j < b["unp_jobs"]) for j, _, _ in jobs]
+    poll_flags(c, [(c["pflag"], S * AP)])
+    stamp(c, 12)  # the rank's dn reads are over (every fin task's y rows in)
+    ws = [w0]
+    if const_expr(KU > 1):
+        ws.append(unp_w_loads(c, jobs[1][1]))
+    if const_expr(KU > 2):
+        if lives[2]:
+            up3_w_copies(c, jobs[2][1])
+    stamp(c, 20)  # (trace builds) every job's weights issued
+    if const_expr(K3_FCHUNK):
+        fchunk_stage(c, fbuf)
+        stamp(c, 8)  # the fin flags arrived (thread 0's pieces)
+    else:
+        poll_flags(site_c(c, K3_FFL_GAP), [(c["fflag"], S * AP)])
+        stamp(c, 8)  # the fin flags arrived (unpool CTAs)
+        NRD = nt * (MOE_HIDDEN // 8) // THREADS  # rounds: a row each (raw: ``up3_w_copies``')
+        rk = raw_rows(
+            lds_addr(xcol) + (wave * WAVE * 4) * 4 + lane * 16,
+            fbuf + fx.Int64(tid * 16),
+            NRD,
+            UNP_PITCH * 4,
+            MOE_HIDDEN * 2,
+            " scope:SCOPE_DEV",
+            guard=(c, 1, fbuf, fbuf + fx.Int64(K3_FREP * MAX_TOKENS * MOE_HIDDEN * 2), fx.Int32(-1)) if K3_UP3G else None,
+        )
+        wait_xcnt_keep(rk)
+    wait_lds_dma(0)  # (the rows' and job 2's weight copies)
+    lds_barrier()
+    stamp(c, 9)  # the rows landed in LDS
+    tl = fx.min(lane % 16, nt - 1)
+    for k in range_constexpr(KU):
+        _, gtask, _ = jobs[k]
+        cur = ws[k] if k < 2 else up3_w_lds(c)
+        acc = fx.Vector.filled(ACC, 0.0, fx.Float32)
+        for kc in range_constexpr(UNP_STEPS):
+            k0 = wave * (MOE_HIDDEN // WAVES) + kc * 32 + 16 * h
+            at = xcol + (tl * UNP_PITCH + k0 // 2)
+            bv = cat([fx.ptr_load(at, result_type=_v(4)), fx.ptr_load(at + 4, result_type=_v(4))])
+            acc = wmma_bf16(fx.Vector(cur[kc]).bitcast(fx.BFloat16), bv.bitcast(fx.BFloat16), acc)
+        tile_store(c, 0, acc)
+        lds_barrier()
+        if const_expr(k == 0):
+            stamp(c, 10)  # the first job's WMMAs done
+        unp_push_first(c, lives[k], fx.Int32(0), gtask, nt)
+        lds_barrier()
+        if const_expr(k == 0):
+            stamp(c, 11)  # the first job's rows stored
+    stamp(c, 21)  # (trace builds) every job's rows stored
+
+
 # ---------------------------------------------------------------- 5. the boundary
 @flyc.jit
 def stage_bnd(c, t, x_flag=None, x_put=None):
@@ -4317,10 +4731,12 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
     nw_w = [ld4(rsrc(a["npw"]), e0 // 2 + 4 * i) for i in range(2)]
     if const_expr(K3_SENT & 2):
         # (re-armed here: the x flag's release or the launch's end orders the re-arms ahead of the next pushes)
-        got = c["mb"].poll_sent_words([(c["own_unp_s"], (t * HIDDEN + e0) // 2 + 4 * j, 4) for j in range(2)])  # fmt: skip
+        got = site_mb(c, K3_BND_GAP).poll_sent_words([(c["own_unp_s"], (t * HIDDEN + e0) // 2 + 4 * j, 4) for j in range(2)])  # fmt: skip
         stamp(c, 13)  # every rank's unpooled rows arrived (thread 0's columns)
         u = [bf2_f32(got[j][q])[h] for j in range(2) for q in range(4) for h in range(2)]
     else:
+        if const_expr(K3_BND_GAP > 0):
+            poll = site_mb(c, K3_BND_GAP, dev=True).poll
         got = poll([(own_unp, (t * HIDDEN + e0) // 2 + 2 * j, 2) for j in range(4)])
         stamp(c, 13)  # every rank's unpooled rows arrived (thread 0's columns)
         u = [bf2_f32(got[j][q])[h] for j in range(4) for q in range(2) for h in range(2)]
@@ -4376,6 +4792,21 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
         if const_expr(dres):
             store_res(a, t, e0, new)
             release_stores()
+    if const_expr(c.get("aux_ld", 0)):
+        # (the layer's aux slot; 0: it captures nothing)
+        if a["aux"] != 0:
+            store_aux(a["aux"], t, e0, new, c["aux_ld"])
+
+
+def store_aux(aux, t, e0, new, aux_ld: int):
+    """bnd (``LayerBuild.aux_ld``): the token's updated stream rounded to bf16 (this thread's BND_ELEMS columns) to
+    the DFlash aux slot at ``aux`` (row t at t * aux_ld bf16 elements): the bits of ``aux[:, slot].copy_(stream)``
+    after the launch (the same fp32 values, the same round-to-nearest-even) for every finite value; a NaN keeps its
+    sign and payload here (v_cvt_pk_bf16_f32), where torch's conversion writes 0x7FC0. Behind the x flag: the aux's
+    reader is the draft step, a later launch."""
+    for i in range_constexpr(2):
+        words = [bf16_pair(new[k], new[k + 1]).bitcast(fx.Int32) for k in range(8 * i, 8 * i + 8, 2)]
+        bo.buffer_store(fx.Vector.from_elements(words, fx.Int32), rsrc(aux), (t * aux_ld + e0) // 2 + 4 * i)  # fmt: skip
 
 
 def store_res(a, t, e0, new):
@@ -4426,12 +4857,31 @@ def run_k3(
         and route_flag is not None
         and not c.get("bf16_exp", False)
     )  # the routing's wait apart (``stage_ug_pre``)
+    pfx = (
+        K3_PFX > 0
+        and not early
+        and K3_WAVE == 2
+        and c["xq_pre"]
+        and PLAN_IDX
+        and ids_mb is not None
+        and route_flag is not None
+        and not c.get("bf16_exp", False)
+        and K3_PROBE_TILES == 4
+    )  # the plan and the ug prologue ahead of the expert input's wait (``pfx_stage_x``; with buddy, its owner map too)
     if const_expr(route_flag is not None):
         c["pw_loads"] = plan_pw_loads(
             c
         )  # (the plan's weight loads, ahead of the flags' wait)
         if const_expr(early):
             poll_flags(c, [(route_flag, 0, S, FLAG_STRIDE)])
+        elif const_expr(pfx):
+            # the tagged picks alone (wave 0); the expert input and the stream flags wait for the ug's x staging
+            c["plan_idx"] = ids_mb
+            plan_picks_poll(c)
+            lds_barrier()
+            c["picks_staged"] = True
+            c["pfx_wait"] = [(xin_flag, 0, S, FLAG_STRIDE)] + res_flags
+            assert S + sum(f[2] for f in res_flags) <= WAVE, "K3_PFX: the input's flags on wave 0"
         elif const_expr(PLAN_IDX and ids_mb is not None):
             # the plan polls the tagged picks itself (``stage_plan``), and the fin tasks the tagged picks and
             # scores (``stage_fin``): nothing here reads the route task's plain stores, which its flag covers
@@ -4475,7 +4925,7 @@ def run_k3(
         assert c["xq_pre"], (
             "the wave-owned expert items read the staged MX FP8 x (xq_pre)"
         )
-        if const_expr(K3_UGQ and not early and K3_PROBE_TILES == 4):
+        if const_expr(K3_UGQ and not early and not pfx and K3_PROBE_TILES == 4):
             stage_ug_a(c, n_tiles)
         else:
             stage_ug_r(c, n_tiles, issued=early)
@@ -4497,7 +4947,15 @@ def run_k3(
         (stage_dn2 if K3_SLOTS == 2 else stage_dn)(c, n_tiles, dn_first)
     stamp(c, 4)  # this CTA's dn items done
     is_fin = (bid >= b["fin0"]) & (bid < b["fin0"] + S * AP)
-    if const_expr(UNP_FULL or S >= 8):
+    if const_expr(K3_UP3):
+        if is_fin:
+            stage_fin(c, (bid - b["fin0"]) // AP, (bid - b["fin0"]) % AP)
+            stamp(c, 5)  # the fin task done (fin CTAs)
+        else:
+            if const_expr(K3_UNPW_BAR):
+                lds_barrier()  # every wave's dn items streamed before any of the unpooler's loads
+            stage_unpool3(c, unp_w_loads(c, unp_gtask(c, 0)[1]))
+    elif const_expr(UNP_FULL or S >= 8):
         if const_expr(K3_UNPW_BAR):
             lds_barrier()  # every wave's dn items streamed before any of the unpooler's loads (``K3_UNPW_BAR``)
             stamp(c, 25)  # (trace builds) every wave's dn items done

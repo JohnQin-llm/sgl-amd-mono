@@ -54,7 +54,7 @@ class K3Build(msgspec.Struct, frozen=True):
     k3_sent: int = ffn.K3_SENT  # SGLANG_AMD_MONO_K3_SENT (sentinel-word hand-offs): read at import, so in the key
     peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
     dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
-    # ring-buddy experts (TP4): rank r - 1's w13 / s13 / w2 / s2 copies, their addresses in the ``k3_budtab``
+    # ring-buddy experts (EP4 / EP8): rank r - 1's w13 / s13 / w2 / s2 copies, their addresses in the ``k3_budtab``
     # scratch table (written by the host, a row a layer). Opt-in: the runner passes ``ffn.K3_BUDDY_ENV``
     # (SGLANG_AMD_MONO_MUSE_K3_BUDDY, its switch for the copies) to every K3 / layer build, with k3_lds's alike
     buddy: bool = False
@@ -123,19 +123,16 @@ def k3_context(
         "own_fred": preg(sym, sym_layout["fred"][0], "fred"),
         **({"fbs": preg(sym, sym_layout["fbs"][0], "fbs")} if "fbs" in sym_layout else {}),
         "mb": mb,
-        **(
-            {
-                f"{p}{r}_s": (
-                    preg(sym, sym_layout[f"{r}_s"][0], f"{r}_s")
-                    if p == "own_"
-                    else [preg(base, sym_layout[f"{r}_s"][0], f"{r}_s") for base in bases]
-                )
-                for p in ("own_", "peer_")
-                for r in ("ffn", "unp")
-            }
-            if "ffn_s" in sym_layout
-            else {}
-        ),
+        **{  # (``K3_SENT``'s sentinel regions present: TP4 both, past TP4 ``ffn_s`` with bit 1)
+            f"{p}{r}_s": (
+                preg(sym, sym_layout[f"{r}_s"][0], f"{r}_s")
+                if p == "own_"
+                else [preg(base, sym_layout[f"{r}_s"][0], f"{r}_s") for base in bases]
+            )
+            for p in ("own_", "peer_")
+            for r in ("ffn", "unp")
+            if f"{r}_s" in sym_layout
+        },
         "peer_fred": [preg(base, sym_layout["fred"][0], "fred") for base in bases],
         "tpx": key.tpx,
         "defer_k1": key.defer_k1,
@@ -165,7 +162,7 @@ def build_k3(key: K3Build):
     last-layer rule, when the build did not compile it in)."""
     S, npes = key.tokens, key.npes
     assert 1 <= S <= MAX_TOKENS and 1 <= npes <= WAVES, (S, npes)
-    assert not key.buddy or TP == 4, key
+    assert not key.buddy or ffn.K3_BUDTAB, (key, "buddy past TP4: SGLANG_AMD_MONO_MUSE_K3_BUDDY=1 (k3_budtab)")
     # gfx1250: the experts as SGLang holds them there (aiter's A8W4 layout); the
     # gfx950 TP-expert slices, FP8 unpooler copies and ug queue are not built
     if key.tpx or key.fp8_unpool or key.ug_dyn:
