@@ -147,6 +147,8 @@ SGLANG_READS = {
         '"_embedding"',
         '"_norm"',
     ),
+    # the DFlash worker's full normalized embedding table (SGLANG_MUSE_DRAFT_FULL_EMBED), the prologue's lookup
+    "srt/speculative/dflash_worker_v2.py": ("full_normalized_weight",),
     "srt/layers/vocab_parallel_embedding.py": (
         "shard_indices",
         "org_vocab_start_index",
@@ -241,6 +243,9 @@ def _kv_gather(k, v, slots, kv5d: bool):
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     """What ``SPEC.requires`` cannot state: the nested text config, the layer
     kinds, the draft block, FlyDSL, gfx1250's cache formats."""
+    from sgl_amd_mono.muse_spark.ckpt_guard import check_shards
+
+    check_shards(getattr(cfg, "model_path", None), "startup")  # (SGLANG_AMD_MONO_CKPT_SHARDS; off when unset)
     t = _text(hf_config)
     reasons = [
         f"config {k}={getattr(t, k, None)!r}, the kernels are built for {v!r}"
@@ -278,6 +283,9 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
 
 
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
+    from sgl_amd_mono.muse_spark.ckpt_guard import check_shards
+
+    check_shards(getattr(hf_config, "_name_or_path", None), "a rank after its weight load")  # (off when unset)
     from sglang.srt.rocm_muse_spark.model import MuseSpark1xModel
     from sglang.srt.runtime_context import get_parallel
 
@@ -319,39 +327,51 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 
 @triton.jit
-def _embed_norm_kernel(E, W, S, A, eps, H: tl.constexpr):
-    """Row t: the fp32 residual stream of the embedding E, and its RMS norm with weight
-    W in bf16 (``pre_attn_norm(stream).to(bfloat16)``: fp32 math, one rounding)."""
+def _embed_norm_kernel(E, IDS, V, W, S, A, eps, H: tl.constexpr, GATHER: tl.constexpr):
+    """Row t: the fp32 residual stream of the embedding E's row t (GATHER: row IDS[t] of the
+    normalized table E of V rows; an id outside [0, V) reads zeros, as SGLang's vocab-parallel
+    lookup returns them), and its RMS norm with weight W in bf16
+    (``pre_attn_norm(stream).to(bfloat16)``: fp32 math, one rounding)."""
     t = tl.program_id(0)
     h = tl.arange(0, H)
-    x = tl.load(E + t * H + h).to(tl.float32)
+    if GATHER:
+        e = tl.load(IDS + t).to(tl.int64)
+        x = tl.load(E + e * H + h, mask=(h < H) & (e >= 0) & (e < V), other=0.0).to(tl.float32)
+    else:
+        x = tl.load(E + t * H + h).to(tl.float32)
     tl.store(S + t * H + h, x)
     r = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / H + eps)
     tl.store(A + t * H + h, (x * r * tl.load(W + h).to(tl.float32)).to(tl.bfloat16))
 
 
-def _embed_norm(input_embeds: torch.Tensor, norm, residual_dtype):
-    """(fp32 stream, layer 0's bf16 attention input) of the embedded rows, one launch."""
-    rows, h = input_embeds.shape
+def _embed_norm(input_embeds, norm, residual_dtype, ids=None, table=None):
+    """(fp32 stream, layer 0's bf16 attention input) of the embedded rows, one launch; with
+    ``ids`` (``input_embeds`` None) the rows are the normalized ``table``'s (``_Built._embed_table``),
+    looked up in that launch."""
+    if ids is not None and not (table.is_contiguous() and ids.is_contiguous() and ids.dim() == 1):
+        input_embeds, ids = torch.nn.functional.embedding(ids, table), None
+    rows, h = (ids.shape[0], table.shape[1]) if ids is not None else input_embeds.shape
     plain = (
         type(norm).__name__ == "MuseSpark1xRMSNorm"
     )  # F.rms_norm with weight (no input scale)
     weight = norm._get_effective_weight() if plain else None
     if not (
         residual_dtype == torch.float32
-        and input_embeds.is_contiguous()
+        and (ids is not None or input_embeds.is_contiguous())
         and h & (h - 1) == 0
         and weight is not None
     ):
+        if ids is not None:
+            input_embeds = torch.nn.functional.embedding(ids, table)
         stream = input_embeds.to(residual_dtype).contiguous()
         return stream, norm(stream).to(torch.bfloat16).contiguous()
-    stream = torch.empty((rows, h), dtype=torch.float32, device=input_embeds.device)
-    attn_input = torch.empty(
-        (rows, h), dtype=torch.bfloat16, device=input_embeds.device
-    )
+    src = table if ids is not None else input_embeds
+    stream = torch.empty((rows, h), dtype=torch.float32, device=src.device)
+    attn_input = torch.empty((rows, h), dtype=torch.bfloat16, device=src.device)
     _embed_norm_kernel[(rows,)](
-        input_embeds, weight, stream, attn_input, float(norm.eps), h, num_warps=8
-    )
+        src, ids if ids is not None else src, src.shape[0], weight, stream, attn_input, float(norm.eps), h,
+        ids is not None, num_warps=8,
+    )  # fmt: skip
     return stream, attn_input
 
 
@@ -411,6 +431,9 @@ class _Built:
         self.lm, self.model, self.runner = lm, lm.model.language_model, runner
         self.original = original  # the model class's own forward, for media batches
         self.eager_steps = 0  # routed steps run outside a graph replay (eager)
+        self.widths, self.q_len = (), 1  # the built widths, the rows a request (set by ``_build``)
+        self._table = None  # the normalized embedding table the prologue reads (``_embed_table``)
+        self._table_checked = False
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
         self._moe_ref = None  # check mode: the MoE block against a float64 reference (``moe_ref``)
         self._k2_ref = None  # check mode: K2's routed input against a float64 reference (``moe_ref.K2Ref``)
@@ -463,24 +486,79 @@ class _Built:
             self.eager_steps += 1
             if self.eager_steps & (self.eager_steps - 1) == 0 and self.runner.rank == 0:
                 print(f"[muse mono] routed eager steps: {self.eager_steps} (rows {plan.key.rows})", flush=True)
+        ids = None
         if input_embeds is None:
-            input_embeds = embed(lm.get_input_embeddings(), input_ids)
-        hidden, aux = self._backbone(plan, positions, forward_batch, input_embeds)
+            if self._embed_table(input_ids) is not None:
+                ids = input_ids  # (looked up in the prologue's launch)
+            else:
+                input_embeds = embed(lm.get_input_embeddings(), input_ids)
+        hidden, aux = self._backbone(plan, positions, forward_batch, input_embeds, ids)
         out = lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, aux)
         if ref is not None:
             _log_logits_check(plan.key.rows, forward_batch, ref, out)
         return out
 
-    def _backbone(self, plan, positions, forward_batch, input_embeds):
+    def _embed_table(self, input_ids):
+        """The DFlash worker's full normalized embedding table (``full_normalized_weight`` on SGLang's
+        normalized embedding, SGLANG_MUSE_DRAFT_FULL_EMBED: a row a token, as the vocab-parallel lookup, its
+        all-reduce and the embedding norm return it) when its rows equal SGLang's lookup bit for bit on every rank,
+        checked once at the first routed step (eager, every rank together: the step's ids and a stride of the
+        vocabulary), else None: SGLang's lookup. The prologue then reads the token rows itself."""
+        if self._table_checked or torch.cuda.is_current_stream_capturing() or input_ids is None:
+            return self._table
+        import torch.distributed as dist
+        from sglang.srt.runtime_context import get_parallel
+
+        self._table_checked = True
+        module = self.lm.get_input_embeddings()
+        table = getattr(module, "full_normalized_weight", None)
+        vocab = getattr(module, "num_embeddings", 0)
+        pool = torch.cat([input_ids.reshape(-1), torch.arange(0, vocab, max(1, vocab // 2048), device=input_ids.device)])  # fmt: skip
+        why = "" if table is not None else "no full_normalized_weight (SGLANG_MUSE_DRAFT_FULL_EMBED off)"
+        # at every built width, as serving looks rows up (the all-reduce's algorithm and the norm's launch at that
+        # row count): the pool's ids w at a time, the last chunk topped up from the pool's head. Every rank makes
+        # the same lookups whatever its table (they all-reduce).
+        bad = 0
+        for w in sorted({int(w) for w in self.widths}) or [pool.numel()]:
+            for s in range(0, pool.numel(), w):
+                ids = pool[s : s + w]
+                if ids.numel() < w:
+                    ids = torch.cat([ids, pool[: w - ids.numel()]])
+                ref = module(ids)
+                if why:
+                    continue
+                if table.dtype != ref.dtype or table.shape[1] != ref.shape[1] or not table.is_contiguous():
+                    why = f"table {tuple(table.shape)} {table.dtype}, lookup {tuple(ref.shape)} {ref.dtype}"
+                    continue
+                got = torch.nn.functional.embedding(ids, table)
+                bad += int((got.view(torch.int16) != ref.view(torch.int16)).sum())
+        if bad and not why:
+            why = f"{bad} lookup elements differ from SGLang's"
+        group = get_parallel().tp_group
+        every = [None] * group.world_size
+        dist.all_gather_object(every, why, group=group.cpu_group)
+        bad = [f"rank {k}: {w}" for k, w in enumerate(every) if w]
+        self._table = table if not bad else None
+        if self.runner.rank == 0:
+            logger.info(
+                "Muse Spark monokernels: the prologue %s",
+                "reads the normalized embedding table (no vocab-parallel lookup, all-reduce, norm)"
+                if not bad else "keeps SGLang's embedding lookup: " + "; ".join(bad),
+            )  # fmt: skip
+        return self._table
+
+    def _backbone(self, plan, positions, forward_batch, input_embeds, ids=None):
         """``MuseSpark1xModel.forward`` on a decode-phase step (no sequence
-        parallelism): every layer one launch, the DFlash aux after the listed ones."""
+        parallelism): every layer one launch, the DFlash aux after the listed ones;
+        ``ids`` (``input_embeds`` None): the rows of the normalized embedding table."""
         m, r = self.model, self.runner
         if r.backend is None:
             self._bind()
         rows, q_len = plan.key.rows, plan.key.tokens_per_request
         stream, attn_input = _embed_norm(
-            input_embeds, m.layers[0].self_attn.pre_attn_norm, m.residual_dtype
-        )
+            input_embeds, m.layers[0].self_attn.pre_attn_norm, m.residual_dtype,
+            ids=ids, table=self._table if ids is not None else None,
+        )  # fmt: skip
         last = len(m.layers) - 1
         aux = (
             self._aux_buffer(forward_batch, stream.shape)
@@ -499,11 +577,15 @@ class _Built:
 
             if moe_ref.K2_BANDS:  # (the step's longest context: K2Ref's per-band step budgets)
                 moe_ref.set_ctx(int(positions[:rows].max()) + 1)
+        # the persistent layer loop: plain decode (q_len 1, no aux capture); with SGLANG_AMD_MONO_MUSE_LOOP_VERIFY=1
+        # DFLASH verify too (q_len 8), each segment ending at an aux-capture layer (``r.loop_verify``)
         use_loop = (
             not check
-            and not capture_slots
             and getattr(r, "use_loop", False)
-            and q_len == 1
+            and (
+                (q_len == 1 and not capture_slots)
+                or (q_len == 8 and getattr(r, "loop_verify", False))
+            )
         )
         i = 0
         n_layers = len(m.layers)
@@ -511,9 +593,13 @@ class _Built:
         picks = self._pick_log() if not torch.cuda.is_current_stream_capturing() else None
         while i < n_layers:
             if use_loop and r.can_loop_layer(i, rows, q_len):
+                # a segment [i, j): an aux-capture layer only as its last layer (the copy follows the launch)
                 j = i + 1
-                while j < n_layers and r.can_loop_layer(j, rows, q_len):
-                    j += 1
+                if i not in capture_slots:
+                    while j < n_layers and r.can_loop_layer(j, rows, q_len):
+                        j += 1
+                        if j - 1 in capture_slots:
+                            break
                 if j - i >= 2:
                     stream, attn_input = r.launch_loop(
                         start=i,
@@ -525,6 +611,11 @@ class _Built:
                         stream=stream,
                         attn_input=attn_input,
                     )
+                    if GFX1250 and aux is not None and j - 1 in capture_slots:
+                        slot = capture_slots[j - 1]
+                        aux[:, slot * stream.shape[1] : (slot + 1) * stream.shape[1]].copy_(
+                            stream
+                        )
                     i = j
                     continue
             pre_norm_dtype = torch.bfloat16 if i == last else None
@@ -552,9 +643,8 @@ class _Built:
             # its gate rows likewise (a merged launch writes o normed and gated: ``_o_is_og``)
             g_i = self.runner.g[:rows].clone() if check else None
             o_is_og = check and _o_is_og(r, i, rows, q_len)
-            aux_kw = (
-                {} if GFX1250 else {"aux": aux, "aux_slot": capture_slots.get(i, -1)}
-            )
+            # the runner stores (gfx1250, AUX_FOLD: in the launch) or copies the layer's DFlash capture
+            aux_kw = {"aux": aux, "aux_slot": capture_slots.get(i, -1)}
             stream, attn_input = r.launch(
                 i=i, rows=rows, q_len=q_len, positions=positions, forward_batch=forward_batch,
                 stream=stream, attn_input=attn_input, pre_norm_dtype=pre_norm_dtype,
@@ -573,14 +663,6 @@ class _Built:
                 k2_checked = True
             if picks is not None and r._runs(i):
                 picks.layer(i, r.ids[:rows])
-            if (
-                GFX1250 and aux is not None and i in capture_slots
-            ):  # set after attach: read per step
-                # packed as the list's concatenation would be, rounded to bf16 by the copy
-                slot = capture_slots[i]
-                aux[:, slot * stream.shape[1] : (slot + 1) * stream.shape[1]].copy_(
-                    stream
-                )
             i += 1
         if moe_checked:
             self._moe_ref.end_step(True)
@@ -793,8 +875,12 @@ class _Built:
         if bad:
             raise ValueError("Muse Spark monokernels: " + "; ".join(bad))
         self.runner.bind(backend, pool)
-        # (gfx1250: no table copy; the input embedding keeps SGLang's all-reduce there)
-        if not GFX1250:
+        if hasattr(self.runner, "set_aux") and self.lm.capture_aux_hidden_states and self.model.layers_to_capture:
+            # (the capture layers are set after the build: SGLANG_AMD_MONO_MUSE_AUX_FOLD's builds compile here)
+            self.runner.set_aux(self.model.layers_to_capture, self.widths, self.q_len)
+        # (gfx1250: no table copy; the input embedding keeps SGLang's all-reduce there. Nor where the prologue
+        # reads the normalized table: ``_embed_table`` decided that before this bind, at the same step)
+        if not GFX1250 and self._table is None:
             _replicate_embedding(self.lm.get_input_embeddings(), group)
 
 
@@ -934,7 +1020,9 @@ def _build(model, hf_config, ctx) -> _Built:
         runner.precompile(rows, q_len)
     # the class's forward, bound now: attach replaces the instance's afterwards
     original = type(model).forward.__get__(model, type(model))
-    return _Built(model, runner, original)
+    built = _Built(model, runner, original)
+    built.widths, built.q_len = tuple(widths), q_len  # (``_bind``: the aux builds' widths)
+    return built
 
 
 SPEC = MonoSpec(

@@ -280,6 +280,7 @@ def kattn_context(
         "attn_l2flag",
         "attn_trace",
         "attn_plan",
+        "attn_pre",
     ):
         c[region[5:]] = sreg(
             scratch, layout[region][0], region
@@ -318,7 +319,7 @@ def build_kattn(key: KAttnBuild):
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     layout = kattn_scratch_layout(S, QL)
-    Loop, Tree = attention.kattn_lds(NT, key.kv5d, key.rd, key.rg)
+    Loop, Tree = attention.kattn_lds(NT, key.kv5d, key.rd, key.rg, own_comb=bool(key.lv & (1 << 28)))
 
     @fx.union
     class Lds:
@@ -395,6 +396,9 @@ class PlanBuild(msgspec.Struct, frozen=True):
     q_len: int = 8
     nt: int = 2
     tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
+    # (K-attn lv bit 29, PI; q_len 8) the launch also stages every CTA's prologue block of both layer kinds
+    # (``attention.run_attn_plan_pi``): BLOCKS CTAs, and the full / sliding page tables as arguments
+    pre: bool = False
 
 
 def build_attn_plan(key: PlanBuild):
@@ -406,6 +410,9 @@ def build_attn_plan(key: PlanBuild):
     assert QL in (1, 8) and S % QL == 0 and 1 <= S <= MAX_TOKENS
     NT = min(key.nt, (attn_rows(QL) + 15) // 16)
     assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
+    if key.pre:
+        assert QL == 8, key  # (the blocks follow the q_len 8 builds' job map)
+        return _build_attn_plan_pi(key, S, QL, NT)
     name = kernel_symbol(
         "muse_spark_attn_plan",
         **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, n=NT)
@@ -444,6 +451,73 @@ def build_attn_plan(key: PlanBuild):
         plan(seq_lens, lens64, extra, window, part_in, scratch).launch(
             grid=(1,), block=(WAVE,), stream=stream
         )
+
+    return launch
+
+
+def _build_attn_plan_pi(key: PlanBuild, S: int, QL: int, NT: int):
+    """(PlanBuild.pre) The plan launch with the staged prologue blocks: BLOCKS CTAs; the plan launch's arguments,
+    then the full and the sliding layers' page tables (address, row stride in ids, bytes)."""
+    name = kernel_symbol(
+        "muse_spark_attn_plan",
+        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, n=NT, pi=1)
+    keyed = key_tuple(key, SOURCES)
+    lay = kattn_scratch_layout(S, QL)
+    off, pre_off = lay["attn_plan"][0], lay["attn_pre"][0]
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def plan(
+        seq_lens: Int64,
+        lens64: Int32,
+        extra: Int32,
+        window: Int32,
+        part_in: Int32,
+        scratch: Int64,
+        full_pt: Int64,  # the full layers' page table (int32 ids, ``full_stride`` a request)
+        full_stride: Int32,
+        full_bytes: Int32,
+        swa_pt: Int64,  # the sliding layers' page table
+        swa_stride: Int32,
+        swa_bytes: Int32,
+    ):
+        a = {
+            "seq_lens": seq_lens,
+            "lens64": lens64,
+            "extra": extra,
+            "window": window,
+            "part_in": part_in,
+            "full_pt": full_pt,
+            "full_stride": full_stride,
+            "full_bytes": full_bytes,
+            "swa_pt": swa_pt,
+            "swa_stride": swa_stride,
+            "swa_bytes": swa_bytes,
+        }
+        attention.run_attn_plan_pi(
+            S, QL, NT, a, sreg(scratch, off, "attn_plan"), sreg(scratch, pre_off, "attn_pre")
+        )
+
+    @flyc.jit
+    def launch(
+        seq_lens: Int64,
+        lens64: Int32,
+        extra: Int32,
+        window: Int32,
+        part_in: Int32,
+        scratch: Int64,
+        full_pt: Int64,
+        full_stride: Int32,
+        full_bytes: Int32,
+        swa_pt: Int64,
+        swa_stride: Int32,
+        swa_bytes: Int32,
+        stream: fx.Stream = _STREAM,
+    ):
+        _ = keyed
+        plan(
+            seq_lens, lens64, extra, window, part_in, scratch, full_pt, full_stride, full_bytes, swa_pt,
+            swa_stride, swa_bytes,
+        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
     return launch
 
@@ -521,6 +595,9 @@ class LayerBuild(msgspec.Struct, frozen=True):
     msplit: int = 1
     og_skew: bool = False  # the og rows' LDS token pitch skewed by 16 B (K2Build.og_skew)
     bfree: bool = False  # (pshard) the boundary CTAs without a router / pooler job (K2Build.bfree)
+    # the DFlash aux capture in the FFN boundary (``ffn.store_aux``): the aux row stride in bf16 elements (the
+    # captures x HIDDEN), the layer's slot address in ``arg_pad`` (0: the layer captures nothing). 0: not built
+    aux_ld: int = 0
     tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
     k3_wave: int = K3_WAVE  # SGLANG_AMD_MONO_K3_WAVE (K3's item form: 2 served): read at import, so in the key
     peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
@@ -605,7 +682,7 @@ def build_layer(key: LayerBuild):
         key, K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip
     name = kernel_symbol(
         "muse_spark_layer",
-        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}))  # fmt: skip
+        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}))  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
     defer = key.defer_k1 and next_k1
@@ -683,7 +760,7 @@ def build_layer(key: LayerBuild):
     sy = ffn.k3_sym_layout(W)
     flags_offset = sym_bytes(W)
     ALoop, ATree = attention.kattn_lds(
-        min(ka_key.nt, (attn_rows(QL) + 15) // 16), key.kv5d
+        min(ka_key.nt, (attn_rows(QL) + 15) // 16), key.kv5d, own_comb=bool(ka_key.lv & (1 << 28))
     )
     K2Lds, K3Lds, K1Lds = (
         post_attn.k2_lds(S),
@@ -766,6 +843,12 @@ def build_layer(key: LayerBuild):
                 ka_key, lds, a_args, scratch_a, tag, ka_layout, layer=layer
             )
             ca["og"] = sreg(aa.scratch2, k2_layout["k2_og"][0], "k2_og")
+            if const_expr(bool(ka_key.lv & (1 << 24))):
+                # (attention lv bit 24, QH: a timing-only diagnostic) the previous launch's K1 partials, positions
+                # and RoPE table, for the attention's q rows
+                a1p = ka("scratch1", "positions", "cos_sin")
+                ca["k1part"] = sreg(a1p.scratch1, k1_layout["k1_part"][0], "k1_part")
+                ca["positions"], ca["cos_sin"] = a1p.positions, a1p.cos_sin
             attention.run_kattn(ca, o_flag=oflag_a)
             # ---- Stage 2: K2 (stage-local KernArgs issued before the barrier so s_loads hide under it)
             a2 = ka(
@@ -804,7 +887,7 @@ def build_layer(key: LayerBuild):
                 "xin", "ids", "scores", "local_start", "w13", "s13", "w2", "s2", "pen_w",
                 "res", "pfw", "alpha2", "beta2", "npw", "w_unpool", "attn_out", "last_in",
                 "scratch2", "scratch3", "sym", "peers", "rank", "layer",
-                *(("scratch1",) if next_k1 else ()),
+                *(("scratch1",) if next_k1 else ()), *(("arg_pad",) if key.aux_ld else ()),
             )  # fmt: skip
             k3_args = {
                 "xin": a3.xin, "ids": a3.ids, "scores": a3.scores, "local_start": a3.local_start,
@@ -813,6 +896,8 @@ def build_layer(key: LayerBuild):
                 "w_unpool": a3.w_unpool, "attn_out": a3.attn_out, "last": a3.last_in,
                 "xinq": a3.scratch2 + fx.Int64(k2_layout["k2_xinq"][0]),
             }  # fmt: skip
+            if const_expr(key.aux_ld):
+                k3_args["aux"] = a3.arg_pad  # the layer's DFlash aux slot (0: none)
             c3 = k3_context(
                 k3_key,
                 lds.k3.peek(),
@@ -826,6 +911,8 @@ def build_layer(key: LayerBuild):
                 sy,
                 layer=a3.layer,
             )
+            if const_expr(key.aux_ld):
+                c3["aux_ld"] = key.aux_ld
             rflag3 = sreg(a3.scratch2, k2_layout["k2_rflag"][0], "k2_rflag")
             xinflag3 = sreg(a3.scratch2, k2_layout["k2_xinflag"][0], "k2_xinflag")
             resflag3 = sreg(a3.scratch2, k2_layout["k2_resflag"][0], "k2_resflag")
@@ -872,6 +959,10 @@ def build_layer(key: LayerBuild):
                     layer=a1.layer + 1,
                 )
                 c1["late"] = k1_late(S, W)
+                if const_expr(bool(ka_key.lv & (1 << 24)) and not (ka_key.lv & (1 << 25))):
+                    # (attention lv bit 24, QH) the next attention builds its q rows (bit 25: K1 keeps its heads, the
+                    # QH q check: the attention's q rows from the partials, everything else as without QH)
+                    c1["no_heads"] = True
                 if const_expr(defer):
                     # the unpooled rows and the scalars are this layer's (K3's tag)
                     c1.update(
@@ -1196,7 +1287,7 @@ def build_layer_loop(key: LayerLoopBuild):
     sy = ffn.k3_sym_layout(W)
     flags_offset = sym_bytes(W)
     ALoop, ATree = attention.kattn_lds(
-        min(ka_key.nt, (attn_rows(QL) + 15) // 16), key.kv5d
+        min(ka_key.nt, (attn_rows(QL) + 15) // 16), key.kv5d, own_comb=bool(ka_key.lv & (1 << 28))
     )
     K2Lds, K3Lds, K1Lds = (
         post_attn.k2_lds(S),

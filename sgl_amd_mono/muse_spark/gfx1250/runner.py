@@ -23,6 +23,7 @@ distinct from the same layer's one step earlier; words 1-5 are the guard block.
 
 from __future__ import annotations
 
+import logging
 import os
 import struct
 from pathlib import Path
@@ -126,6 +127,15 @@ USE_LAYER = os.environ.get("SGLANG_AMD_MONO_MUSE_LAYER", "1") == "1"
 # contiguous MXFP4 layers (1..60) in one persistent multi-layer launch for plain decode (q_len == 1);
 # SGLANG_AMD_MONO_MUSE_LOOP=0: fall back to one launch per layer
 USE_LOOP = os.environ.get("SGLANG_AMD_MONO_MUSE_LOOP", "1") == "1"
+# SGLANG_AMD_MONO_MUSE_LOOP_VERIFY=1 (opt-in, default 0): the loop in DFLASH verify too (q_len 8, the general build
+# for its layers, not the split sliding / full ones): spec.py ends each segment at a DFlash aux-capture layer (the
+# stream is copied to aux after it); the layers outside a segment of >= 2 stay merged launches
+LOOP_VERIFY = os.environ.get("SGLANG_AMD_MONO_MUSE_LOOP_VERIFY", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_AUX_FOLD=1 (opt-in, default 0): DFLASH verify's merged launches store the aux capture in their
+# FFN boundary (``LayerBuild.aux_ld``, ``ffn.store_aux``: the bits of the copy) instead of a copy after the launch;
+# a capture layer's merged verify launch takes the aux build (``set_aux``), the slot address in its ``arg_pad``; the
+# other layers keep their builds
+AUX_FOLD = os.environ.get("SGLANG_AMD_MONO_MUSE_AUX_FOLD", "0") == "1"
 # SGLANG_AMD_MONO_MUSE_SKIP=1: a timing diagnostic, the MXFP4 layers skipped (garbage
 # output): the step's cost outside the kernel layers
 SKIP_LAYERS = os.environ.get("SGLANG_AMD_MONO_MUSE_SKIP", "0") == "1"
@@ -233,6 +243,25 @@ def no_capture(what: str) -> None:
         raise RuntimeError(f"Muse Spark monokernels: {what} inside a graph capture")
 
 
+def _require_no_xnack_replay() -> None:
+    """Fail at startup unless page faults are never replayed: the amdgpu driver with retry off (noretry 1) and
+    HSA_XNACK unset or 0. The FlyDSL LLVM that builds these gfx1250 kernels does not track async-LDS accesses for
+    XNACK replay (no ``s_wait_xcnt`` before such a register is reused), which is only safe when a fault is fatal."""
+    path = "/sys/module/amdgpu/parameters/noretry"
+    try:
+        with open(path) as f:
+            noretry = f.read().strip()
+    except OSError as e:
+        noretry = f"unreadable ({e})"
+    xnack = os.environ.get("HSA_XNACK")
+    if noretry != "1" or xnack not in (None, "", "0"):
+        raise RuntimeError(
+            f"Muse Spark gfx1250 monokernels need XNACK replay off: {path} = {noretry!r} (need '1'), "
+            f"HSA_XNACK = {xnack!r} (need unset or '0'). Their FlyDSL builds lack async-LDS XCNT tracking, so a "
+            "replayed page fault could reuse a register an in-flight load still writes."
+        )
+
+
 def _ensure_writable_flydsl_cache() -> None:
     """Point FlyDSL at a writable cache (aiter sets a read-only one), one a TP size: the kernels' shapes are module
     constants of ``muse_spark.TP`` that the build keys' source digests do not see, so a TP 4 and a TP 8 build of the
@@ -293,6 +322,7 @@ class MuseMonoRunner:
         device,
         kv5d: bool = False,
     ):
+        _require_no_xnack_replay()
         _ensure_writable_flydsl_cache()
         assert len(views) == len(modules) == len(boundaries) <= LAYER_SLOTS
         if npes != TP or LOCAL_Q_HEADS * TP != 128 or LOCAL_KV_HEADS * TP != 16:
@@ -316,6 +346,8 @@ class MuseMonoRunner:
         self.cover = COVER
         self.use_layer = USE_LAYER and COVER == "layer" and USE_KERNELS
         self.use_loop = USE_LOOP and self.use_layer
+        self.loop_verify = LOOP_VERIFY and self.use_loop
+        self.aux_ld = 0  # (AUX_FOLD) the verify launches' aux row stride, bf16 elements (``set_aux``); 0: copies
         # the layers that take the kernels; the others run SGLang's decoder layer (``launch``)
         self.covered = _layer_set(LAYERS, len(self.views))
         # the pooler / unpooler as FP8 copies when every kernel layer carries them
@@ -422,6 +454,10 @@ class MuseMonoRunner:
         )
         self.peers.bytes.zero_()
         sym_init(self.peers.bytes, self.npes)
+        # one line a rank: the peer memory the handshake built (SGLANG_AMD_MONO_PEER_MEM, ipc by default)
+        logging.getLogger(__name__).info(
+            "monokernel: muse_spark peer memory %s (rank %d of %d)", self.peers.mode, self.rank, self.npes
+        )
         # layers 0 / 61's FP8 TP-expert FFN as one launch (tpx_fp8x.build_fused): its gathered mids / y
         # (tagged pairs) and the plain y it leaves in their own peer buffer (sized for the largest step it
         # serves, 16 rows)
@@ -556,8 +592,9 @@ class MuseMonoRunner:
         next_k1: bool,
         kind: str = "",
         bf16_exp: bool = False,
+        aux_ld: int = 0,
     ):
-        key = (rows, q_len, next_k1, kind, bf16_exp, self.kv_rows, self.swa_rows)
+        key = (rows, q_len, next_k1, kind, bf16_exp, self.kv_rows, self.swa_rows, aux_ld)
         if key not in self._layer:
             from sgl_amd_mono.muse_spark.gfx1250.layer import LayerBuild, build_layer
 
@@ -588,6 +625,7 @@ class MuseMonoRunner:
                     **k2_router_opts(rows),
                     **merged_handoff_opts(),
                     bfree=K2_BFREE and self._pshard(rows),
+                    **({"aux_ld": aux_ld} if aux_ld else {}),
                 )  # fmt: skip
             )
         return self._layer[key]
@@ -632,12 +670,12 @@ class MuseMonoRunner:
         return (
             self.use_loop
             and self.use_kernels
-            and q_len == 1
+            and (q_len == 1 or (self.loop_verify and q_len == 8))
             and i < len(self.modules) - 1
             and self.views[i].kind == "mxfp4"
             and self.merged(i, rows, q_len)
             and self._next_k1(i)
-            and self._kind(i, rows, q_len) == ""
+            and (self._kind(i, rows, q_len) == "" or (self.loop_verify and q_len == 8))
         )
 
     def _pf_note(self, i: int, rows: int, kernel) -> None:
@@ -863,7 +901,7 @@ class MuseMonoRunner:
                     )
                 if (
                     self.use_loop
-                    and q_len == 1
+                    and (q_len == 1 or (self.loop_verify and q_len == 8))
                     and any(
                         self.can_loop_layer(i, rows, q_len)
                         for i in range(len(self.views))
@@ -878,6 +916,27 @@ class MuseMonoRunner:
             for i in range(len(self.views))
         ):
             compile_only(self.k2_kernel(rows))
+
+    def set_aux(self, layers, widths, q_len: int) -> None:
+        """(AUX_FOLD) The DFlash aux capture after ``layers``, packed [rows, len(layers) x HIDDEN] bf16: those layers'
+        merged verify launches store it in their FFN boundary, their aux builds compiled here. Called at bind (the
+        first routed step, eager, before any capture: the capture layers are set after the build)."""
+        layers = sorted(int(i) for i in layers)
+        if not (AUX_FOLD and q_len == 8 and layers and self.use_kernels and self.use_layer):
+            return
+        self.aux_ld = len(layers) * HIDDEN
+        # (each rank starts at its own share of the widths, as the build's precompile does)
+        widths = list(widths)
+        start = len(widths) * self.rank // max(self.npes, 1)
+        for rows in widths[start:] + widths[:start]:
+            if rows % q_len:
+                continue
+            for next_k1, kind, bf16_exp in {
+                (self._next_k1(i), self._kind(i, rows, q_len), self.views[i].kind == "bf16")
+                for i in layers
+                if i < len(self.views) and self._runs(i) and self.merged(i, rows, q_len)
+            }:
+                compile_only(self.layer_kernel(rows, q_len, next_k1, kind, bf16_exp=bf16_exp, aux_ld=self.aux_ld))
 
     # ---------------------------------------------------------------- caches
     def cache_reasons(self, backend, pool) -> list[str]:
@@ -1109,10 +1168,24 @@ class MuseMonoRunner:
         stream,
         attn_input,
         pre_norm_dtype,
+        aux=None,
+        aux_slot: int = -1,
     ):
         """Layer ``i`` on ``rows`` rows (``q_len`` a request): (stream, next
-        layer's attention input)."""
+        layer's attention input). With ``aux`` and ``aux_slot >= 0`` the layer's
+        updated stream, rounded to bf16, also goes to ``aux[:, slot x HIDDEN:][:, :HIDDEN]``
+        (the DFlash capture): stored by the launch's FFN boundary (AUX_FOLD), else copied."""
+        stream, attn_input = self._launch(
+            i=i, rows=rows, q_len=q_len, positions=positions, forward_batch=forward_batch, stream=stream,
+            attn_input=attn_input, pre_norm_dtype=pre_norm_dtype, aux=aux, aux_slot=aux_slot,
+        )  # fmt: skip
+        if aux is not None and aux_slot >= 0 and not self._aux_stored:
+            aux[:, aux_slot * HIDDEN : (aux_slot + 1) * HIDDEN].copy_(stream)
+        return stream, attn_input
+
+    def _launch(self, *, i, rows, q_len, positions, forward_batch, stream, attn_input, pre_norm_dtype, aux, aux_slot):
         L = self.views[i]
+        self._aux_stored = False
         kernels = self.use_kernels and rows % q_len == 0
         if not (kernels and self._runs(i)):
             out = self.modules[i](
@@ -1185,14 +1258,24 @@ class MuseMonoRunner:
                 self.caches[i + 1] if next_k1 else self.caches[i]
             )
             cos_sin1 = L1.cos_sin if L1.cos_sin is not None else self.any_cos_sin
+            # (AUX_FOLD) a capture layer's verify launch takes the aux build, its slot address in ``arg_pad``
+            aux_ld = self.aux_ld if q_len == 8 and aux is not None and aux_slot >= 0 else 0
+            aux_at = 0
+            if aux_ld:
+                if not (aux.dtype == torch.bfloat16 and aux.stride(1) == 1 and aux.stride(0) == aux_ld and aux.shape[0] >= rows):  # fmt: skip
+                    raise RuntimeError(
+                        f"Muse Spark launch: aux {tuple(aux.shape)} {aux.dtype} strides {aux.stride()}, "
+                        f"the aux builds store rows {aux_ld} bf16 apart"
+                    )
+                aux_at = _ptr(aux) + aux_slot * HIDDEN * 2
             kern = self.layer_kernel(
-                rows, q_len, next_k1, self._kind(i, rows, q_len), bf16_exp=bf16_exp
+                rows, q_len, next_k1, self._kind(i, rows, q_len), bf16_exp=bf16_exp, aux_ld=aux_ld
             )
             self._go(
                 kern,
                 _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
                 _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta), _ptr(L.pre_w),
-                _ptr(L.w_router), 0, _ptr(L.bias), _ptr(self._pool_w(i, rows)), _ptr(L.xn_w),
+                _ptr(L.w_router), aux_at, _ptr(L.bias), _ptr(self._pool_w(i, rows)), _ptr(L.xn_w),
                 _ptr(self.ids), _ptr(self.scores), _ptr(self.xin), _ptr(self.scratch_k2),
                 int(self.modules[i].mlp.local_expert_start), *self._experts(i), _ptr(L.pen_w), _ptr(L.pfw), _ptr(L.alpha2), _ptr(L.beta2), _ptr(L.npw),
                 _ptr(L.w_unpool_fp8 if self.fp8_dense else L.w_unpool), _ptr(self.attn_in), _ptr(self.scratch_k3),
@@ -1206,6 +1289,7 @@ class MuseMonoRunner:
                 self._k1_done = i + 1
             if CODE_PREFETCH:
                 self._pf_note(i, rows, kern)
+            self._aux_stored = aux_at != 0
             return stream, self.attn_in[:rows]
         self._go(
             self.kattn_kernel(rows, q_len),
