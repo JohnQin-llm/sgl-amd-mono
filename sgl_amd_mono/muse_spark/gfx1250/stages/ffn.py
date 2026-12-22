@@ -1640,6 +1640,9 @@ K3_WSLOT = int(os.environ.get("SGLANG_AMD_MONO_K3_WSLOT", "2"))
 K3_PUBX = int(os.environ.get("SGLANG_AMD_MONO_K3_PUBX", "1"))
 K3_PUBXP = int(os.environ.get("SGLANG_AMD_MONO_K3_PUBXP", "1"))
 assert K3_PUBX in (1, 2) and K3_PUBXP in (1, 2), (K3_PUBX, K3_PUBXP)
+# PUBXP's repeats push the words again as tokens past the step's; with K3_SENT those are sentinel words that no reader
+# re-arms (the readers re-arm only the step's tokens), so a later step could read a stale one as landed
+assert not (K3_PUBXP == 2 and K3_SENT), f"K3_PUBXP=2 needs K3_SENT=0 (got {K3_SENT}): its extra sentinel words are never re-armed"
 PUBX_PICKS = 8 * TOP_K  # a repeat's pick offset (8 rows' picks: the probe runs at <= 8 rows)
 PUBX_MID = PUBX_PICKS * UG_T * MID_W  # the same in mid pairs
 # SGLANG_AMD_MONO_K3_NOMATH=1 (a timing probe, wrong results): the raw ring's items wait for their chunks' copies

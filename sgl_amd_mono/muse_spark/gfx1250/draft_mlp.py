@@ -136,7 +136,7 @@ PRE = True
 MLP_RING = 4
 # from this many rows the down GEMV's head goes out after the act stage, not before it: the act's polls
 # (gate / up partials of every row) would queue behind the CTA's head copies; below it the head hides the waits
-DOWN_HEAD_LATE_ROWS = 16
+DOWN_HEAD_LATE_ROWS = 8
 # the norms' K-part sums of squares in SS_COPIES copies, CTA b polling copy b % SS_COPIES: a line's
 # pollers BLOCKS / SS_COPIES CTAs (every CTA polling one line queues its device-scope loads there)
 SS_COPIES = 16
@@ -146,8 +146,9 @@ RED_FLOATS = (
 # the TP groups from this many ranks sum a layer's partials in two hops, a reduce-scatter (a
 # column block's owner rank sums it) and an all-gather; a smaller group in one: each rank
 # pushes its partial rows to every rank, which sums them all in rank order (the same
-# arithmetic as the owner's, the fabric bytes x npes / 2)
-RS_NPES = 8
+# arithmetic as the owner's, the fabric bytes x npes / 2). Above TP 8, the largest group served:
+# TP 8 over two nodes sums in one hop too (its hand-off is the latency, not the bytes)
+RS_NPES = 16
 # the TP groups from this many ranks shard the kernel projections (a rank computes its share
 # and pushes it to every rank: a cross-rank hand-off before conv0); a smaller group computes
 # every row on every rank (the weights are replicated)
