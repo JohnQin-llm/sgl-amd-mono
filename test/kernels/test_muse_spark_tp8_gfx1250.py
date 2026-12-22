@@ -114,7 +114,7 @@ def _k3_worker(rank, rows, trace, q):
         k3_sym_layout,
     )
 
-    dev = torch.device("cuda", rank)
+    dev = torch.device("cuda", int(os.environ.get("MUSE_LOCAL_RANK", rank)))  # (tpn_dist.py: the node-local GPU)
     bf = torch.bfloat16
     gen = torch.Generator(device=dev).manual_seed(
         900 + rows
@@ -250,7 +250,7 @@ def _k2_worker(rank, rows, pshard, trace, q):
         sym_bytes,
     )
 
-    dev = torch.device("cuda", rank)
+    dev = torch.device("cuda", int(os.environ.get("MUSE_LOCAL_RANK", rank)))  # (tpn_dist.py: the node-local GPU)
     bf = torch.bfloat16
     torch.manual_seed(100 + rows)  # the same tensors on every rank
     os_ = [torch.randn(rows, Q_K, device=dev).to(bf) for _ in range(NP)]
@@ -392,6 +392,10 @@ def _worker(rank, which, rows, pshard, trace, port, q):
 
         q.put({"rank": rank, "error": f"{ex}\n{traceback.format_exc()}"})
     finally:
+        from sgl_amd_mono.common import peer
+
+        if peer._LIVE:  # fabric peer memory: no rank frees what a peer still maps
+            peer.release_fabric(dist.group.WORLD)
         dist.destroy_process_group()
 
 

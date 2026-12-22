@@ -139,7 +139,7 @@ class LayerW:
         pr = MOE_HIDDEN // NP
         self.pool_rows = self.w_pool[rank * pr : (rank + 1) * pr]  # the sharded pooler: a view of the rank's rows
         self.xn_w = (1.0 + 0.1 * rn(MOE_HIDDEN)).to(bf)
-        self.local_start = rank * LOCAL_EXPERTS
+        self.local_start = _local_start(rank)
         if experts_of is not None:  # (the bench) copies of another layer's experts: their own memory, cold
             src = experts_of
             self.w13, self.w2, self.s13, self.s2 = (src.w13.clone(), src.w2.clone(), src.s13.clone(), src.s2.clone())
@@ -611,12 +611,48 @@ def _trace(C, form, li):
     return out
 
 
+def _local_start(rank):
+    """The rank's first expert. The router covers EXPERTS // NP experts from it (router_slices: EXPERTS // (W
+    R32_LOCAL) slices), so with fewer ranks than TP (MUSE_NPES < TP) a rank's slice is EXPERTS // NP wide, not
+    LOCAL_EXPERTS; K3 then computes the first LOCAL_EXPERTS of it (the TP shapes' count). rank * LOCAL_EXPERTS at
+    NP == TP."""
+    from sgl_amd_mono.muse_spark.gfx1250.config import EXPERTS
+
+    return rank * (EXPERTS // NP)
+
+
+def _router_cover():
+    """On the host, before any launch: every expert's router logits have exactly one producer among the NP ranks'
+    slices (with MUSE_RLOCAL every rank routes every expert itself, once). An expert no slice covers is a route wait
+    that can only end at its deadline (a guard fail-stop on every rank), so refuse here instead."""
+    from sgl_amd_mono.muse_spark.gfx1250.config import EXPERTS
+    from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import R32_LOCAL, R32_Q
+
+    if RLOCAL:
+        spans = [[(vr * RLOCAL * R32_Q, (vr + 1) * RLOCAL * R32_Q) for vr in range(EXPERTS // (RLOCAL * R32_Q))]]
+    else:
+        width = EXPERTS // (NP * R32_LOCAL) * R32_LOCAL
+        spans = [[(_local_start(r), _local_start(r) + width)] for r in range(NP)]
+    for group in spans if RLOCAL else [sum(spans, [])]:
+        count = [0] * EXPERTS
+        for a, b in group:
+            for e in range(a, b):
+                assert 0 <= e < EXPERTS, f"router slice {a}..{b} runs past the {EXPERTS} experts (NP={NP}, TP={TP})"
+                count[e] += 1
+        bad = [e for e, n in enumerate(count) if n != 1]
+        assert not bad, (
+            f"router slices (NP={NP}, TP={TP}, rlocal={RLOCAL}) cover {len(bad)} experts not exactly once, "
+            f"e.g. {bad[:4]} x{[count[e] for e in bad[:4]]}: those route waits could only end at their deadline"
+        )
+
+
 def _worker_body(rank, which, S, ctx, q, form="layer"):
     import torch.distributed as dist
 
     from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import K3_WAVE
 
-    dev = torch.device("cuda", rank)
+    dev = torch.device("cuda", int(os.environ.get("MUSE_LOCAL_RANK", rank)))  # (tpn_dist.py: the node-local GPU)
+    _router_cover()  # every rank alike, before any allocation or launch
     ql = 8
     pshard = os.environ.get("MUSE_PSHARD", "1") == "1"  # the pooler row-sharded (npes 4 and 8)
     deadline = float(os.environ.get("MUSE_DEADLINE_S", "5"))
@@ -770,6 +806,10 @@ def _worker(rank, which, S, ctx, port, q, form="layer"):
 
         q.put({"rank": rank, "error": f"{ex}\n{traceback.format_exc()}"})
     finally:
+        from sgl_amd_mono.common import peer
+
+        if peer._LIVE:  # fabric peer memory: no rank frees what a peer still maps
+            peer.release_fabric(dist.group.WORLD)
         dist.destroy_process_group()
 
 
