@@ -67,6 +67,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
 )
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     FLAG_STRIDE,
+    K1_RV,
     PF_LINE,
     async_copy16,
     gstore_dev,
@@ -349,6 +350,34 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
             )
     lds_barrier()
     stamp(c, 5)  # every wave's accumulators in LDS
+    if const_expr(K1_RV):
+        # (device.K1_RV) thread (tile it, row half hh, token tk) sums a WMMA lane's accumulator (rows 8 hh .. + 8 of
+        # token tk) over the waves in wave order, two 16 B LDS loads a wave, and puts the 8 rows as four stores of two
+        # tagged pairs: the values and order of the row-a-thread loop below
+        V4 = fx.Vector.make_type(4, fx.Float32)
+        n_u = n * 2 * S
+        for p in range_constexpr(-(-n_u // THREADS)):
+            u = tid + p * THREADS
+            it = u // (2 * S)
+            if (u < n_u) & (it < cnt):
+                hh = (u // S) % 2
+                tk = u % S
+                slot = it * tiles + tk // TILE
+                vs = [fx.Float32(0.0) for _ in range(ACC)]
+                for w in range_constexpr(WAVES):
+                    at = red + (w * (WAVE_BYTES // 4) + slot * (WAVE * ACC) + (16 * hh + tk % TILE) * ACC)
+                    lo = fx.ptr_load(at, result_type=V4)
+                    hi = fx.ptr_load(at + 4, result_type=V4)
+                    vs = [vs[j] + fx.Float32(lo[j] if j < 4 else hi[j - 4]) for j in range(ACC)]
+                row0 = row0s[0]
+                for j in range_constexpr(1, n):
+                    row0 = (it == j).select(row0s[j], row0)
+                at_p = (kpart * MAX_TOKENS + tk) * QKVG_ROWS + row0 + 8 * hh
+                for q in range_constexpr(ACC // 2):
+                    c["put_words"](part, at_p + 2 * q, [vs[2 * q].bitcast(fx.Int32), vs[2 * q + 1].bitcast(fx.Int32)])  # fmt: skip
+        if const_expr(SECOND_TASKS > 0):
+            lds_barrier()  # the LDS is reused by the next task / stage
+        return
     # the partials of the part: thread (row of the tiles, token), summed in wave order
     n_out = n * ROWS * S
     for p in range_constexpr(-(-n_out // THREADS)):

@@ -171,6 +171,10 @@ PEER_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_PEER_GAP", "8" if TP == 4 el
 # (K2's x, K3's entry flags, the merged launch's stage hand-offs) re-polled with s_sleep 1 serialized on their few
 # lines and starved the producers: a merged TP4 layer took 849 us at 1, 686 at 4, 118 at 16 and 119 at 32 (8 rows, 4x MI455X)
 DEV_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DEV_GAP", "16"))
+# SGLANG_AMD_MONO_MUSE_K1_RV=1 (A/B, default off): K1's ring GEMV sums its waves' accumulators a lane vector a thread
+# (``pre_attn.stage_gemv_ring``: 8 rows from two 16 B LDS loads a wave, no bank conflicts) instead of a row a thread
+# (eight 4 B loads a row, four lanes on a bank); the same wave order: bit-identical
+K1_RV = os.environ.get("SGLANG_AMD_MONO_MUSE_K1_RV", "0") == "1"
 
 
 @flyc.jit

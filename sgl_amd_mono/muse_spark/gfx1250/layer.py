@@ -85,6 +85,7 @@ def k1_context(
         "wave": tid // WAVE,
         "red": lds.red.ptr,
         "put": mb.put,
+        "put_words": mb.put_words,
         "poll": mb.poll,
         "args": args,
         "x_cm": CM_DEV
