@@ -57,6 +57,33 @@ KIND = os.environ.get("MUSE_KIND", "full")
 assert KIND in ("full", "sliding"), KIND
 WINDOW_ = 2047 if KIND == "sliding" else 0
 ROPE, USE_SWA = (1, 1) if KIND == "sliding" else (0, 0)
+# MUSE_KINDS (the loop form's bench): the chain's layers of both kinds, as the model interleaves them: "model" = model
+# layer LAYER0 + li full iff its index is 1 mod 4 (16 full of 62), or one f / s a layer. Every layer's window, RoPE
+# and SWA (attention, K1, the loop's descriptors) follow its kind; the bench adds the "split" variant: the merged
+# launches with the served split builds (kind "sliding" / "full" by the layer; the "layer" variant is the general
+# build, the loop's reference).
+KINDS = os.environ.get("MUSE_KINDS", "")
+# MUSE_PLAN=0 (the loop form): the loop form's builds without plan_in (the runner's SGLANG_AMD_MONO_ATTN_PLAN=0: the
+# attention plans its partitions itself), no plan launch
+PLAN_IN = os.environ.get("MUSE_PLAN", "1") == "1"
+
+
+def lkind(li):
+    """Chain layer ``li``'s kind: "full" or "sliding"."""
+    if not KINDS:
+        return KIND
+    if KINDS == "model":
+        return "full" if (LAYER0 + li) % 4 == 1 else "sliding"
+    return "full" if KINDS[li % len(KINDS)] == "f" else "sliding"
+
+
+def lwin(li):
+    return 2047 if lkind(li) == "sliding" else 0
+
+
+def lrope(li):
+    """(use_rope, use_swa) of chain layer ``li``."""
+    return (1, 1) if lkind(li) == "sliding" else (0, 0)
 UG_DYN = os.environ.get("MUSE_UG_DYN", "1") == "1"  # the runner's default
 # MUSE_STRESS_EACH=1: stress checks every replay against an eager pass of the same inputs (exact)
 STRESS_EACH = os.environ.get("MUSE_STRESS_EACH", "0") == "1"
@@ -265,13 +292,20 @@ def _kernels(S, ql, pshard, form="layer"):
             "k1": build_k1(K1Build(tokens=S)),
             "plan": build_attn_plan(PlanBuild(tokens=S, q_len=ql)),
             "layer": build_layer(  # the loop's reference: a merged launch a layer, as the loop builds them
-                LayerBuild(tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN, plan_in=True,
+                LayerBuild(tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN, plan_in=PLAN_IN,
                            **SO, **SO_L)  # fmt: skip
             ),
             "loop": build_layer_loop(
-                LayerLoopBuild(tokens=S, q_len=ql, npes=NP, pshard=pshard, ug_dyn=UG_DYN, plan_in=True, trace=TRACE,
-                               **SO, **SO_L)  # fmt: skip
+                LayerLoopBuild(tokens=S, q_len=ql, npes=NP, pshard=pshard, ug_dyn=UG_DYN, plan_in=PLAN_IN,
+                               trace=TRACE, **SO, **SO_L)  # fmt: skip
             ),
+            **({
+                f"layer_{k[0]}": build_layer(  # the served split builds (runner._kind at 8 rows a request)
+                    LayerBuild(tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN,
+                               plan_in=PLAN_IN, kind=k, **SO, **SO_L)  # fmt: skip
+                )
+                for k in ("sliding", "full")
+            } if KINDS else {}),
         }
     return {
         "k1": build_k1(K1Build(tokens=S)),
@@ -291,16 +325,16 @@ def _k1(K, C, x, Lw, epoch, layer, stream):
     K["k1"](
         x.data_ptr(), Lw.w_qkvg.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
         C.swa_map.data_ptr(), Lw.k_cache.data_ptr(), Lw.v_cache.data_ptr(), C.q.data_ptr(), C.k.data_ptr(),
-        C.v.data_ptr(), C.g.data_ptr(), C.scratch_k1.data_ptr(), epoch.data_ptr(), layer, ROPE, USE_SWA, 1, 1,
+        C.v.data_ptr(), C.g.data_ptr(), C.scratch_k1.data_ptr(), epoch.data_ptr(), layer, *lrope(layer - LAYER0), 1, 1,
         stream=stream,
     )  # fmt: skip
 
 
-def _attn_args(C, Lw):
+def _attn_args(C, Lw, li=None):
     return (
         C.q.data_ptr(), C.o.data_ptr(), Lw.k_cache.data_ptr(), Lw.v_cache.data_ptr(), C.table.data_ptr(),
-        MAX_BLOCKS, C.table.numel() * 4, C.prefix.data_ptr(), 0, C.ql, WINDOW_, 0, C.scale_bits,
-        C.scratch_a.data_ptr(),
+        MAX_BLOCKS, C.table.numel() * 4, C.prefix.data_ptr(), 0, C.ql, WINDOW_ if li is None else lwin(li), 0,
+        C.scale_bits, C.scratch_a.data_ptr(),
     )  # fmt: skip
 
 
@@ -321,11 +355,11 @@ def _k3_args(C, Lw):
     )  # fmt: skip
 
 
-def _k1_next_args(C, Ln):
+def _k1_next_args(C, Ln, ln=None):
     return (
         Ln.w_qkvg.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
         C.swa_map.data_ptr(), Ln.k_cache.data_ptr(), Ln.v_cache.data_ptr(), C.k.data_ptr(), C.v.data_ptr(),
-        C.scratch_k1.data_ptr(), ROPE, USE_SWA, 1, 1,
+        C.scratch_k1.data_ptr(), *((ROPE, USE_SWA) if ln is None else lrope(ln)), 1, 1,
     )  # fmt: skip
 
 
@@ -335,7 +369,7 @@ def _four(K, C, li, epoch, stream, pshard):
     Lw, Ln = C.layers[li], C.layers[li + 1]
     layer = LAYER0 + li
     pe = (C.peers.local, C.peers.addresses.data_ptr(), C.rank)
-    K["ka"](*_attn_args(C, Lw), epoch.data_ptr(), layer, stream=stream)
+    K["ka"](*_attn_args(C, Lw, li), epoch.data_ptr(), layer, stream=stream)
     K["k2"](C.o.data_ptr(), *_k2_args(C, Lw, pshard), *pe, epoch.data_ptr(), layer, stream=stream)
     xinq = C.scratch_k2.data_ptr() + C.k2_lay["k2_xinq"][0]
     a3 = _k3_args(C, Lw)
@@ -356,10 +390,10 @@ def _moe(K, C, li, epoch, stream, pshard):
             *pe, epoch.data_ptr(), layer, 0, stream=stream)  # fmt: skip
 
 
-def _merged(K, C, li, epoch, stream, pshard):
+def _merged(K, C, li, epoch, stream, pshard, split=False):
     Lw, Ln = C.layers[li], C.layers[li + 1]
-    K["layer"](
-        *_attn_args(C, Lw), *_k2_args(C, Lw, pshard), *_k3_args(C, Lw), *_k1_next_args(C, Ln),
+    K[f"layer_{lkind(li)[0]}" if split else "layer"](
+        *_attn_args(C, Lw, li), *_k2_args(C, Lw, pshard), *_k3_args(C, Lw), *_k1_next_args(C, Ln, li + 1),
         C.peers.local, C.peers.addresses.data_ptr(), C.rank, epoch.data_ptr(), LAYER0 + li, 0, stream=stream,
     )  # fmt: skip
 
@@ -381,8 +415,8 @@ def _desc(C, pshard):
                 "pen_w": Lw.pen_w.data_ptr(), "pfw": Lw.pfw.data_ptr(), "alpha2": Lw.alpha2.data_ptr(),
                 "beta2": Lw.beta2.data_ptr(), "npw": Lw.npw.data_ptr(), "w_unpool": Lw.w_unpool.data_ptr(),
                 "w1": Ln.w_qkvg.data_ptr(), "cos_sin1": C.cos_sin.data_ptr(), "k_cache1": Ln.k_cache.data_ptr(),
-                "v_cache1": Ln.v_cache.data_ptr(), "window": WINDOW_, "is_swa": USE_SWA, "scale_bits": C.scale_bits,
-                "last_in": 0, "use_rope1": ROPE, "use_swa1": USE_SWA,
+                "v_cache1": Ln.v_cache.data_ptr(), "window": lwin(li), "is_swa": lrope(li)[1],
+                "scale_bits": C.scale_bits, "last_in": 0, "use_rope1": lrope(li + 1)[0], "use_swa1": lrope(li + 1)[1],
             })  # fmt: skip
         C.desc = pack_layer_desc(rows, C.dev)
     return C.desc
@@ -397,16 +431,24 @@ def _plan(K, C, stream):
 
 def _loop(K, C, epoch, stream, pshard):
     """The step as the runner runs it with the persistent loop: the attention plan, K1 of layer 0, one launch."""
+    if PLAN_IN:
+        _plan(K, C, stream)
+    _loop_seg(K, C, epoch, stream, pshard, 0, LAYERS, k1=True)
+
+
+def _loop_seg(K, C, epoch, stream, pshard, a, b, k1=True):
+    """One loop launch over chain layers [a, b) (the runner's ``run_loop``): K1 of layer a first unless the
+    previous merged launch ran it (``k1=False``); the launch ends with layer b's K1."""
     desc = _desc(C, pshard)
-    _plan(K, C, stream)
-    _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+    if k1:
+        _k1(K, C, C.x0, C.layers[a], epoch, LAYER0 + a, stream)
     K["loop"](
         epoch.data_ptr(), desc.data_ptr(), C.q.data_ptr(), C.o.data_ptr(), C.g.data_ptr(), C.prefix.data_ptr(),
         C.scratch_a.data_ptr(), C.scratch_k1.data_ptr(), C.table.data_ptr(), C.table.data_ptr(), C.peers.local,
         C.peers.addresses.data_ptr(), C.res.data_ptr(), C.ids.data_ptr(), C.scores.data_ptr(), C.xin.data_ptr(),
         C.scratch_k2.data_ptr(), C.attn_in.data_ptr(), C.scratch_k3.data_ptr(), C.positions.data_ptr(),
-        C.slots.data_ptr(), C.swa_map.data_ptr(), C.k.data_ptr(), C.v.data_ptr(), LAYER0, LAYER0 + LAYERS, C.rank,
-        C.layers[0].local_start, MAX_BLOCKS, C.table.numel() * 4, MAX_BLOCKS, C.table.numel() * 4, 0, C.ql, 0, 1, 1,
+        C.slots.data_ptr(), C.swa_map.data_ptr(), C.k.data_ptr(), C.v.data_ptr(), LAYER0 + a, LAYER0 + b, C.rank,
+        C.layers[a].local_start, MAX_BLOCKS, C.table.numel() * 4, MAX_BLOCKS, C.table.numel() * 4, 0, C.ql, 0, 1, 1,
         stream=stream,
     )  # fmt: skip
 
@@ -422,12 +464,26 @@ def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
                 _moe(K, C, li, epoch, stream, pshard)
         elif form == "loop":
             _loop(K, C, epoch, stream, pshard)
-        else:
-            if form == "loopref":  # the loop's reference: the plan, then a merged launch a layer
+        elif form == "mixed":
+            # the runner's DFlash-verify order (LOOP_VERIFY): split merged launches for the first and last two
+            # layers, one general loop launch between (merged -> loop -> merged hand-offs through K1 and state)
+            if PLAN_IN:
                 _plan(K, C, stream)
             _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+            for li in range(2):
+                _merged(K, C, li, epoch, stream, pshard, split=True)
+            _loop_seg(K, C, epoch, stream, pshard, 2, LAYERS - 2, k1=False)
+            for li in range(LAYERS - 2, LAYERS):
+                _merged(K, C, li, epoch, stream, pshard, split=True)
+        else:
+            if form in ("loopref", "split") and PLAN_IN:  # the loop's reference (split: the split builds): the
+                _plan(K, C, stream)  # plan, then a merged launch a layer
+            _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
             for li in range(LAYERS):
-                (_merged if merged else _four)(K, C, li, epoch, stream, pshard)
+                if merged:
+                    _merged(K, C, li, epoch, stream, pshard, split=form == "split")
+                else:
+                    _four(K, C, li, epoch, stream, pshard)
         epoch[0] += 1
 
 
@@ -521,6 +577,8 @@ def _bench(K, C, epoch, form, pshard, reps=40):
     elif form == "loop":
         variants["layer"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="loopref")
         variants["loop"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="loop")
+        if KINDS:
+            variants["split"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="split")
     else:
         variants["layer"] = lambda s: _chain(K, C, epoch, s, True, pshard)
     out = {}
@@ -661,7 +719,7 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
     K = _kernels(S, ql, pshard, form)
     from sgl_amd_mono.muse_spark.gfx1250.device import PEER_GAP
 
-    res = {"rank": rank, "form": form, "kind": KIND, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "og_tag": OG_TAG, "msplit": MSPLIT, "deadline_s": deadline,
+    res = {"rank": rank, "form": form, "kind": KINDS or KIND, "plan_in": PLAN_IN, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "og_tag": OG_TAG, "msplit": MSPLIT, "deadline_s": deadline,
            "setup_s": round(time.time() - t0, 1)}  # fmt: skip
     stream = torch.cuda.current_stream()
     epoch = _epoch(dev, deadline)
@@ -688,7 +746,9 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
             res["same_on_ranks"] = _same_on_every_rank(b)
         elif which == "chain" and form == "loop":
             outs = {}
-            for f in ("loopref", "loop"):
+            # with MUSE_KINDS (LAYERS >= 5): also the split merged chain and the mixed one (merged -> loop -> merged)
+            forms = ("loopref", "loop") + (("split", "mixed") if KINDS and LAYERS >= 5 else ())
+            for f in forms:
                 for _ in range(2):  # the second step's tags differ from the first's
                     torch.cuda.synchronize()
                     dist.barrier()
@@ -697,8 +757,10 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
                 outs[f] = _outs(C)
             res["errs"] = _errs(epoch)
             a, b = outs["loopref"], outs["loop"]
-            res["routing_equal"] = bool((a["ids"] == b["ids"]).all())
+            res["routing_equal"] = all(bool((a["ids"] == outs[f]["ids"]).all()) for f in forms[1:])
             res["checks"] = {n: _diff(b[n], a[n], 0.0) for n in a if n != "ids"}
+            for f in forms[2:]:
+                res["checks"].update({f"{f}_{n}": _diff(outs[f][n], a[n], 0.0) for n in a if n != "ids"})
             res["same_on_ranks"] = _same_on_every_rank(b)
         elif which == "chain":
             outs = {}
