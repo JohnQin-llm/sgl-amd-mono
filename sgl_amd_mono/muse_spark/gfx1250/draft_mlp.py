@@ -50,6 +50,7 @@ from sgl_amd_mono.common.ops import (
     peer_bases,
     rsrc,
     sum_partials,
+    uniform,
     wmma_bf16,
 )
 from sgl_amd_mono.common.plan import (
@@ -153,6 +154,12 @@ RS_NPES = 16
 # and pushes it to every rank: a cross-rank hand-off before conv0); a smaller group computes
 # every row on every rank (the weights are replicated)
 COEF_SHARD_NPES = 8
+# up to this many rows the TP sum's push goes out from the CTA's idle waves, a wave to one rank (16 B, four columns
+# a store), where the polling threads leave W waves idle (K3's ``fin_push_idle``): a wave's loads wait for the
+# acknowledgements of the cross-GPU stores it issued before them, so a thread that pushed to every rank in turn saw
+# the ranks' partials late; the polling threads issue no cross-GPU store and the barriers of the sum wait for LDS
+# only. Above it every thread pushes its pair to the ranks in turn (the idle waves' 16 B stores leave later there)
+PUSH_IDLE_ROWS = 8
 # the down GEMV's K parts: a CTA takes one part's K (whole KC units) of H / (BLOCKS / KD) rows, so it stages
 # 1 / KD of the activations (every CTA staging all of them reads KD x the bytes, device scope); its fp32 partial
 # rows go to ``dpart`` and the TP sum's CTA adds its column block's KD partials in part order. 1: each CTA the
@@ -1061,6 +1068,14 @@ def down_reduce(c, bid):
     gpu.barrier()
 
 
+def lds_barrier():
+    """A workgroup barrier for an LDS hand-off only: waits for this wave's LDS operations, not for its global
+    stores (``gpu.barrier`` waits for those too: a wave's cross-GPU pushes until they are acknowledged)."""
+    rocdl.s_wait_dscnt(0)
+    rocdl.s_barrier_signal(-1)
+    rocdl.s_barrier_wait(-1)
+
+
 # ---------------------------------------------------------------- S5: the TP sum, conv1, out
 @flyc.jit
 def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
@@ -1093,22 +1108,38 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
         j, t = idx % PAIRS, idx // PAIRS
         return j, t, g_lo * GROUP + 2 * j, tid + p * THREADS < N
 
+    # (``PUSH_IDLE_ROWS``: waves WAVES - W .. push, the threads of the sum below are in the waves before them)
+    idle = not rs and 1 < W and S <= PUSH_IDLE_ROWS and NMAX <= (WAVES - W) * WAVE
     # the pushes first: the coefficients' polls below (a round trip, their data long in)
     # go out over the pushes' flight
-    for p in range_constexpr(-(-NMAX // THREADS)):
-        j, t, col, live = pair_item(p)
-        v0 = fx.ptr_load(dbuf + (t * MAXC + 2 * j))
-        v1 = fx.ptr_load(dbuf + (t * MAXC + 2 * j + 1))
-        if live:
-            if const_expr(rs):
-                put_bf(
-                    rank_region(peers, owner),
-                    (rank * MAX_TOKENS + t) * H + col,
-                    [v0, v1],
-                )
-            else:
-                for pe in range_constexpr(W):
-                    put_bf(peers[pe], (rank * MAX_TOKENS + t) * H + col, [v0, v1])
+    if const_expr(idle):
+        WP = WAVES - W
+        NG4 = MAXC // 4  # four-column items a token
+        if c["wave"] >= WP:
+            dest = uniform(fx.min(c["wave"] - WP, W - 1))
+            region = rank_region(peers, dest)
+            for q in range_constexpr(-(-S * NG4 // WAVE)):
+                k = fx.min(c["lane"] + WAVE * q, S * NG4 - 1)
+                t, g4 = k // NG4, k % NG4
+                v4 = [fx.ptr_load(dbuf + (t * MAXC + 4 * g4 + e)) for e in range(4)]
+                if (c["lane"] + WAVE * q < S * NG4) & (4 * g4 < n_g * GROUP):
+                    put_bf(region, (rank * MAX_TOKENS + t) * H + g_lo * GROUP + 4 * g4, v4)
+        lds_barrier()  # (the pushing waves' reads of ``dbuf`` are done before the sum rewrites it)
+    else:
+        for p in range_constexpr(-(-NMAX // THREADS)):
+            j, t, col, live = pair_item(p)
+            v0 = fx.ptr_load(dbuf + (t * MAXC + 2 * j))
+            v1 = fx.ptr_load(dbuf + (t * MAXC + 2 * j + 1))
+            if live:
+                if const_expr(rs):
+                    put_bf(
+                        rank_region(peers, owner),
+                        (rank * MAX_TOKENS + t) * H + col,
+                        [v0, v1],
+                    )
+                else:
+                    for pe in range_constexpr(W):
+                        put_bf(peers[pe], (rank * MAX_TOKENS + t) * H + col, [v0, v1])
     stamp(c, 15)  # (trace) the pushes issued
     # side 1's deltas of this block's groups: (token, tap, group) a thread
     N1 = S * TAPS * MAXG
@@ -1130,6 +1161,14 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
                 if live:
                     fx.ptr_store(d0, dbuf + (t * MAXC + 2 * j))
                     fx.ptr_store(d1, dbuf + (t * MAXC + 2 * j + 1))
+        elif const_expr(idle):
+            # (only the pairs' threads poll: the pushing waves' loads would wait for their pushes)
+            if live:
+                d0, d1 = sum_partials(poll, own, pair_at, W)
+                if const_expr(p == 0):
+                    stamp(c, 16)  # (trace) the first pass's partials in
+                fx.ptr_store(d0, dbuf + (t * MAXC + 2 * j))
+                fx.ptr_store(d1, dbuf + (t * MAXC + 2 * j + 1))
         else:
             d0, d1 = sum_partials(poll, own, pair_at, W)
             if const_expr(p == 0):
@@ -1138,7 +1177,10 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
             if live:
                 fx.ptr_store(d0, dbuf + (t * MAXC + 2 * j))
                 fx.ptr_store(d1, dbuf + (t * MAXC + 2 * j + 1))
-    gpu.barrier()
+    if const_expr(idle):
+        lds_barrier()
+    else:
+        gpu.barrier()
     stamp(c, 10)  # the ranks' partials summed (an owner's, with a reduce-scatter)
     if const_expr(rs):
         if mine:
