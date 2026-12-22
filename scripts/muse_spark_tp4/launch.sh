@@ -28,11 +28,12 @@ SERVED_NAME=${SERVED_NAME:-amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4}
 export HF_HUB_OFFLINE=1 SGLANG_TIMEOUT_KEEP_ALIVE=900 SGLANG_WARMUP_TIMEOUT=1800 PYTHONNOUSERSITE=1
 export HSA_DISABLE_COREDUMP_ON_EXCEPTION=1
 export PYTHONPATH=$MONO_SRC${PYTHONPATH:+:$PYTHONPATH}
+CFG_DIR=$HERE/cfg
 set -a
 . "$HERE/env/mono.env"
 case $POINT in
   c1 | c8) . "$HERE/env/c1_c8.env" ;;
-  c32) CFG_DIR=$HERE/cfg; . "$HERE/env/c32.env" ;;
+  c32) . "$HERE/env/c32.env" ;;
   *) echo "unknown point $POINT (c1, c8 or c32)" >&2; exit 2 ;;
 esac
 set +a
