@@ -12,7 +12,8 @@ It replaces the sharded GEMM, the group's all-gather and the gathered RMS norm
 - S1 (every CTA: ``KP`` K parts x ``RG`` row groups): the CTA stages its K part of
   the rows (``x``, clamped to ``rows - 1``) in LDS, then streams its row group's rows
   of the rank's weight shard over that K part through the waves' LDS rings into bf16
-  WMMAs (``draft_mlp.gemv``); its fp32 sums go to ``dfc_part`` [kp][token][row].
+  WMMAs (``draft_mlp.gemv``, ``fc_ring`` units a wave in flight, the first issued
+  before the wait for ``x``); its fp32 sums go to ``dfc_part`` [kp][token][row].
 - S2 (every CTA): the ``KP`` CTAs of a row group split its (row pair, token) items;
   each sums the K parts' partials in K-part order, rounds the pair to bf16 and puts
   it into every rank's double-buffered ``dfc_out`` slot ``ep & 1`` at the rank's
@@ -66,15 +67,21 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     wait_lds_dma,
 )
 from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import (
+    COPIES,
     DEV_GAP,
+    KC,
     PEER_GAP,
     LDS_BYTES,
+    PRE,
     RED_FLOATS,
-    RING_BYTES,
+    RING,
     ROWS,
     TILE,
+    UNIT_BYTES,
     XPAD,
     gemv,
+    gemv_head,
+    gemv_wk,
 )
 from sgl_amd_mono.muse_spark.gfx1250.layout import scratch_bytes
 
@@ -95,6 +102,7 @@ NORM_COLS = H // NORM_CTAS
 SLOT_ELEMS = MAX_TOKENS * H  # bf16 elements a peer slot (two slots: ``ep & 1``)
 SLOT_PAIRS = SLOT_ELEMS // 2
 FC_BUCKETS = (8, 16)  # the draft's widths; 32 rows of the K part do not fit in LDS
+FC_RING = 3  # the GEMV's ring depth where the LDS has room (``fc_ring``: 8 rows)
 MAX_FC_ROWS = FC_BUCKETS[-1]
 NPES = (1, 4, 8)  # the group sizes a build takes (1: a single-GPU test)
 assert KP * RG == BLOCKS and K_PART % 128 == 0 and NORM_COLS == 4 * WAVE
@@ -108,8 +116,18 @@ def fc_bucket(rows: int) -> int:
     raise ValueError(f"rows={rows} exceeds MAX_FC_ROWS={MAX_FC_ROWS}")
 
 
+def _lds_bytes(tokens: int, ring: int) -> int:
+    return WAVES * ring * UNIT_BYTES + RED_FLOATS * 4 + tokens * XPC * 2
+
+
+def fc_ring(tokens: int) -> int:
+    """The GEMV's ring depth (weight units a wave in flight): ``FC_RING`` where the LDS
+    has room beside the rows' K part, else ``RING``."""
+    return FC_RING if _lds_bytes(tokens, FC_RING) <= LDS_BYTES else RING
+
+
 def dfc_lds_bytes(tokens: int) -> int:
-    return RING_BYTES + RED_FLOATS * 4 + tokens * XPC * 2
+    return _lds_bytes(tokens, fc_ring(tokens))
 
 
 def dfc_scratch_layout(npes: int = 8) -> dict:
@@ -156,6 +174,10 @@ def build_dfc(key: DFCBuild):
     pairs_rg = n_local // RG // 2 * S  # a row group's (row pair, token) items
     assert pairs_rg % KP == 0
     pairs_cta = pairs_rg // KP
+    ring = fc_ring(S)
+    ring_words = WAVES * ring * UNIT_BYTES // 4  # (a class body reads no function local it binds)
+    wk = gemv_wk(tpc, K_PART)
+    assert ring <= -(-tpc // (WAVES // wk)) * (K_PART // wk // KC)  # a wave's units
     name = kernel_symbol("muse_spark_dfc", s=S, w=npes, f=key.fault_site)
     keyed = key_tuple(key, SOURCES)
     sl = dfc_scratch_layout(npes)
@@ -165,7 +187,7 @@ def build_dfc(key: DFCBuild):
 
     @fx.struct
     class Lds:
-        ring: fx.Array[fx.Int32, RING_BYTES // 4, 16]  # the GEMV's weight rings
+        ring: fx.Array[fx.Int32, ring_words, 16]  # the GEMV's weight rings
         red: fx.Array[fx.Float32, RED_FLOATS, 16]  # a K-split GEMV round's partials
         xs: fx.Array[fx.BFloat16, S * XPC, 16]  # the CTA's K part of the rows
 
@@ -205,7 +227,11 @@ def build_dfc(key: DFCBuild):
                 ch = idx % CHUNKS
                 src = fx.Int64(fx.min(t, rows - 1)) * K + fx.Int64(kp * K_PART + 8 * ch)
                 async_copy16(xg + src * 2, xs + (t * XPC + 8 * ch) * 2)
-            wait_lds_dma(0)
+            c = {"S": S, "tid": tid, "lane": lane, "wave": wave, "red": lds.red.ptr, "ring": lds.ring.ptr, "put_words": mb.put_words, "ring_depth": ring}  # fmt: skip
+            # the weight ring's first units go out behind the x copies; async copies
+            # complete in issue order, so the wait below is for the x copies only
+            gemv_head(c, w, K, kp * K_PART, K_PART, rg * tpc, fx.Int32(tpc), tpc)
+            wait_lds_dma(ring * COPIES if PRE else 0)
             gpu.barrier()
 
             def xb_of(tt, k):
@@ -224,7 +250,6 @@ def build_dfc(key: DFCBuild):
             def rows_at(tok):
                 return part, (kp * MAX_TOKENS + tok) * n_local
 
-            c = {"S": S, "tid": tid, "lane": lane, "wave": wave, "red": lds.red.ptr, "ring": lds.ring.ptr, "put_words": mb.put_words}  # fmt: skip
             gemv(
                 c,
                 w,
@@ -236,6 +261,7 @@ def build_dfc(key: DFCBuild):
                 tpc,
                 xb_of,
                 publish,
+                pre=True,
                 rows_at=rows_at,
             )
 

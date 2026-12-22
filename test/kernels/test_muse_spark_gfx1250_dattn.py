@@ -89,6 +89,38 @@ def _reference(
 )
 @pytest.mark.parametrize("tp", [8, 4])
 def test_dattn_matches_the_block_attention(R, window, part, lens, tp):
+    o, ref = _dattn_case(R, window, part, lens, tp)
+    got = o.double()
+    assert not got.isnan().any(), "NaN in the attention output"
+    err = (got - ref).abs()
+    tol = ref.abs() * (1 / 32) + 2e-2
+    bad = (err > tol).float().mean().item()
+    assert bad == 0.0, f"{bad:.2%} of the outputs off (max err {err.max().item():.4f})"
+    cos = torch.nn.functional.cosine_similarity(got, ref, dim=-1).min().item()
+    assert cos > 0.999, f"least row cosine {cos}"
+    # vs the float64 attention: the prefix's P in bf16 (the PV WMMA) and the bf16 output;
+    # the block's own K / V from the fp8 cache would be ~2e-2 at short prefixes
+    rel = ((got - ref).norm() / ref.norm()).item()
+    assert rel < 4e-3, f"relative L2 error {rel:.2e} vs the float64 attention"
+
+
+@pytest.mark.parametrize(
+    "R,window,part,lens",
+    [(4, 0, 1024, [5000, 17, 700, 2049]), (8, 2048, 0, [6000, 300, 8, 7000, 4096, 2048, 2047, 9])],
+)  # fmt: skip
+@pytest.mark.parametrize("tp", [8, 4])
+def test_dattn_ignores_the_cache_past_the_prefix(R, window, part, lens, tp):
+    """The cache's slots past each request's prefix (the block's own, which D-pre may
+    still be storing when a chunk's pages go out, and the last page's tail) hold NaN
+    bytes: the output is the same bits as over the finite bytes there."""
+    o, _ = _dattn_case(R, window, part, lens, tp, ref=False)
+    o_nan, _ = _dattn_case(R, window, part, lens, tp, ref=False, poison=True)
+    assert torch.equal(o.view(torch.int16), o_nan.view(torch.int16))
+
+
+def _dattn_case(R, window, part, lens, tp, ref=True, poison=False):
+    """(The launch's o, the float64 reference or None) of a case; ``poison``: the
+    cache's slots that are no request's prefix hold fp8 NaN bytes (0x7F)."""
     from sgl_amd_mono.muse_spark.gfx1250 import draft_attn as D
     from sgl_amd_mono.muse_spark.gfx1250.layout import scratch_bytes
 
@@ -133,6 +165,12 @@ def test_dattn_matches_the_block_attention(R, window, part, lens, tp):
         )[:keys]
         req_to_token[int(req_pool[r]), :keys] = slots.to(torch.int32)
         at += n
+    if poison:
+        keep = torch.zeros(PAGES * 16, dtype=torch.bool, device=dev)
+        for r in range(R):
+            keep[req_to_token[int(req_pool[r]), : lens[r]].long()] = True
+        k_cache.view(torch.uint8)[~keep] = 0x7F
+        v_cache.view(torch.uint8)[~keep] = 0x7F
     scale = D.HEAD_DIM**-0.5
     o = torch.full((S, QK), float("nan"), device=dev, dtype=bf)
     scratch = torch.zeros(
@@ -150,21 +188,11 @@ def test_dattn_matches_the_block_attention(R, window, part, lens, tp):
         )  # fmt: skip
         epoch[0] += 1
     torch.cuda.synchronize()
-    ref = _reference(
+    if not ref:
+        return o, None
+    return o, _reference(
         qkv, k_cache, v_cache, req_to_token, req_pool, prefix, ql, window, scale
     )
-    got = o.double()
-    assert not got.isnan().any(), "NaN in the attention output"
-    err = (got - ref).abs()
-    tol = ref.abs() * (1 / 32) + 2e-2
-    bad = (err > tol).float().mean().item()
-    assert bad == 0.0, f"{bad:.2%} of the outputs off (max err {err.max().item():.4f})"
-    cos = torch.nn.functional.cosine_similarity(got, ref, dim=-1).min().item()
-    assert cos > 0.999, f"least row cosine {cos}"
-    # vs the float64 attention: the prefix's P in bf16 (the PV WMMA) and the bf16 output;
-    # the block's own K / V from the fp8 cache would be ~2e-2 at short prefixes
-    rel = ((got - ref).norm() / ref.norm()).item()
-    assert rel < 4e-3, f"relative L2 error {rel:.2e} vs the float64 attention"
 
 
 @pytest.mark.parametrize("tp", [8, 4])

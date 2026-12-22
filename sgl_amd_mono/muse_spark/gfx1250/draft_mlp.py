@@ -78,6 +78,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     stamp,
     step_tag,
     wait_lds_dma,
+    wstamp,
 )
 
 BRIDGE = compat.install()
@@ -461,9 +462,12 @@ def gemv(
     published rows fastest (16 lanes: a token's 16 rows). ``pre``: the first ring's
     units were issued by ``gemv_head`` (and ``PRE`` is on). ``rows_at`` (WK = 1): the
     outputs go out as tagged pairs with rows contiguous instead (``publish_lines``),
-    whole lines a store; ``publish`` is then the WK > 1 path's only."""
+    whole lines a store; ``publish`` is then the WK > 1 path's only. ``c["wt_gemv"]``:
+    per-wave trace stamps (``wstamp``: 0 unit 0 landed, 1 unit RING landed, 2 the last
+    unit landed, 3 done)."""
     S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     red = c["red"]
+    wstamps = c.get("wt_gemv", False)
     WK, WT, units, issue, RING = _gemv_units(c, w, width, k0, klen, tile_lo, n_tiles, max_tiles)  # fmt: skip
     KW = klen // WK
     NKC = KW // KC
@@ -481,6 +485,12 @@ def gemv(
         i, j = units[u]
         issued = min(NU, u + RING)
         wait_lds_dma((issued - u - 1) * COPIES)
+        if const_expr(wstamps and u == 0):
+            wstamp(c, 0)
+        if const_expr(wstamps and u == RING):
+            wstamp(c, 1)
+        if const_expr(wstamps and u == NU - 1):
+            wstamp(c, 2)
         buf = mine + (u % RING) * UNIT_BYTES
         if const_expr(j == 0):
             acc = [fx.Vector.filled(ACC, 0.0, fx.Float32) for _ in range(TT)]
@@ -545,6 +555,8 @@ def gemv(
                             )
                         publish((tile_lo + wtt + WT * i) * ROWS + rr, tk, v)
                 gpu.barrier()  # ``red`` is reused by the next round
+    if const_expr(wstamps):
+        wstamp(c, 3)
     rocdl.s_wait_dscnt(0)
     gpu.barrier()  # the B rows and the rings are free for the next stage
 
@@ -882,6 +894,7 @@ def stage_gu(c, bid, pre=False):
     def rows_at(tk):
         return gpart, (kp * MAX_TOKENS + tk) * gu_rows
 
+    c["wt_gemv"] = True  # (trace builds: the per-wave stamps of this GEMV)
     gemv(
         c,
         c["w_gu"],
@@ -896,6 +909,7 @@ def stage_gu(c, bid, pre=False):
         pre,
         rows_at,
     )
+    c["wt_gemv"] = False
 
 
 # ---------------------------------------------------------------- S3: the activations
@@ -1067,23 +1081,23 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
     g_lo, n_g = col_block(bid)
     xcm = c.get("xcm", 0)
     r_out = rsrc(out)
-    # side 1's deltas of this block's groups: (token, tap, group) a thread
-    N1 = S * TAPS * MAXG
-    for p in range_constexpr(-(-N1 // THREADS)):
-        idx = tid + p * THREADS
-        g = idx % MAXG
-        if (idx < N1) & (g < n_g):
-            fx.ptr_store(coef_cf1(idx, g_lo), cf1 + idx)
     PAIRS = n_g * (GROUP // 2)
     N = PAIRS * S
     NMAX = MAXG * (GROUP // 2) * S
-    for p in range_constexpr(-(-NMAX // THREADS)):
+
+    def pair_item(p):
+        """(pair in the block, token, column, live) of this thread's pair of pass ``p``
+        (a dead thread repeats the last pair)."""
         idx = fx.min(tid + p * THREADS, N - 1)
         j, t = idx % PAIRS, idx // PAIRS
-        col = g_lo * GROUP + 2 * j
+        return j, t, g_lo * GROUP + 2 * j, tid + p * THREADS < N
+
+    # the pushes first: the coefficients' polls below (a round trip, their data long in)
+    # go out over the pushes' flight
+    for p in range_constexpr(-(-NMAX // THREADS)):
+        j, t, col, live = pair_item(p)
         v0 = fx.ptr_load(dbuf + (t * MAXC + 2 * j))
         v1 = fx.ptr_load(dbuf + (t * MAXC + 2 * j + 1))
-        live = tid + p * THREADS < N
         if live:
             if const_expr(rs):
                 put_bf(
@@ -1094,6 +1108,16 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
             else:
                 for pe in range_constexpr(W):
                     put_bf(peers[pe], (rank * MAX_TOKENS + t) * H + col, [v0, v1])
+    stamp(c, 15)  # (trace) the pushes issued
+    # side 1's deltas of this block's groups: (token, tap, group) a thread
+    N1 = S * TAPS * MAXG
+    for p in range_constexpr(-(-N1 // THREADS)):
+        idx = tid + p * THREADS
+        g = idx % MAXG
+        if (idx < N1) & (g < n_g):
+            fx.ptr_store(coef_cf1(idx, g_lo), cf1 + idx)
+    for p in range_constexpr(-(-NMAX // THREADS)):
+        j, t, col, live = pair_item(p)
 
         def pair_at(src):
             return ((src * MAX_TOKENS + t) * H + col) // 2
@@ -1107,6 +1131,8 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
                     fx.ptr_store(d1, dbuf + (t * MAXC + 2 * j + 1))
         else:
             d0, d1 = sum_partials(poll, own, pair_at, W)
+            if const_expr(p == 0):
+                stamp(c, 16)  # (trace) the first pass's partials in
             gpu.barrier()  # every thread's reads of ``dbuf`` are done before it is rewritten
             if live:
                 fx.ptr_store(d0, dbuf + (t * MAXC + 2 * j))

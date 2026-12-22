@@ -274,9 +274,9 @@ class _Group:
 
         sts = {
             "pre": (stamps(self.s_pre, self.DH.dp_scratch_layout(TP), "dp_trace"), {14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 4: "conv0", 5: "qkv", 6: "heads"}),
-            "attn": (stamps(self.s_attn, self.DA.dattn_scratch_layout(self.S, 8, TP), "attn_trace"), {0: "start", 8: "ids in", 6: "flags in", 3: "loop", 4: "chunk 1", 5: "chunks", 1: "tasks", 11: "own", 7: "merge flags", 12: "recs in", 13: "lanes", 14: "own in", 9: "merge fold", 10: "merge stored", 2: "merge"}),
-            "post": (stamps(self.s_post, self.DH.do_scratch_layout(), "do_trace"), {0: "start", 4: "o flags", 3: "o in", 1: "o gemv", 10: "summed", 2: "post"}),
-            "mlp": (stamps(self.s_mlp, self.D.dm_scratch_layout(TP), "dm_trace"), {0: "start", 14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 4: "conv0", 5: "gu", 6: "act", 9: "act in", 7: "down", 11: "down red", 10: "summed", 8: "end"}),
+            "attn": (stamps(self.s_attn, self.DA.dattn_scratch_layout(self.S, 8, TP), "attn_trace"), {0: "start", 8: "ids in", 6: "flags in", 3: "loop", 17: "ids", 15: "pages in", 16: "p", 4: "chunk 1", 5: "chunks", 18: "tree", 19: "parts out", 1: "tasks", 11: "own", 7: "merge flags", 12: "recs in", 13: "lanes", 14: "own in", 9: "merge fold", 10: "merge stored", 2: "merge"}),
+            "post": (stamps(self.s_post, self.DH.do_scratch_layout(), "do_trace"), {0: "start", 4: "o flags", 3: "o in", 1: "o gemv", 15: "pushed", 16: "polled", 10: "summed", 2: "post"}),
+            "mlp": (stamps(self.s_mlp, self.D.dm_scratch_layout(TP), "dm_trace"), {0: "start", 14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 4: "conv0", 5: "gu", 6: "act", 9: "act in", 7: "down", 11: "down red", 15: "pushed", 16: "polled", 10: "summed", 8: "end"}),
         }  # fmt: skip
         first = sts["pre"][0][0, :, 0]
         t0 = first[first > 0].min().item()
@@ -295,6 +295,27 @@ class _Group:
                 lines.append(
                     f"L{layer}{'' if how == 'max' else ' median'}: " + ", ".join(parts)
                 )
+        # the gate / up GEMV's per-wave stamps (``wstamp``) of the WTRACE CTAs, us from
+        # the CTA's coefficient reduce (its head issued right after): min / median / max
+        from sgl_amd_mono.muse_spark.gfx1250.device import WTRACE0, WTRACE_BIDS
+        from sgl_amd_mono.common.plan import WAVES
+
+        st = sts["mlp"][0]
+        for layer in (1, 3):
+            for b in WTRACE_BIDS:
+                ref = st[layer, b, 3].item()
+                if ref <= 0:
+                    continue
+                parts = []
+                for pt, lab in enumerate(("u0 in", "u ring in", "u last in", "done")):
+                    v = st[layer, b, WTRACE0 + pt * WAVES : WTRACE0 + (pt + 1) * WAVES]
+                    v = v[v > 0].double()
+                    if v.numel():
+                        q = [(x - ref) / 100.0 for x in (v.min().item(), v.median().item(), v.max().item())]  # fmt: skip
+                        parts.append(f"{lab} {q[0]:.1f}/{q[1]:.1f}/{q[2]:.1f}")
+                for i, lab in ((4, "conv0"), (5, "gu")):
+                    parts.append(f"{lab} {(st[layer, b, i].item() - ref) / 100.0:.1f}")
+                lines.append(f"L{layer} gu waves cta {b}: " + ", ".join(parts))
         return lines
 
     def mlp_coef(self):

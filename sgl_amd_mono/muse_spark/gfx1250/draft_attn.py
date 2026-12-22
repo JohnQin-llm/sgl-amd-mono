@@ -287,6 +287,14 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
         lo = (window > 0).select(first // CHUNK, fx.Int32(0))
         return lo, hi
 
+    def wave_live_at(cc, ctx_):
+        """Whether this wave's keys of chunk cc hold one the chunk loop takes: before the
+        block's rows (the merge's own record takes those) and in the window. Every other
+        chunk of the wave's would leave its (m, l, O) at (NEG, 0, 0): only a request's
+        first chunk (its window's start) and last (the block's) can be such."""
+        k0 = cc * CHUNK + wave * KEYS_PER_WAVE
+        return (k0 < ctx_) & ((window == 0) | (k0 + KEYS_PER_WAVE > ctx_ - window))
+
     # the partitions: a request's keys from its first unmasked chunk (a sliding
     # window's start; 0 for a full layer), the longest such span over at most
     # MAX_PARTS of them
@@ -396,6 +404,10 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
         keys = seq_len_of(r)
         ctx = keys - QL
         ks = wave  # this wave's key split
+
+        def wave_live(cc):
+            return wave_live_at(cc, ctx)
+
         # Q: rows 16 (rt0 + it) + i = 8 qpos + hg of (request r, head h) into LDS, 16 B a thread
         if tid < NT * 16 * HEAD_DIM // 8:
             i_t = tid // (16 * HEAD_DIM // 8)
@@ -511,28 +523,39 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                     slot0 = fx.Int32(bo.buffer_load(r_pt, rpi * table_stride + (cc_i * PPC + idx % PPC) * 16, vec_width=1, dtype=T.i32))  # fmt: skip
                     fx.ptr_store(slot0 // 16, ids + idx)
             gpu.barrier()
+            stamp(c, 17)  # (trace) the block's page ids staged
+            # this wave's chunks of the block [w_lo, w_last]: the block's first chunk only
+            # if the wave holds a key of it in the window, the last only if one before the
+            # block's rows (``wave_live``); its other chunks are neither loaded nor computed
+            w_lo = uniform(wave_live(b_lo).select(b_lo, b_lo + 1))
+            w_last = uniform(wave_live(b_last).select(b_last, b_last - 1))
             # only real chunks go out; the wait below counts what is in flight
             if const_expr(early is None):
-                issue(b_lo, 0, b_lo)
-                if b_lo + 1 <= b_last:
-                    issue(b_lo + 1, 1, b_lo)
+                if w_lo <= w_last:
+                    issue(w_lo, (w_lo - b_lo) % 2, b_lo)
+                if w_lo + 1 <= w_last:
+                    issue(w_lo + 1, (w_lo + 1 - b_lo) % 2, b_lo)
             else:
+                # (early[0] / early[1]: chunks b_lo / b_lo + 1 went out over the head flags)
                 first = use_pre & (b == 0)
-                if ~(first & early[0]):
-                    issue(b_lo, 0, b_lo)
-                if b_lo + 1 <= b_last:
-                    if ~(first & early[1]):
-                        issue(b_lo + 1, 1, b_lo)
-            for cc in range(b_lo, b_hi):
+                e_lo = first & (w_lo == b_lo).select(early[0], early[1])
+                e_next = first & (w_lo == b_lo) & early[1]
+                if (w_lo <= w_last) & ~e_lo:
+                    issue(w_lo, (w_lo - b_lo) % 2, b_lo)
+                if (w_lo + 1 <= w_last) & ~e_next:
+                    issue(w_lo + 1, (w_lo + 1 - b_lo) % 2, b_lo)
+            for cc in range(w_lo, w_last + 1):
                 sl = (cc - b_lo) % 2
                 slot = wring + sl * SLOT_WORDS
                 key0 = cc * CHUNK + ks * KEYS_PER_WAVE
-                if cc + 1 <= b_last:
+                if cc + 1 <= w_last:
                     wait_lds_dma(
                         2 * KEY_TILES * PAGE_DMAS
                     )  # chunk cc's pages landed (cc + 1's in flight)
                 else:
-                    wait_lds_dma(0)  # chunk cc (the block's last) landed
+                    wait_lds_dma(0)  # chunk cc (the wave's last) landed
+                if cc == w_lo:
+                    stamp(c, 15)  # (trace) the first chunk's pages landed
                 # the chunk's K operands (tile kt, step: key l16, dims 32 step + 16 g2 ..)
                 kb = []
                 for kt in range_constexpr(KEY_TILES):
@@ -607,8 +630,21 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                     p_ops.append(
                         fx.Vector.from_elements(ps, fx.Float32).to(fx.BFloat16)
                     )
+                if cc == w_lo:
+                    stamp(c, 16)  # (trace) the first chunk's scores and P
                 # ---- PV: V^T operands by transposed LDS reads (dim tile dt: lane (g2, l16) gets
-                # dim 16 dt + l16 at keys 8 g2 .. + 7 of page 0 then of page 1)
+                # dim 16 dt + l16 at keys 8 g2 .. + 7 of page 0 then of page 1, a byte a
+                # key). The V bytes of a key past the prefix are zeroed: its P is 0, but
+                # its bytes may be anything (the block's own keys: D-pre may be storing
+                # them, the wave's pages may go out before the head flags; or no key),
+                # and 0 times a NaN is a NaN. Word q of a lane: keys 16 (q / 2) + 8 g2 +
+                # 4 (q % 2) .. + 3 of the wave's.
+                v_keep = []
+                for q in range_constexpr(2 * KEY_TILES):
+                    k_q = key0 + (q // 2) * TILE + 8 * g2 + (q % 2) * 4
+                    n_ok = fx.max(fx.min(ctx - k_q, fx.Int32(4)), fx.Int32(0))
+                    low = (fx.Int32(1) << (fx.min(n_ok, fx.Int32(3)) * 8)) - 1
+                    v_keep.append((n_ok == 4).select(fx.Int32(-1), low))
                 b_v = []
                 for dt in range_constexpr(D_TILES):
                     words = []
@@ -621,7 +657,9 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                         w = fx.Vector(
                             rocdl_raw.ds_load_tr8_b64(T.vec(2, T.i32), vp.llvm_ptr)
                         )
-                        words += [w[0], w[1]]
+                        words += [
+                            fx.Int32(w[h]) & v_keep[2 * pgi + h] for h in range(2)
+                        ]
                     b_v.append(fp8_words_to_bf16(words))
                 accs = [
                     [
@@ -631,9 +669,9 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                     for it in range(NT)
                 ]
                 rocdl.s_wait_dscnt(0)  # every read of the slot is done
-                if cc + 2 <= b_last:
+                if cc + 2 <= w_last:
                     issue(cc + 2, sl, b_lo)  # chunk cc + 2 into this slot
-                if cc == b_lo:
+                if cc == w_lo:
                     stamp(c, 4)  # the first chunk done
             wait_lds_dma(0)  # every copy landed before the LDS is reused
         stamp(c, 5)  # the chunk loop done
@@ -685,6 +723,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                 a2 = hw_exp2(m2 - mg)
                 m_f, l_f, o_f = mn, l_f * a1 + l2 * a2, o_f * a1 + v2 * a2
             gpu.barrier()  # the tree is rewritten by the next round / the next task
+        stamp(c, 18)  # (trace) the key splits merged
         # ---- the task's partial rows: plain fp32 words, then the flag
         row = rt0 * 16 + trow
         if row < ROWS:
@@ -705,6 +744,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                 )
         release_stores()
         gpu.barrier()
+        stamp(c, 19)  # (trace) the partial rows' stores done
         if tid == 0:
             put(pflag, pflag_at(r, h, rt0, p), fx.Int32(1))
 
@@ -752,17 +792,17 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
         pre_id = plan["pre_id"]
     early = None
     if const_expr(hflag is not None and EARLY_KV):
-        # the first task's first two chunks' pages of the prefix (an earlier launch's K / V)
-        # in flight over the head flags: a wave's pages hold no key of the block (``ctx`` on)
+        # the first task's first two chunks' pages (a wave's that hold a key it takes) in
+        # flight over the head flags: the keys they hold of the block (D-pre's, maybe not
+        # stored yet) are masked and their V bytes zeroed in the chunk loop
         keys0 = seq_len_of(rq0)
         ctx0 = keys0 - QL
         lo0, hi0 = chunk_range(keys0, 0)
         c_lo0 = fx.max(lo0, lo0 + pq0 * (part // CHUNK))
         c_hi0 = fx.min(hi0, lo0 + (pq0 + 1) * (part // CHUNK))
         b_last0 = fx.min(c_lo0 + IDS_CHUNKS, c_hi0) - 1
-        k_end = (wave + 1) * KEYS_PER_WAVE
-        e0 = (tb < total) & (c_lo0 * CHUNK + k_end <= ctx0)
-        e1 = e0 & (c_lo0 + 1 <= b_last0) & ((c_lo0 + 1) * CHUNK + k_end <= ctx0)
+        e0 = (tb < total) & wave_live_at(c_lo0, ctx0)
+        e1 = (tb < total) & (c_lo0 + 1 <= b_last0) & wave_live_at(c_lo0 + 1, ctx0)
         early = (e0, e1)
         if tb < total:
             if tid < IDS_CHUNKS * PPC:
@@ -1051,22 +1091,28 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
             o0, o1 = o0 * a1 + o_own[pi][0] * a2, o1 * a1 + o_own[pi][1] * a2
             if const_expr(pi == 0):
                 stamp(c, 14)  # (trace) the first pass's block record folded in
-            if (pl == 0) & (rt * 16 + row16 < ROWS):
-                inv = fx.Float32(1.0) / l
-                t = r * QL + (rt * 16 + row16) // GQA
-                at = t * Q_K + (h * GQA + (rt * 16 + row16) % GQA) * HEAD_DIM + d0
-                if const_expr(o_box is not None):
+            if const_expr(o_box is not None):
+                if (pl == 0) & (rt * 16 + row16 < ROWS):
+                    inv = fx.Float32(1.0) / l
+                    t = r * QL + (rt * 16 + row16) // GQA
+                    at = t * Q_K + (h * GQA + (rt * 16 + row16) % GQA) * HEAD_DIM + d0
                     # tagged bf16 pairs: the o GEMV polls them (no flag)
                     put_bf(o_box, at, [o0[j] * inv for j in range(4)])
                     put_bf(o_box, at + 4, [o1[j] * inv for j in range(4)])
-                else:
-                    ov = fx.Vector.from_elements([fx.Float32(o0[j]) for j in range(4)] + [fx.Float32(o1[j]) for j in range(4)], fx.Float32)  # fmt: skip
-                    bo.buffer_store(
-                        (ov * inv).to(fx.BFloat16),
-                        rsrc(a["o"]),
-                        at,
-                        cache_modifier=CM_DEV,
-                    )
+            else:
+                # every lane of the quad stores (the same bits to the same words; a row past
+                # ROWS repeats row ROWS - 1's): a store under a lane mask is followed by a wait
+                # for every earlier memory instruction of the wave before the mask is restored
+                inv = fx.Float32(1.0) / l
+                t = r * QL + row // GQA
+                at = t * Q_K + (h * GQA + row % GQA) * HEAD_DIM + d0
+                ov = fx.Vector.from_elements([fx.Float32(o0[j]) for j in range(4)] + [fx.Float32(o1[j]) for j in range(4)], fx.Float32)  # fmt: skip
+                bo.buffer_store(
+                    (ov * inv).to(fx.BFloat16),
+                    rsrc(a["o"]),
+                    at,
+                    cache_modifier=CM_DEV,
+                )
         stamp(c, 9)  # (trace) the records folded, the o rows' stores issued
         if const_expr(o_flag is not None):
             # the (request, head, row tile)'s o rows are out: its flag, for the og tasks
