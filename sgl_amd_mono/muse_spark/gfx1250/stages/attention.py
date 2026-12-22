@@ -81,6 +81,8 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     LOG2E,
     MAX_TOKENS,
     Q_K,
+    QK_SCALE,
+    QKVG_ROWS,
     RMS_EPS,
     WINDOW,
 )
@@ -94,6 +96,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     OG_ONCE,
     async_copy16,
     lds_dma_16,
+    pin_add,
     poll_flags,
     release_stores,
     stamp,
@@ -109,11 +112,13 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_KEYS_PER_WAVE as KEYS_PE
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_MAX_PARTS as MAX_PARTS
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_MERGE_GROUPS as GROUPS
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_PART_ROW as PART_ROW
+from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_PRE_WORDS as PRE_WORDS
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_Q_PITCH as Q_PITCH
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_RING_DEPTH as RING_DEPTH
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_V_STEPS as V_STEPS
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
     GQA,
+    PARTS as K1_PARTS,
 )
 from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import lds_barrier
 
@@ -315,16 +320,33 @@ def tr8_offset(lane):
     return row * 16 + col
 
 
+def wmma_fp8(a, b, c):
+    """gfx1250 ``v_wmma_f32_16x16x64_fp8_fp8``: a, b = 8 words (32 e4m3) a lane, laid out as ``wmma_bf16``'s
+    operands (lane % 16 = M or N, the lane halves the two halves of K; the K a (lane half, byte) holds is the caller's
+    label, the same in a and b), c = 8 fp32 a lane."""
+    return fx.Vector(
+        rocdl_raw.wmma_f32_16x16x64_fp8_fp8_(T.vec(8, T.f32), as_ir_value(a), as_ir_value(b), as_ir_value(c))
+    )
+
+
+def fp8_pack4_any(a, b, c, d):
+    """Four f32 (already in range) -> one dword of four E4M3 bytes (RNE), a, b in the low half: ``fp8_pack4`` with
+    the low conversion's other half poison (the high conversion writes it), so no zero half goes in first."""
+    lo = rocdl_raw.cvt_pk_fp8_f32(T.i32, as_ir_value(a), as_ir_value(b), llvm.mlir_poison(T.i32), False)
+    return fx.Int32(rocdl_raw.cvt_pk_fp8_f32(T.i32, as_ir_value(c), as_ir_value(d), lo, True))
+
+
 def comb_floats(nt: int) -> int:
     """The key-split merge's LDS floats: every wave's state of ``nt`` tiles."""
     return WAVES * nt * 16 * COMB_ROW
 
 
-def kattn_lds(nt: int, kv5d: bool = False, rd: int = 0, rg: int = 0):
+def kattn_lds(nt: int, kv5d: bool = False, rd: int = 0, rg: int = 0, own_comb: bool = False):
     """K-attn's LDS as two aliasing views (a union of them, built by the launch): a
     task's Q tiles, then either each wave's K / V ring and page ids (the chunk loop)
     or the key splits' merge tree / grouped merge records (after it). ``kv5d``: the
-    bf16 5D cache's ring slots and page ids. ``rd``: the ring's depth (0: ``RING_DEPTH``)."""
+    bf16 5D cache's ring slots and page ids. ``rd``: the ring's depth (0: ``RING_DEPTH``).
+    ``own_comb`` (the attention's lv bit 28; not RG2): one view, the merge tree past the ring."""
     slot_words, n_ids = (SLOT5_WORDS, IDS5) if kv5d else (SLOT_WORDS, IDS)
     rd = rd or RING_DEPTH
     nq = 2 * nt if rg == 2 else nt  # the task's row tiles (RG2: both row groups'); the tree: the same floats
@@ -353,6 +375,16 @@ def kattn_lds(nt: int, kv5d: bool = False, rd: int = 0, rg: int = 0):
         qs: fx.Array[fx.BFloat16, nq * 16 * Q_PITCH, 16]
         comb: fx.Array[fx.Float32, comb_floats(nt), 16]
 
+    if own_comb and rg != 2:  # (lv 1 << 28, CO) the merge tree past the ring and the page ids: one view, no alias
+
+        @fx.struct
+        class Own:
+            qs: fx.Array[fx.BFloat16, nq * 16 * Q_PITCH, 16]
+            ring: fx.Array[fx.Int32, WAVES * rd * slot_words, 16]
+            ids: fx.Array[fx.Int32, n_ids, 16]
+            comb: fx.Array[fx.Float32, comb_floats(nt), 16]
+
+        return Own, Own
     return Loop, Tree
 
 
@@ -361,7 +393,20 @@ def lds_views(loop, tree):
     out = {"qs": loop.qs.ptr, "ring": loop.ring.ptr, "ids": loop.ids.ptr, "comb": tree.comb.ptr}  # fmt: skip
     if hasattr(loop, "psync"):
         out["psync"] = loop.psync.ptr
+    if hasattr(tree, "ring"):  # (kattn_lds(own_comb=True)) the merge tree aliases nothing
+        out["comb_own"] = True
     return out
+
+
+def sl_fits(S, QL, task_tiles) -> bool:
+    """Whether a sliding layer's own build (``KAttnBuild.kind`` "sliding") is the sliding-only one (``run_kattn``'s
+    SL): QL 8, at most 7 requests, one chunk a task within BLOCKS and every merge direct."""
+    return (
+        QL * GQA == 64
+        and S // QL <= 7
+        and (WINDOW + QL + CHUNK - 1) // CHUNK + 1 <= DIRECT_FOLD
+        and (S // QL) * ((WINDOW + QL) // CHUNK + 2) * LOCAL_KV_HEADS * task_tiles <= BLOCKS
+    )
 
 
 # The step's attention plan: [layer kind: full, sliding][the partition in keys, then a request's partition count
@@ -440,6 +485,185 @@ def run_attn_plan(S, QL, NT, a, plan):
                 )
 
 
+def pi_first_task(lens, QL, window, part, nps, task_tiles, ntt, job, fl_build):
+    """(PI) The task ``job`` of a layer kind as the full-only (``fl_build``: ``part`` / ``nps`` the plan's) or the
+    sliding-only build maps it (``run_kattn``'s job mapping and chunk range, the same operations on the same
+    values): (request, head, first row tile, partition, its keys, first and last chunk + 1, whether it exists)."""
+    R = len(lens)
+    TT = task_tiles
+    if fl_build:
+        n_parts = nps
+    else:  # (sliding-only: one chunk a task, a request's span in chunks; ``nps`` unused)
+        n_parts = []
+        for rr in range(R):
+            first = fx.max(lens[rr] - QL - window + 1, fx.Int32(0))
+            n_parts.append((lens[rr] + CHUNK - 1) // CHUNK - first // CHUNK)
+    if fl_build:
+        pads = [((n_parts[rr] + 7) // 8) * 8 for rr in range(R)]
+        tot_pad = pads[0]
+        for rr in range(1, R):
+            tot_pad = tot_pad + pads[rr]
+        use_pad = tot_pad * (LOCAL_KV_HEADS * TT) <= BLOCKS
+        counts = [
+            (use_pad & (n_parts[rr] > DIRECT_FOLD)).select(pads[rr], n_parts[rr]) * (LOCAL_KV_HEADS * TT)
+            for rr in range(R)
+        ]
+    else:
+        counts = [n_parts[rr] * (LOCAL_KV_HEADS * TT) for rr in range(R)]
+    starts = [fx.Int32(0)]
+    for rr in range(1, R):
+        starts.append(starts[-1] + counts[rr - 1])
+    total = starts[-1] + counts[-1]
+    r = fx.Int32(0)
+    for rr in range(1, R):
+        r = (job >= starts[rr]).select(fx.Int32(rr), r)
+    base = starts[0]
+    for rr in range(1, R):
+        base = (r == rr).select(starts[rr], base)
+    np_r = n_parts[0]
+    for rr in range(1, R):
+        np_r = (r == rr).select(n_parts[rr], np_r)
+    if fl_build:
+        end = total
+        for rr in range(R - 1):
+            end = (r == rr).select(starts[rr + 1], end)
+        np_r = (end - base) // (LOCAL_KV_HEADS * TT)
+    local = job - base
+    if ATTN_FDIV:
+        tn = TT * np_r
+        qj = _fdiv(local, tn)
+        j = local - qj * tn
+        h = qj % LOCAL_KV_HEADS
+    else:
+        j = local % (TT * np_r)
+        h = (local // (TT * np_r)) % LOCAL_KV_HEADS
+    full = (np_r // 8) * 8
+    g, w = j // (8 * TT), j % (8 * TT)
+    jt = j - TT * full
+    tail = fx.max(np_r - full, fx.Int32(1))
+    in_full = j < TT * full
+    if ATTN_FDIV:
+        qt = _fdiv(fx.max(jt, fx.Int32(0)), tail)
+        p = in_full.select(g * 8 + w % 8, full + (jt - qt * tail))
+        rt0 = in_full.select(w // 8, qt) * ntt
+    else:
+        p = in_full.select(g * 8 + w % 8, full + jt % tail)
+        rt0 = in_full.select(w // 8, jt // tail) * ntt
+    keys = lens[0]
+    for rr in range(1, R):
+        keys = (r == rr).select(lens[rr], keys)
+    hi = (keys + CHUNK - 1) // CHUNK
+    if fl_build:
+        lo = fx.Int32(0)
+        c_lo = fx.max(lo, lo + p * (part // CHUNK))
+        c_hi = fx.min(hi, lo + (p + 1) * (part // CHUNK))
+    else:
+        lo = fx.max(keys - QL - window + 1, fx.Int32(0)) // CHUNK
+        c_lo = fx.max(lo, lo + p)
+        c_hi = fx.min(hi, lo + (p + 1))
+    return r, h, rt0, p, keys, c_lo, c_hi, job < total
+
+
+ROW_TILES_8 = (8 * GQA + 15) // 16  # (PI) a request's row tiles at QL 8
+
+
+@flyc.jit
+def run_attn_plan_pi(S, QL, NT, a, plan, pre):
+    """(lv bit 29, PI) The plan launch with the step's staged prologue blocks (BLOCKS CTAs): both layer kinds'
+    plans into ``plan`` as ``run_attn_plan`` (CTA 0), and every CTA's block of each kind into ``pre`` (the
+    scratch's ``attn_pre``: kind 0 the full layers', kind 1 the sliding layers', BLOCKS x PRE_WORDS each): the
+    first task (job = the CTA) of the served build of the kind (the full-only build on the plan's partition; the
+    sliding-only build: one chunk a task) as ``run_kattn``'s PRE header (no tag) and its waves' page-id
+    registers (full: ``use_reg``'s lane-per-chunk ids; sliding: the chunk's wave-uniform ids), from the kind's
+    page table (``a["full_pt"]`` / ``a["swa_pt"]``). A pure function of the step's lengths and page tables: the
+    same for every layer of a kind."""
+    assert QL == 8 and NT == 2, (QL, NT)
+    R = S // QL
+    TT = ROW_TILES_8 // NT
+    tid, bid = fx.thread_idx.x, fx.block_idx.x
+    lane, wave = tid % WAVE, tid // WAVE
+    lens = [
+        fx.Int32(
+            bo.buffer_load(
+                rsrc(a["seq_lens"]),
+                (a["lens64"] != 0).select(2 * rr, rr),
+                vec_width=1,
+                dtype=T.i32,
+            )
+        )
+        + a["extra"]
+        for rr in range(R)
+    ]
+    window, part_in = a["window"], a["part_in"]
+    words = []
+    for kind in range_constexpr(2):
+        part, nps = plan_compute(lens, QL, window if kind else fx.Int32(0), part_in, TT)
+        words.append([part] + nps)
+    r_plan = rsrc(plan.value)
+    if (bid == 0) & (tid == 0):
+        for kind in range_constexpr(2):
+            for j in range_constexpr(R + 1):
+                bo.buffer_store(
+                    fx.Int32(words[kind][j]),
+                    r_plan,
+                    kind * PLAN_WORDS + j,
+                    cache_modifier=CM_DEV,
+                )
+    r_pre = rsrc(pre.value)
+    # (a step too wide for the sliding-only build: its sliding layers take the general build, which no block
+    # matches; kind 1 not written)
+    for kind in range_constexpr(2 if sl_fits(S, QL, TT) else 1):
+        sl = kind == 1
+        win = window if sl else fx.Int32(0)
+        r, h, rt0, p, keys, c_lo, c_hi, live = pi_first_task(
+            lens, QL, win, words[kind][0], words[kind][1:], TT, NT, bid, not sl
+        )
+        pt = a["swa_pt"] if sl else a["full_pt"]
+        stride = a["swa_stride"] if sl else a["full_stride"]
+        r_pt = rsrc(pt, a["swa_bytes"] if sl else a["full_bytes"])
+        oob = ((a["swa_bytes"] if sl else a["full_bytes"]) >> 2) + fx.Int32(1)
+        if const_expr(sl):
+            fl = live & (c_lo < c_hi)
+            offs = [r * stride + c_lo * PPC + 2 * wave + kt for kt in range(KEY_TILES)]
+        else:
+            c_last = fx.max(c_hi - 1, c_lo)
+            fl = live & (c_hi - c_lo <= REG_CHUNKS_FP8) & (c_lo < c_hi)
+            cc_0 = fx.min(c_lo + lane, c_last)
+            offs = [r * stride + cc_0 * PPC + 2 * wave + kt for kt in range(KEY_TILES)]
+        ids = [
+            fx.Int32(bo.buffer_load(r_pt, fl.select(offs[kt], oob), vec_width=1, dtype=T.i32))
+            for kt in range(KEY_TILES)
+        ]
+        blk = (kind * BLOCKS + bid) * PRE_WORDS
+        bo.buffer_store(
+            fx.Vector.from_elements(ids, fx.Int32), r_pre, blk + (wave * WAVE + lane) * 2, cache_modifier=CM_DEV
+        )
+        if tid == 0:
+            hdr = WAVES * WAVE * 2
+            bo.buffer_store(
+                fx.Vector.from_elements([fx.Int32(0), fx.Int32(r), fx.Int32(h), fx.Int32(rt0)], fx.Int32),
+                r_pre,
+                blk + hdr,
+                cache_modifier=CM_DEV,
+            )
+            bo.buffer_store(
+                fx.Vector.from_elements(
+                    [fx.Int32(p), fx.Int32(c_lo), fx.Int32(c_hi), fl.select(fx.Int32(1), fx.Int32(0))], fx.Int32
+                ),
+                r_pre,
+                blk + hdr + 4,
+                cache_modifier=CM_DEV,
+            )
+            bo.buffer_store(
+                fx.Vector.from_elements(
+                    [keys, fx.Int32(fx.Int64(pt)), win * 4 + (1 if sl else 2), part_in], fx.Int32
+                ),
+                r_pre,
+                blk + hdr + 8,
+                cache_modifier=CM_DEV,
+            )
+
+
 @flyc.jit
 def run_kattn(c, o_flag=None):
     """K-attn's work on this CTA for ``c["S"]`` rows, ``c["QL"]`` a request.
@@ -515,13 +739,8 @@ def run_kattn(c, o_flag=None):
     RG2 = c.get("RG", 0) == 2  # (the row-group build: below)
     NTT = 2 * NT if RG2 else NT  # row tiles a task
     TASK_TILES = ROW_TILES // NTT
-    SL = (
-        c.get("KIND", "") == "sliding"
-        and QL * GQA == 64
-        and S // QL <= 7
-        and (WINDOW + QL + CHUNK - 1) // CHUNK + 1 <= DIRECT_FOLD
-        and (S // QL) * ((WINDOW + QL) // CHUNK + 2) * LOCAL_KV_HEADS * TASK_TILES
-        <= BLOCKS
+    SL = c.get("KIND", "") == "sliding" and sl_fits(
+        S, QL, TASK_TILES
     )  # (a step too wide for one chunk a task takes the general build: the same values)
     SL_KIND = (
         c.get("KIND", "") == "sliding"
@@ -537,6 +756,84 @@ def run_kattn(c, o_flag=None):
     # the FULL-ONLY build (``c["KIND"] == "full"``): window == 0 (no window term, no first-chunk edge: a
     # full layer's first chunk is masked by nothing), the job mapping in whole groups of 8 partitions
     FL = c.get("KIND", "") == "full" and QL * GQA == 64
+    # 2097152 (lv 1 << 21): FP8 QK^T AND PV (full layers; stock gqa_verify_splitkv_2kv(fp8=True)'s recipe): Q per row
+    # (token x head) as e4m3 at amax / 448 and K's fp8 bytes as they are into v_wmma_f32_16x16x64_fp8_fp8 (one a
+    # tile), the row's scale x softmax scale x log2 e one per-row multiplier c in the exponent's FMA; the exact running
+    # max (the reference moves whenever a row's chunk max exceeds it) and P = exp2(s c + 8 - m) <= 2^8 as e4m3 into an
+    # fp8 PV WMMA (a wave's 32 keys zero-padded to the instruction's 64); the row sums on the fp32 P; the 2^8 rides in
+    # l and O and cancels in the merge. Not in sliding builds (sliding layers stay bf16) nor plan_in builds (the
+    # loop's general build runs sliding layers too), the 5D cache, RG2; needs SFMA
+    F8 = (
+        bool(LV & (1 << 21)) and SFMA and not SL_KIND and not c.get("plan_in", False) and not c.get("kv5d", False)
+        and not RG2
+    )
+    TAU_ = 0.0 if F8 else TAU  # (F8: the exact running max, P <= 2^8 < 448)
+    # 4194304 (lv 1 << 22, PRE; a sizing diagnostic of the next attention's prologue prefetch): the prologue comes
+    # staged. A CTA's first task writes its header (launch tag, request, head, first row tile, partition, first and
+    # last chunk, register ids on) and its waves' page-id registers to the CTA's ``attn_pre`` block once its head
+    # copies are out; at entry each CTA loads its block and, when it carries the previous launch's tag (the previous
+    # layer of this step: the layer bench's layers share the lengths and the page table, so the block holds this
+    # layer's values), issues Q and its first K / V chunks at once. The plan then runs as before; a task that matches
+    # the block skips its Q and head copies and its page-id loads, and takes the staged ids. (The real form: K1
+    # stages the block during its x wait.) General / full builds and the sliding-only build (SL: one chunk a task, its
+    # waves' page ids wave-uniform; the same block), fp8 NHD, Q by async copy; not RG2, plan_in, the layer loop, nor
+    # the copy diagnostics
+    PRE = (
+        bool(LV & (1 << 22)) and bool(LV & 32) and (c.get("KIND", "") != "sliding" or SL)
+        and not c.get("kv5d", False)
+        and c.get("RG", 0) != 2 and not c.get("plan_in", False) and not c.get("q_dev", False)
+        and not (LV & (64 | 256 | 512))
+    )
+    # 8388608 (lv 1 << 23, with PRE): the staged copies go out at the matching task's page-id point instead of at
+    # entry, after the plan and the block's header store (at entry, every later VMEM store or wait of the CTA, an
+    # ``s_wait_xcnt`` at an if's end or a spill store included, waits behind the copies). Trace builds: stamp 21 the
+    # first task's page-id point, 23 a CTA whose block matched, 24 a task that took it, 25 the plan done, 26 a task's
+    # entry
+    PRE_LATE = PRE and bool(LV & (1 << 23))
+    PRE_HDR0 = WAVES * WAVE * 2  # (PRE) the header's first word in a block (after the page-id registers)
+    assert PRE_HDR0 + 12 <= PRE_WORDS
+    # 536870912 (lv 1 << 29, PI; stateless PRE): the staged block comes from this step's plan launch
+    # (``run_attn_plan_pi``, ``PlanBuild.pre``), which writes one block a CTA a layer kind (the full-only and the
+    # sliding-only build's mapping of job ``bid``: header and page-id registers) into ``attn_pre`` once a step:
+    # no launch-to-launch state, no tag. At entry each CTA loads its kind's block and, when it matches this
+    # launch (request length, page table, build kind, partition size), issues Q and the task's head K / V copies
+    # at once; the task that matches it (and its chunk range) skips its Q and head copies and page-id loads.
+    # plan_in builds, full-only (FL) and sliding-only (SL) only; Q by async copy, fp8 NHD; not RG2, the layer
+    # loop, nor the copy diagnostics. Bitwise: the same copies into the same slots, the same ids
+    PI = (
+        bool(LV & (1 << 29)) and bool(LV & 32) and bool(c.get("plan_in", False)) and (SL or FL)
+        and not c.get("kv5d", False) and not RG2 and not c.get("q_dev", False)
+        and not (LV & (64 | 256 | 512))
+    )
+    PRE_IN = PRE or PI  # a staged block at entry (PRE: the previous launch's; PI: the plan launch's)
+    # 1073741824 (lv 1 << 30, LA; bitwise): the key-split tree's lane-derived addresses (its stores, the fold's loads,
+    # the partial stores) from an opaque copy of the lane taken after the chunk loop, so the compiler cannot hoist
+    # them to the kernel entry (rows 272 B apart, key splits past the 16-bit DS offset: a register an address). In a
+    # merged layer the hoisted addresses live across the chunk loop and spill. The same accesses, in the same order
+    LA = bool(LV & (1 << 30))
+    # 16777216 (lv 1 << 24, QH; a timing-only diagnostic of K1's heads moved into this prologue): a task builds its
+    # Q rows from the previous launch's K1 partials (plain loads of the tagged pairs' value words: the launch boundary
+    # orders them) with K1's head math (the parts summed in slot order, bf16, the per-head RMS norm, the query scale,
+    # RoPE selected on windowed layers) straight into qs, instead of copying q. The loads go out before the head K / V
+    # copies (a load issued after them waits behind them). build_layer's K1 then runs no head / gate tasks, so q, k,
+    # v, g and the new keys' cache rows keep the previous replay's values: timing only, never served. Merged-layer
+    # builds (``c["k1part"]``), Q by async copy, fp8 NHD; not RG2
+    QH = (
+        bool(LV & (1 << 24)) and QDMA and c.get("k1part") is not None and not RG2 and not c.get("kv5d", False)
+    )
+    # (diagnostics, timing only: wrong results) the post-loop split. 67108864 (lv 1 << 26): no key-split fold (no
+    # LDS records, barrier nor fold; a lane stores one sum of its wave's own loop results in place of its folded row,
+    # the same partial stores). 134217728 (lv 1 << 27): no partial stores (the fold kept live by one LDS word a
+    # thread; the release and the flags as before). Untagged partials only: a TGP build ignores bit 27 and 4096 (its
+    # tagged partial words are the merge's sync: without them the merge polls to its deadline and the guard stops)
+    D_NOCOMB = D_NOCOMB and not TGP
+    D_NOFOLD = bool(LV & (1 << 26)) and not D_NOCOMB
+    D_NOSTORE = bool(LV & (1 << 27)) and not D_NOCOMB and not TGP
+    # 268435456 (lv 1 << 28, CO; bitwise): the key-split merge tree on LDS of its own (the build's
+    # ``kattn_lds(own_comb=True)`` view; not RG2): a wave writes its (m, l, O) records as soon as its own chunk loop
+    # is done, with no barrier first (they alias no ring slot another wave may still read); the one barrier after the
+    # writes publishes them to the fold. The same records and fold order
+    CO = bool(LV & (1 << 28)) and bool(c.get("comb_own", False)) and not RG2
     # the ROW-GROUP build (``KAttnBuild.rg`` 2; full-only, fp8 NHD / head-major): a task is every row tile of a
     # (request, head, partition), its waves two row groups (waves 0-7 tiles 0-1, waves 8-15 tiles 2-3) x 8 key splits
     # of 64 keys a chunk: wave (g, s) copies the 32 keys 64 s + 32 g of a chunk, and both waves of key split s take
@@ -595,7 +892,80 @@ def run_kattn(c, o_flag=None):
     oob_pt = (a["table_bytes"] >> 2) + fx.Int32(1)
     r_q = rsrc(a["q"])
     r_part = rsrc(part_w.value)
+
+    def dma_fp8_h(h, slot, kt, pg, part=3):
+        """Key tile ``kt`` of page ``pg`` (head ``h``) -> ring slot ``slot`` (``part``: 1 K, 2 V, 3 both)."""
+        row0 = fx.Int64(pg) * (16 * LOCAL_KV_HEADS * HEAD_DIM)
+        kstride = LOCAL_KV_HEADS * HEAD_DIM
+        hoff = h * HEAD_DIM
+        if const_expr(KV_ROWS > 0 and not SL):
+            hm0 = (fx.Int64(h) * KV_ROWS + fx.Int64(pg) * 16) * HEAD_DIM
+            if const_expr(FL):
+                row0, kstride, hoff = hm0, HEAD_DIM, fx.Int32(0)
+            else:
+                hm = window == 0
+                row0 = hm.select(hm0, row0)
+                kstride = hm.select(fx.Int32(HEAD_DIM), fx.Int32(kstride))
+                hoff = hm.select(fx.Int32(0), hoff)
+        if const_expr(SWA_ROWS > 0 and not FL):
+            hs0 = (fx.Int64(h) * SWA_ROWS + fx.Int64(pg) * 16) * HEAD_DIM
+            if const_expr(SL):
+                row0, kstride, hoff = hs0, HEAD_DIM, fx.Int32(0)
+            else:
+                hs = window > 0
+                row0 = hs.select(hs0, row0)
+                kstride = hs.select(fx.Int32(HEAD_DIM), fx.Int32(kstride))
+                hoff = hs.select(fx.Int32(0), hoff)
+        if const_expr(KMAJ and not D_NOV):
+            k_l = fx.Int32(llvm.ptrtoint(T.i32, (slot + kt * PAGE_WORDS).llvm_ptr))
+            v_l = fx.Int32(
+                llvm.ptrtoint(T.i32, (slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW)).llvm_ptr)
+            )
+            for j in range_constexpr(DMA_PER_PAGE):
+                blk = j * WAVE + lane
+                key_, dcq = blk // 4, blk % 4
+                voff = fx.Int64(fx.Int32(key_ * kstride + hoff + dcq * 16))
+                lofs = (dcq * 16 + key_) * 16  # the [dim chunk][key][16 B] place of (key, dim chunk)
+                if const_expr(part & 1):
+                    async_copy16(k_base + row0 + voff, k_l + lofs, KV_TH)
+                if const_expr(part & 2):
+                    async_copy16(v_base + row0 + voff, v_l + lofs, KV_TH)
+            return
+        assert part == 3, part
+        for j in range_constexpr(DMA_PER_PAGE):
+            blk = j * WAVE + lane
+            voff = (blk % 16) * kstride + hoff + (blk // 16) * 16
+            lds_dma_16(k_base + row0, slot + (kt * PAGE_WORDS + j * WAVE * 4), voff, KV_TH)
+            if const_expr(not D_NOV):
+                lds_dma_16(
+                    v_base + row0,
+                    slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW + j * WAVE * 4),
+                    voff,
+                    KV_TH,
+                )
+
     stamp(c, 0)
+    pre_ok, pre_rgv, pr_r, pr_h, pr_rt0, pr_p = None, None, None, None, None, None
+    if const_expr(PRE_IN):
+        # (PRE) this CTA's staged block, first in the load queue (PI: its layer kind's, the plan launch's)
+        r_pre = rsrc(c["pre"].value)
+        pblk = bid * PRE_WORDS
+        if const_expr(PI and SL):
+            pblk = pblk + BLOCKS * PRE_WORDS
+        if const_expr(PRE):
+            mb_tag_pre = fx.Int32(c["put"].__self__.tag)
+        pre_pv = fx.Vector(
+            bo.buffer_load(r_pre, pblk + (wave * WAVE + lane) * 2, vec_width=2, dtype=T.i32)
+        )
+        pre_h0 = fx.Vector(bo.buffer_load(r_pre, pblk + PRE_HDR0, vec_width=4, dtype=T.i32))
+        pre_h1 = fx.Vector(bo.buffer_load(r_pre, pblk + PRE_HDR0 + 4, vec_width=4, dtype=T.i32))
+        pre_h2 = fx.Vector(bo.buffer_load(r_pre, pblk + PRE_HDR0 + 8, vec_width=4, dtype=T.i32))
+        # what a block must match beyond the tag (the previous launch of this step): the task's request length and
+        # the page table's low address word (every layer's pool takes the same page ids; not its K cache's address)
+        pt_lo = fx.Int32(fx.Int64(a["page_table"]))
+        # ... and the build: a block staged by a launch of another layer kind (window, the sliding-only or full-only
+        # build) or another partition size maps its tasks to other chunks, so it never matches
+        pre_kind = window * 4 + (1 if SL else 0) + (2 if FL else 0)
 
     # every request's keys (int32, or the low word of its int64), the step's rows
     # included, loaded once at entry: a task's chain starts at its Q and page ids
@@ -611,6 +981,69 @@ def run_kattn(c, o_flag=None):
         + extra
         for rr in range(R)
     ]
+
+    if const_expr(PRE_IN):
+        pr_tag, pr_r, pr_h, pr_rt0 = (uniform(fx.Int32(pre_h0[i])) for i in range(4))
+        pr_p, pr_lo, pr_hi, pr_fl = (uniform(fx.Int32(pre_h1[i])) for i in range(4))
+        pr_len, pr_pt, pr_kind, pr_part = (uniform(fx.Int32(pre_h2[i])) for i in range(4))
+        pr_rlen = lens[0]
+        for rr in range_constexpr(1, R):
+            pr_rlen = (pr_r == rr).select(lens[rr], pr_rlen)
+        if const_expr(PRE):
+            pre_ok = (
+                (pr_tag == mb_tag_pre - 1) & (pr_fl != 0) & (pr_r >= 0) & (pr_r < R) & (pr_len == pr_rlen)
+                & (pr_pt == pt_lo) & (pr_kind == pre_kind) & (pr_part == part_in)
+            )
+        else:  # (PI: written this step, before any attention: no tag)
+            pre_ok = (
+                (pr_fl != 0) & (pr_r >= 0) & (pr_r < R) & (pr_len == pr_rlen) & (pr_pt == pt_lo)
+                & (pr_kind == pre_kind) & (pr_part == part_in)
+            )
+        pre_rgv = [fx.Int32(pre_pv[0]), fx.Int32(pre_pv[1])]
+
+        def pre_chunk(cc, sl, b_lo, part):
+            for kt in range_constexpr(KEY_TILES):
+                pg_r = read_lane_i32(pre_rgv[kt], fx.min(cc - b_lo, fx.Int32(WAVE - 1)))
+                dma_fp8_h(pr_h, wring + sl * SLOT_, kt, pg_r, part)
+
+        def pre_issue(cc, sl, b_lo):
+            if const_expr(KEARLY):
+                pre_chunk(cc, sl, b_lo, 1)
+                pre_chunk(cc, sl, b_lo, 2)
+            else:
+                pre_chunk(cc, sl, b_lo, 3)
+
+        if const_expr(c.get("trace_on", False)):
+            if pre_ok:
+                stamp(c, 23)
+
+        def pre_issue_all():
+            """(PRE) the staged task's Q and head K / V copies (Q first: the task's wait counts it first)."""
+            pq_thr = tid % (NTT * 16 * HEAD_DIM // 8)
+            pi_t = pq_thr // (16 * HEAD_DIM // 8)
+            pq_row = (pq_thr % (16 * HEAD_DIM // 8)) // (HEAD_DIM // 8)
+            pq_d0 = (pq_thr % (HEAD_DIM // 8)) * 8
+            pq_r = fx.min((pr_rt0 + pi_t) * 16 + pq_row, ROWS - 1)
+            if tid < NTT * 16 * HEAD_DIM // 8:
+                pq_el = (pr_r * QL + pq_r // GQA) * Q_K + (pr_h * GQA + pq_r % GQA) * HEAD_DIM + pq_d0
+                async_copy16(
+                    fx.Int64(a["q"]) + fx.Int64(pq_el * 2),
+                    fx.Int32(llvm.ptrtoint(T.i32, qs.llvm_ptr)) + ((pi_t * 16 + pq_row) * Q_PITCH + pq_d0) * 2,
+                    Q_CM,
+                )
+            pb_last = fx.min(pr_lo + IDS_CHUNKS, pr_hi) - 1
+            pre_issue(pr_lo, 0, pr_lo)
+            if const_expr(RD == 2):
+                if pr_lo < pb_last:
+                    pre_issue(pr_lo + 1, 1, pr_lo)
+            else:
+                for k_ in range_constexpr(1, RD):
+                    if pr_lo + k_ <= pb_last:
+                        pre_issue(pr_lo + k_, k_, pr_lo)
+
+        if const_expr(not PRE_LATE):
+            if pre_ok:
+                pre_issue_all()
 
     lstamp(c, 6)  # the request lengths landed
 
@@ -822,6 +1255,8 @@ def run_kattn(c, o_flag=None):
     def attn_task(r, h, rt0, p, job):
         """Row tiles rt0 .. rt0 + NT of (request r, KV head h) over partition p: one
         K / V load and one V^T staging a chunk serve every tile of the task."""
+        if const_expr(PRE_IN):
+            stamp(c, 26)  # (PRE trace builds) a task's entry
         keys = seq_len_of(r)
         ctx = keys - QL
         ks, rg = wave, 0  # this wave's key split, (RG2) its row group: row tiles rt0 + NT rg ..
@@ -842,6 +1277,18 @@ def run_kattn(c, o_flag=None):
         else:
             use_reg = c_hi - c_lo <= REG_CHUNKS
             stage_ids = ~use_reg
+        pre_hit = None
+        if const_expr(PRE_IN):
+            # (PRE) the staged block is this task's: its Q and head copies are out, its page ids staged
+            pre_hit = (
+                pre_ok & (job == bid) & (r == pr_r) & (h == pr_h) & (rt0 == pr_rt0) & (p == pr_p) & use_reg
+            )
+            if const_expr(PI):  # (PI: and its chunks, the copies' source)
+                pre_hit = pre_hit & (c_lo == pr_lo) & (c_hi == pr_hi)
+            if const_expr(c.get("trace_on", False)):
+                stamp(c, 21)
+                if pre_hit:
+                    stamp(c, 24)
         # Issue page-id loads (early_pg -> rgv) BEFORE Q so FIFO loadcnt lets chunk 0
         # fire without waiting behind Q or unused rgv[1] (sliding has <= 6 chunks).
         early_pg = None
@@ -862,6 +1309,19 @@ def run_kattn(c, o_flag=None):
                         )
                     )
                 ]
+            elif const_expr(PRE_IN):  # (PRE, SL) a task that took the block skips its page-id loads
+                rgv = [
+                    fx.Int32(
+                        bo.buffer_load(
+                            r_pt,
+                            pre_hit.select(oob_pt, r * table_stride + c_lo * PPC + 2 * ks + kt),
+                            vec_width=1,
+                            dtype=T.i32,
+                        )
+                    )
+                    for kt in range(KEY_TILES)
+                ]
+                rgv = [pre_hit.select(pre_rgv[kt], rgv[kt]) for kt in range(KEY_TILES)]
             else:
                 rgv = [
                     fx.Int32(
@@ -894,11 +1354,14 @@ def run_kattn(c, o_flag=None):
                 )
         else:
             cc_0 = fx.min(c_lo + lane, c_last)
+            id_go = c_lo < c_hi if SL_KIND else use_reg
+            if const_expr(PRE_IN):
+                id_go = id_go & ~pre_hit
             rgv = [
                 fx.Int32(
                     bo.buffer_load(
                         r_pt,
-                        (c_lo < c_hi if SL_KIND else use_reg).select(
+                        id_go.select(
                             r * table_stride + cc_0 * PPC + 2 * dks + kt, oob_pt
                         ),
                         vec_width=1,
@@ -907,6 +1370,53 @@ def run_kattn(c, o_flag=None):
                 )
                 for kt in range(KEY_TILES)
             ]
+            if const_expr(PRE_IN):
+                rgv = [pre_hit.select(pre_rgv[kt], rgv[kt]) for kt in range(KEY_TILES)]
+
+        def pre_write(ids=True):
+            # (PRE) the block for the next launch: this task's header and page-id registers (``ids``; a task that
+            # took the block leaves its ids in place)
+            if job == bid:
+                if const_expr(ids):
+                    bo.buffer_store(
+                        fx.Vector.from_elements([rgv[0], rgv[1]], fx.Int32),
+                        r_pre,
+                        pblk + (wave * WAVE + lane) * 2,
+                    )
+                if tid == 0:
+                    bo.buffer_store(
+                        fx.Vector.from_elements(
+                            [mb_tag_pre, fx.Int32(r), fx.Int32(h), fx.Int32(rt0)], fx.Int32
+                        ),
+                        r_pre,
+                        pblk + PRE_HDR0,
+                    )
+                    bo.buffer_store(
+                        fx.Vector.from_elements(
+                            [
+                                fx.Int32(p), fx.Int32(c_lo), fx.Int32(c_hi),
+                                (use_reg & (c_lo < c_hi)).select(fx.Int32(1), fx.Int32(0)),
+                            ],
+                            fx.Int32,
+                        ),
+                        r_pre,
+                        pblk + PRE_HDR0 + 4,
+                    )
+                    bo.buffer_store(
+                        fx.Vector.from_elements([keys, pt_lo, pre_kind, part_in], fx.Int32),
+                        r_pre,
+                        pblk + PRE_HDR0 + 8,
+                    )
+
+        if const_expr(PRE_LATE):
+            # (PRE_LATE) the block's task: the header, then its Q and head copies from the staged ids, at once (the
+            # skipped loads' oob words are waited only where a later chunk takes them); another task: the block
+            # once its ids are in, then its own copies as before
+            if pre_hit:
+                pre_write(False)
+                pre_issue_all()
+            else:
+                pre_write()
         lstamp(c, 7)  # the task's page ids landed
         q_thr = tid % (NTT * 16 * HEAD_DIM // 8)
         i_t = q_thr // (16 * HEAD_DIM // 8)
@@ -914,8 +1424,38 @@ def run_kattn(c, o_flag=None):
         q_d0 = (q_thr % (HEAD_DIM // 8)) * 8
         q_r = fx.min((rt0 + i_t) * 16 + q_row, ROWS - 1)
         qv = None
-        if const_expr(QDMA):
-            if tid < NTT * 16 * HEAD_DIM // 8:
+        qh_raw = None
+        if const_expr(QH):
+            # (QH) this thread's row (16 lanes a row, 4 dims a lane: K1's head layout) and its 8 parts' value words,
+            # with the row's position and RoPE pairs, before the head copies
+            assert NTT * 16 * 16 == THREADS, NTT
+            qh_it, qh_row, qh_d0 = tid // 256, (tid // 16) % 16, (tid % 16) * 4
+            qh_r = fx.min((rt0 + qh_it) * 16 + qh_row, ROWS - 1)
+            qh_tk = r * QL + qh_r // GQA
+            qh_col = (h * GQA + qh_r % GQA) * HEAD_DIM + qh_d0
+            r_k1 = rsrc(c["k1part"].value)
+            qh_raw = [
+                [
+                    fx.Int32(
+                        bo.buffer_load(
+                            r_k1, 2 * ((kp * MAX_TOKENS + qh_tk) * QKVG_ROWS + qh_col + j), vec_width=1, dtype=T.i32
+                        )
+                    )
+                    for j in range(4)
+                ]
+                for kp in range(K1_PARTS)
+            ]
+            qh_pos = fx.Int32(bo.buffer_load(rsrc(c["positions"]), 2 * qh_tk, vec_width=1, dtype=T.i32))
+            r_cs = rsrc(c["cos_sin"])
+            qh_cs = fx.Vector(bo.buffer_load(r_cs, qh_pos * HEAD_DIM + qh_d0 // 2, vec_width=2, dtype=T.f32))
+            qh_sn = fx.Vector(
+                bo.buffer_load(r_cs, qh_pos * HEAD_DIM + HEAD_DIM // 2 + qh_d0 // 2, vec_width=2, dtype=T.f32)
+            )
+        if const_expr(QDMA and not QH):
+            q_go = tid < NTT * 16 * HEAD_DIM // 8
+            if const_expr(PRE_IN):
+                q_go = q_go & ~pre_hit
+            if q_go:
                 q_el = (r * QL + q_r // GQA) * Q_K + (h * GQA + q_r % GQA) * HEAD_DIM + q_d0
                 async_copy16(
                     fx.Int64(a["q"]) + fx.Int64(q_el * 2),
@@ -942,54 +1482,7 @@ def run_kattn(c, o_flag=None):
         )  # this lane's word in a V 16 x 16 tile (8 B aligned)
 
         def dma_fp8(slot, kt, pg, part=3):
-            row0 = fx.Int64(pg) * (16 * LOCAL_KV_HEADS * HEAD_DIM)
-            kstride = LOCAL_KV_HEADS * HEAD_DIM
-            hoff = h * HEAD_DIM
-            if const_expr(KV_ROWS > 0 and not SL):
-                hm0 = (fx.Int64(h) * KV_ROWS + fx.Int64(pg) * 16) * HEAD_DIM
-                if const_expr(FL):
-                    row0, kstride, hoff = hm0, HEAD_DIM, fx.Int32(0)
-                else:
-                    hm = window == 0
-                    row0 = hm.select(hm0, row0)
-                    kstride = hm.select(fx.Int32(HEAD_DIM), fx.Int32(kstride))
-                    hoff = hm.select(fx.Int32(0), hoff)
-            if const_expr(SWA_ROWS > 0 and not FL):
-                hs0 = (fx.Int64(h) * SWA_ROWS + fx.Int64(pg) * 16) * HEAD_DIM
-                if const_expr(SL):
-                    row0, kstride, hoff = hs0, HEAD_DIM, fx.Int32(0)
-                else:
-                    hs = window > 0
-                    row0 = hs.select(hs0, row0)
-                    kstride = hs.select(fx.Int32(HEAD_DIM), fx.Int32(kstride))
-                    hoff = hs.select(fx.Int32(0), hoff)
-            if const_expr(KMAJ and not D_NOV):
-                k_l = fx.Int32(llvm.ptrtoint(T.i32, (slot + kt * PAGE_WORDS).llvm_ptr))
-                v_l = fx.Int32(
-                    llvm.ptrtoint(T.i32, (slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW)).llvm_ptr)
-                )
-                for j in range_constexpr(DMA_PER_PAGE):
-                    blk = j * WAVE + lane
-                    key_, dcq = blk // 4, blk % 4
-                    voff = fx.Int64(fx.Int32(key_ * kstride + hoff + dcq * 16))
-                    lofs = (dcq * 16 + key_) * 16  # the [dim chunk][key][16 B] place of (key, dim chunk)
-                    if const_expr(part & 1):
-                        async_copy16(k_base + row0 + voff, k_l + lofs, KV_TH)
-                    if const_expr(part & 2):
-                        async_copy16(v_base + row0 + voff, v_l + lofs, KV_TH)
-                return
-            assert part == 3, part
-            for j in range_constexpr(DMA_PER_PAGE):
-                blk = j * WAVE + lane
-                voff = (blk % 16) * kstride + hoff + (blk // 16) * 16
-                lds_dma_16(k_base + row0, slot + (kt * PAGE_WORDS + j * WAVE * 4), voff, KV_TH)
-                if const_expr(not D_NOV):
-                    lds_dma_16(
-                        v_base + row0,
-                        slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW + j * WAVE * 4),
-                        voff,
-                        KV_TH,
-                    )
+            dma_fp8_h(h, slot, kt, pg, part)
 
         def get_pg5(cc, b_lo):
             if const_expr(SL):
@@ -1062,7 +1555,11 @@ def run_kattn(c, o_flag=None):
 
         n_blk = 1 if SL else (c_hi - c_lo + IDS_CHUNKS - 1) // IDS_CHUNKS
         if const_expr(SL):
-            issue_head(c_lo, c_lo)
+            if const_expr(PRE_IN):
+                if ~pre_hit:
+                    issue_head(c_lo, c_lo)
+            else:
+                issue_head(c_lo, c_lo)
         else:
             if n_blk > 0:
                 if const_expr(early_pg is not None):
@@ -1076,8 +1573,46 @@ def run_kattn(c, o_flag=None):
                     if const_expr(not SL_KIND):
                         if stage_ids:
                             stage_block(c_lo)
-                    issue_head(c_lo, fx.min(c_lo + IDS_CHUNKS, c_hi) - 1)
+                    if const_expr(PRE_IN):
+                        if ~pre_hit:
+                            issue_head(c_lo, fx.min(c_lo + IDS_CHUNKS, c_hi) - 1)
+                    else:
+                        issue_head(c_lo, fx.min(c_lo + IDS_CHUNKS, c_hi) - 1)
+        if const_expr(PRE and not PRE_LATE):
+            pre_write()
 
+        if const_expr(QH):
+            # (QH) K1's head math on this thread's 4 dims (``pre_attn.stage_head``'s order), into qs
+            def qh_sum(jq):
+                acc = qh_raw[0][jq].bitcast(fx.Float32)
+                for kq in range_constexpr(1, K1_PARTS):
+                    acc = acc + qh_raw[kq][jq].bitcast(fx.Float32)
+                return bf16_round(acc)
+
+            def qh_sumsq(xs):
+                acc = fx.Float32(0.0)
+                for x_ in xs:
+                    acc = acc + x_ * x_
+                return acc
+
+            qh_e = [qh_sum(jq) for jq in range(4)]
+            qh_ss = butterfly(qh_sumsq(qh_e), (8, 4, 2, 1))
+            qh_rstd = hw_rsq(qh_ss / float(HEAD_DIM) + RMS_EPS)
+            qh_n = [bf16_round(bf16_round(qh_e[j] * qh_rstd) * QK_SCALE) for j in range(4)]
+            qh_c0, qh_c1 = bf16_round(qh_cs[0]), bf16_round(qh_cs[1])
+            qh_s0, qh_s1 = bf16_round(qh_sn[0]), bf16_round(qh_sn[1])
+            qh_rot = [
+                bf16_round(qh_n[0] * qh_c0) - bf16_round(qh_n[1] * qh_s0),
+                bf16_round(qh_n[1] * qh_c0) + bf16_round(qh_n[0] * qh_s0),
+                bf16_round(qh_n[2] * qh_c1) - bf16_round(qh_n[3] * qh_s1),
+                bf16_round(qh_n[3] * qh_c1) + bf16_round(qh_n[2] * qh_s1),
+            ]
+            qh_roped = window > 0
+            qh_out = [qh_roped.select(bf16_round(qh_rot[j]), qh_n[j]) for j in range(4)]
+            fx.ptr_store(
+                fx.Vector.from_elements(qh_out, fx.Float32).to(fx.BFloat16),
+                qs + ((qh_it * 16 + qh_row) * Q_PITCH + qh_d0),
+            )
         lstamp(c, 8)  # Q landed (the first chunks' copies issued)
         if const_expr(QDMA):
             # the Q copy went out first: wait until at most the head's K / V copies are in flight
@@ -1106,6 +1641,26 @@ def run_kattn(c, o_flag=None):
             return lo.shuffle(hi, list(range(16)))
 
         qa = [[q_op(rg * NT + it if RG2 else it, step) for step in range(2)] for it in range(NT)]
+        qa8, c_row = [], []
+        if const_expr(F8):
+            # (F8) row l16's Q as e4m3 at its amax / 448 (its 64 dims: this lane's 32 and lane l16 + 16 (1 - g2)'s),
+            # one 8-word operand a tile in the K operand's dim order (16 g2 .., 32 + 16 g2 ..); c = the row's
+            # amax / 448 x scale x log2 e
+            for it in range_constexpr(NT):
+                qf = [fx.Float32(qa[it][step][e]) for step in range(2) for e in range(16)]
+                am = fmath.absf(qf[0])
+                for e in range_constexpr(1, 32):
+                    am = fx.max(am, fmath.absf(qf[e]))
+                x_, y_ = permlane_swap(16, am.bitcast(fx.Int32), am.bitcast(fx.Int32))
+                am = fx.max(x_.bitcast(fx.Float32), y_.bitcast(fx.Float32))
+                qsc = fx.max(am, fx.Float32(1e-20)) / fx.Float32(448.0)
+                qq = [qf[e] / qsc for e in range(32)]
+                qa8.append(
+                    fx.Vector.from_elements(
+                        [fp8_pack4_any(*qq[4 * i : 4 * i + 4]) for i in range(8)], fx.Int32
+                    )
+                )
+                c_row.append(qsc * qk_scale)
         r_lane = [(rt0 + (rg * NT + it if RG2 else it)) * 16 + l16 for it in range(NT)]
         qpos = [fx.min(fx.min(r_lane[it], ROWS - 1) // GQA, QL - 1) for it in range(NT)]
         # (a variant build, ``lv`` != 0: every row of a tile is a real row when ROWS is a multiple of 16, no liveness
@@ -1274,7 +1829,10 @@ def run_kattn(c, o_flag=None):
                                         + ((2 * step + g2) * 256 + l16 * 16) // 4
                                     )
                                     w = fx.Vector(fx.ptr_load(widx, result_type=V4I))
-                                    kb.append(up8([w[e] for e in range(4)]))
+                                    if const_expr(F8):
+                                        kb.append([w[e] for e in range(4)])  # (F8: the fp8 bytes as they are)
+                                    else:
+                                        kb.append(up8([w[e] for e in range(4)]))
                         if const_expr(KEARLY):
                             rocdl.s_wait_dscnt(0)  # chunk cc's K read: its slot takes chunk cc + 2's K
                             if cc + 2 <= b_last:
@@ -1285,12 +1843,21 @@ def run_kattn(c, o_flag=None):
                         )  # a chunk that may hold masked keys
                         sc = []  # [it][kt * 8 + e]
                         mx = []
+                        kb8 = []
+                        if const_expr(F8):
+                            kb8 = [
+                                fx.Vector.from_elements([fx.Int32(x_) for x_ in kb[kt * 2] + kb[kt * 2 + 1]], fx.Int32)
+                                for kt in range(KEY_TILES)
+                            ]
                         for it in range_constexpr(NT):
                             sts = []
                             for kt in range_constexpr(KEY_TILES):
                                 st = fx.Vector.filled(8, 0.0, fx.Float32)
-                                for step in range_constexpr(2):
-                                    st = wmma_bf16(kb[kt * 2 + step], qa[it][step], st)
+                                if const_expr(F8):
+                                    st = wmma_fp8(kb8[kt], qa8[it], st)
+                                else:
+                                    for step in range_constexpr(2):
+                                        st = wmma_bf16(kb[kt * 2 + step], qa[it][step], st)
                                 sts.append(st)
                             if const_expr(SFMA):
                                 raw = [fx.Float32(sts[j // 8][j % 8]) for j in range(NV)]  # unscaled
@@ -1354,7 +1921,11 @@ def run_kattn(c, o_flag=None):
                                 # the scaled row max (rounding is monotonic: max(s) c rounds to max(s c)); a row
                                 # with every key masked keeps NEG
                                 m_raw = pair_max(m8)
-                                mx.append((m_raw > fx.Float32(NO_MAX)).select(m_raw * qk_scale, fx.Float32(NEG)))
+                                mx.append(
+                                    (m_raw > fx.Float32(NO_MAX)).select(
+                                        m_raw * (c_row[it] if F8 else qk_scale), fx.Float32(NEG)
+                                    )
+                                )
                             else:
                                 mx.append(pair_max(m8))
                         # ---- the lazy rescale: when any row's chunk max exceeds its reference by TAU,
@@ -1363,17 +1934,17 @@ def run_kattn(c, o_flag=None):
                         if const_expr(SL):
                             # (the task's first and only chunk: the reference max is the chunk's when any row of
                             # the wave has a key (as the lazy step takes it then), and O / l are still zero)
-                            need = mx[0] > m_ref[0] + TAU
+                            need = mx[0] > m_ref[0] + TAU_
                             for it in range_constexpr(1, NT):
-                                need = need | (mx[it] > m_ref[it] + TAU)
+                                need = need | (mx[it] > m_ref[it] + TAU_)
                             move = ballot(need) != 0
                             for it in range_constexpr(NT):
                                 m_ref[it] = move.select(fx.max(m_ref[it], mx[it]), m_ref[it])
                             move = False  # (no rescale: a static branch)
                         else:
-                            need = mx[0] > m_ref[0] + TAU
+                            need = mx[0] > m_ref[0] + TAU_
                             for it in range_constexpr(1, NT):
-                                need = need | (mx[it] > m_ref[it] + TAU)
+                                need = need | (mx[it] > m_ref[it] + TAU_)
                             move = ballot(need) != 0
                         if move:  # (else every alpha is 1: nothing to rescale)
                             for it in range_constexpr(NT):
@@ -1401,7 +1972,10 @@ def run_kattn(c, o_flag=None):
                             m_g = (m_ref[it] > fx.Float32(NO_MAX)).select(
                                 m_ref[it], fx.Float32(0.0)
                             )
-                            if const_expr(SFMA):
+                            if const_expr(F8):
+                                b8 = fx.Float32(8.0) - m_g  # (P biased by 2^8: e4m3's normal range)
+                                ps = [hw_exp2(fmath.fma(sc[it][j], c_row[it], b8)) for j in range(NV)]
+                            elif const_expr(SFMA):
                                 ps = [hw_exp2(fmath.fma(sc[it][j], qk_scale, -m_g)) for j in range(NV)]
                             else:
                                 ps = [hw_exp2(sc[it][j] - m_g) for j in range(NV)]
@@ -1416,7 +1990,16 @@ def run_kattn(c, o_flag=None):
                             if const_expr(not TSUM):
                                 # (the vector after the row sum: the reference loop's IR order, so its ISA)
                                 pv_ = fx.Vector.from_elements(ps, fx.Float32)
-                            p_ops.append(pv_.to(fx.BFloat16))
+                            if const_expr(F8):
+                                # (F8) P as e4m3, keys 8 g2 + e of tile 0 then tile 1, zero-padded to 64 keys
+                                p_ops.append(
+                                    fx.Vector.from_elements(
+                                        [fp8_pack4_any(*ps[4 * i : 4 * i + 4]) for i in range(4)] + [fx.Int32(0)] * 4,
+                                        fx.Int32,
+                                    )
+                                )
+                            else:
+                                p_ops.append(pv_.to(fx.BFloat16))
                         # ---- PV: V^T operands by transposed LDS reads (dim tile dt: lane (g2, l16) gets
                         # dim 16 dt + l16 at keys 8 g2 .. + 7 of page 0 then of page 1)
                         if const_expr(KV5 and not SL and RING_WAIT != 0):
@@ -1470,10 +2053,18 @@ def run_kattn(c, o_flag=None):
                                         rocdl_raw.ds_load_tr8_b64(T.vec(2, T.i32), vp.llvm_ptr)
                                     )
                                     words += [w[0], w[1]]
-                                b_v.append(up8(words))
+                                if const_expr(F8):
+                                    b_v.append(
+                                        fx.Vector.from_elements(
+                                            [fx.Int32(x_) for x_ in words] + [fx.Int32(0)] * 4, fx.Int32
+                                        )
+                                    )
+                                else:
+                                    b_v.append(up8(words))
                         if const_expr(not D_NOPV):
+                            wpv = wmma_fp8 if F8 else wmma_bf16
                             accs = [
-                                [wmma_bf16(p_ops[it], b_v[dt], accs[it][dt]) for dt in range(4)]
+                                [wpv(p_ops[it], b_v[dt], accs[it][dt]) for dt in range(4)]
                                 for it in range(NT)
                             ]
 
@@ -1496,8 +2087,9 @@ def run_kattn(c, o_flag=None):
             wvalue(c, 1, iacc)
             wvalue(c, 2, t_l0)
             wvalue(c, 3, clock())
-        lds_barrier()  # every wave is done with the ring: the merge tree reuses the LDS
-        stamp(c, 12)  # every wave's chunk loop done
+        if const_expr(not CO):
+            lds_barrier()  # every wave is done with the ring: the merge tree reuses the LDS
+        stamp(c, 12)  # every wave's chunk loop done (CO: this wave's)
 
         # ---- the key splits merge in LDS in one round: every wave writes its
         # (m, l, O) rows (a (split, tile, row) record is COMB_ROW floats, O from
@@ -1506,47 +2098,67 @@ def run_kattn(c, o_flag=None):
         def comb_at(slot, it, row):
             return comb + ((slot * NTT + it) * 16 + row) * COMB_ROW
 
+        if const_expr(LA):  # (lv 1 << 30) the tree's lane-derived addresses from here on, not hoisted
+            lane_t = pin_add(lane, 0)
+            l16_t, g2_t = lane_t % 16, lane_t // 16
+        else:
+            lane_t, l16_t, g2_t = lane, l16, g2
         if const_expr(not D_NOCOMB):  # (diagnostic 4096: skipped)
-            for it in range_constexpr(NT):
-                l_row = pair_sum(l_lane[it])
-                if g2 == 0:
-                    base = comb_at(ks, rg * NT + it if RG2 else it, l16)
-                    fx.ptr_store(m_ref[it], base)
-                    fx.ptr_store(l_row, base + 1)
-                for e in range_constexpr(8):
-                    base = comb_at(ks, rg * NT + it if RG2 else it, 8 * g2 + e)
-                    for dt in range_constexpr(4):
-                        fx.ptr_store(
-                            fx.Float32(accs[it][dt][e]), base + (O_OFF + dt * 16 + l16)
-                        )
-            lds_barrier()
+            if const_expr(not D_NOFOLD):
+                for it in range_constexpr(NT):
+                    l_row = pair_sum(l_lane[it])
+                    if g2 == 0:
+                        base = comb_at(ks, rg * NT + it if RG2 else it, l16_t)
+                        fx.ptr_store(m_ref[it], base)
+                        fx.ptr_store(l_row, base + 1)
+                    for e in range_constexpr(8):
+                        base = comb_at(ks, rg * NT + it if RG2 else it, 8 * g2_t + e)
+                        for dt in range_constexpr(4):
+                            fx.ptr_store(
+                                fx.Float32(accs[it][dt][e]), base + (O_OFF + dt * 16 + l16_t)
+                            )
+                lds_barrier()
             RPW = NTT * 16 // WAVES  # rows a wave
             assert RPW >= 1 and WAVE % RPW == 0, (NTT, WAVES)
             LPR = WAVE // RPW  # lanes a row
             DPL = HEAD_DIM // LPR  # dims a lane
             VD = fx.Vector.make_type(DPL, fx.Float32)
             trow = (
-                wave if const_expr(RPW == 1) else (wave * RPW + lane // LPR)
+                wave if const_expr(RPW == 1) else (wave * RPW + lane_t // LPR)
             )  # the task row (0 .. NT 16)
             it_f = fx.Int32(0) if const_expr(NTT == 1) else (trow // 16)
             row_f = trow if const_expr(NTT == 1) else (trow % 16)
-            dd = (lane % LPR) * DPL
+            dd = (lane_t % LPR) * DPL
             m_f = fx.Float32(NEG)
             l_f = fx.Float32(0.0)
             o_f = fx.Vector.filled(DPL, 0.0, fx.Float32)
-            for src in range_constexpr(KS_N):
-                base = comb_at(src, it_f, row_f)
-                m2 = fx.ptr_load(base)
-                l2 = fx.ptr_load(base + 1)
-                v2 = fx.Vector(fx.ptr_load(base + (O_OFF + dd), result_type=VD))
-                mn = fx.max(m_f, m2)
-                mg = (mn > fx.Float32(NO_MAX)).select(mn, fx.Float32(0.0))
-                a1 = hw_exp2(m_f - mg)
-                a2 = hw_exp2(m2 - mg)
-                m_f, l_f, o_f = mn, l_f * a1 + l2 * a2, o_f * a1 + v2 * a2
+            if const_expr(D_NOFOLD):  # (diagnostic 1 << 26: the wave's own loop results, kept live)
+                nf_z = fx.Float32(0.0)
+                for nf_it in range_constexpr(NT):
+                    nf_z = nf_z + l_lane[nf_it] + m_ref[nf_it]
+                    for nf_dt in range_constexpr(4):
+                        for nf_e in range_constexpr(8):
+                            nf_z = nf_z + fx.Float32(accs[nf_it][nf_dt][nf_e])
+                m_f, l_f, o_f = nf_z, nf_z, fx.Vector.filled(DPL, 1.0, fx.Float32) * nf_z
+            else:
+                for src in range_constexpr(KS_N):
+                    base = comb_at(src, it_f, row_f)
+                    m2 = fx.ptr_load(base)
+                    l2 = fx.ptr_load(base + 1)
+                    v2 = fx.Vector(fx.ptr_load(base + (O_OFF + dd), result_type=VD))
+                    mn = fx.max(m_f, m2)
+                    mg = (mn > fx.Float32(NO_MAX)).select(mn, fx.Float32(0.0))
+                    a1 = hw_exp2(m_f - mg)
+                    a2 = hw_exp2(m2 - mg)
+                    m_f, l_f, o_f = mn, l_f * a1 + l2 * a2, o_f * a1 + v2 * a2
             # ---- the task's partial rows: 4 x [16 rows][16 dims] O chunks + (m, l) at BLK_ML
             row = rt0 * 16 + trow
-            if const_expr(TGP):
+            if const_expr(D_NOSTORE):  # (diagnostic 1 << 27: the folded row kept live in LDS, no stores)
+                ns_z = m_f + l_f
+                for ns_q in range_constexpr(DPL):
+                    ns_z = ns_z + fx.Float32(o_f[ns_q])
+                fx.ptr_store(ns_z, comb + tid)
+            elif const_expr(TGP):
                 if row < ROWS:
                     blk_t = part_blk_t(r, h, p, rt0 + it_f)
                     if lane % LPR == 0:
@@ -1635,6 +2247,8 @@ def run_kattn(c, o_flag=None):
     for rr in range_constexpr(1, R):
         starts.append(starts[-1] + counts[rr - 1])
     total = starts[-1] + counts[-1]
+    if const_expr(PRE_IN):
+        stamp(c, 25)  # (PRE trace builds) the plan done
     for job in range(bid, total, BLOCKS):
         r = fx.Int32(0)
         for rr in range_constexpr(1, R):
@@ -1674,6 +2288,8 @@ def run_kattn(c, o_flag=None):
             p = in_full.select(g * 8 + w % 8, full + jt % tail)
             rt0 = in_full.select(w // 8, jt // tail) * NTT
         attn_task(r, h, rt0, p, job)
+    if const_expr((PRE and not PRE_LATE) or PI):
+        wait_lds_dma(0)  # (PRE) a staged copy no task took is in before the merge reuses the LDS
     stamp(c, 1)  # the attention tasks done
 
     # ============================================ single-level merge jobs

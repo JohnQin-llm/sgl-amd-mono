@@ -901,22 +901,25 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
             stage_gemv(c, q // K_PARTS, q % K_PARTS)
     stamp(c, 2)  # the GEMV task(s) done
     dev_store = done_flag is not None
-    if (bid >= HT0) & (bid < HT0 + HEAD_TASKS):
-        stage_head(c, bid - HT0, dev_store=dev_store)
-        if const_expr(dev_store):
-            release_stores()
-            lds_barrier()
-            if c["tid"] == 0:
-                c["put"](done_flag, (bid - HT0) * FLAG_STRIDE, fx.Int32(1))
-    if (bid >= GT0) & (bid < GT0 + GATE_TASKS):
-        stage_gate(c, bid - GT0, dev_store=dev_store)
-        if const_expr(dev_store):
-            release_stores()
-            lds_barrier()
-            if c["tid"] == 0:
-                c["put"](
-                    done_flag, (HEAD_TASKS + (bid - GT0)) * FLAG_STRIDE, fx.Int32(1)
-                )
+    # (attention lv bit 24, a timing-only diagnostic: the next attention builds its q rows from the partials) no
+    # head / gate tasks
+    if const_expr(not c.get("no_heads", False)):
+        if (bid >= HT0) & (bid < HT0 + HEAD_TASKS):
+            stage_head(c, bid - HT0, dev_store=dev_store)
+            if const_expr(dev_store):
+                release_stores()
+                lds_barrier()
+                if c["tid"] == 0:
+                    c["put"](done_flag, (bid - HT0) * FLAG_STRIDE, fx.Int32(1))
+        if (bid >= GT0) & (bid < GT0 + GATE_TASKS):
+            stage_gate(c, bid - GT0, dev_store=dev_store)
+            if const_expr(dev_store):
+                release_stores()
+                lds_barrier()
+                if c["tid"] == 0:
+                    c["put"](
+                        done_flag, (HEAD_TASKS + (bid - GT0)) * FLAG_STRIDE, fx.Int32(1)
+                    )
     stamp(c, 3)  # the head / gate task done (end)
 
 

@@ -143,6 +143,9 @@ def attn_rows(q_len: int) -> int:
 ATTN_PLAN_WORDS = 2 * (
     1 + MAX_TOKENS
 )  # both layer kinds' plans (attention.PLAN_WORDS each)
+# (K-attn lv bit 22, PRE) a CTA's staged prologue block: its waves' page-id registers (2 words a lane, 1024), then
+# the task header (attention.PRE_HDR words); 1088 keeps each block 256 B aligned
+ATTN_PRE_WORDS = 1088
 
 
 def kattn_scratch_layout(tokens: int, q_len: int) -> dict:
@@ -166,6 +169,10 @@ def kattn_scratch_layout(tokens: int, q_len: int) -> dict:
             # the step's attention plan (``attention.PLAN_WORDS`` int32 words a layer kind; last: the regions
             # before it keep their offsets)
             ("attn_plan", ATTN_PLAN_WORDS // 2),
+            # (lv bit 22, PRE) every CTA's staged prologue block (``attention.run_kattn``); (lv bit 29, PI) the plan
+            # launch's blocks of both layer kinds (``attention.run_attn_plan_pi``: kind 0 full, kind 1 sliding);
+            # last: the regions before it keep their offsets
+            ("attn_pre", 2 * BLOCKS * ATTN_PRE_WORDS // 2),
         ],
         align=256,
     )
