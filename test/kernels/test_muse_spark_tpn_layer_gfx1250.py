@@ -66,6 +66,11 @@ KINDS = os.environ.get("MUSE_KINDS", "")
 # MUSE_PLAN=0 (the loop form): the loop form's builds without plan_in (the runner's SGLANG_AMD_MONO_ATTN_PLAN=0: the
 # attention plans its partitions itself), no plan launch
 PLAN_IN = os.environ.get("MUSE_PLAN", "1") == "1"
+# MUSE_SLOOP=1 (the loop form, with MUSE_KINDS): also the "sloop" chain, the runner's LOOP_SPLIT order: each run of
+# >= 2 sliding layers one loop launch on the split sliding build's attention (LayerLoopBuild.kind "sliding"), every
+# other layer a split merged launch; the chain test compares it with the general merged chain bit for bit, the bench
+# times it against the split merged chain (A B B A)
+SLOOP = os.environ.get("MUSE_SLOOP", "0") == "1"
 
 
 def lkind(li):
@@ -75,6 +80,23 @@ def lkind(li):
     if KINDS == "model":
         return "full" if (LAYER0 + li) % 4 == 1 else "sliding"
     return "full" if KINDS[li % len(KINDS)] == "f" else "sliding"
+
+
+def sloop_segs():
+    """(the runner's LOOP_SPLIT order) [(a, b, loop)]: a run of >= 2 sliding chain layers [a, b) as one sliding loop
+    launch, every other layer [a, a + 1) a split merged launch."""
+    segs, li = [], 0
+    while li < LAYERS:
+        j = li
+        while j < LAYERS and lkind(j) == "sliding":
+            j += 1
+        if j - li >= 2:
+            segs.append((li, j, True))
+            li = j
+        else:
+            segs.append((li, li + 1, False))
+            li += 1
+    return segs
 
 
 def lwin(li):
@@ -300,6 +322,12 @@ def _kernels(S, ql, pshard, form="layer"):
                                trace=TRACE, **SO, **SO_L)  # fmt: skip
             ),
             **({
+                "loop_s": build_layer_loop(  # the sliding loop (the runner's LOOP_SPLIT segments)
+                    LayerLoopBuild(tokens=S, q_len=ql, npes=NP, pshard=pshard, ug_dyn=UG_DYN, plan_in=PLAN_IN,
+                                   trace=TRACE, kind="sliding", **SO, **SO_L)  # fmt: skip
+                ),
+            } if KINDS and SLOOP else {}),
+            **({
                 f"layer_{k[0]}": build_layer(  # the served split builds (runner._kind at 8 rows a request)
                     LayerBuild(tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN,
                                plan_in=PLAN_IN, kind=k, **SO, **SO_L)  # fmt: skip
@@ -436,13 +464,14 @@ def _loop(K, C, epoch, stream, pshard):
     _loop_seg(K, C, epoch, stream, pshard, 0, LAYERS, k1=True)
 
 
-def _loop_seg(K, C, epoch, stream, pshard, a, b, k1=True):
+def _loop_seg(K, C, epoch, stream, pshard, a, b, k1=True, build="loop"):
     """One loop launch over chain layers [a, b) (the runner's ``run_loop``): K1 of layer a first unless the
-    previous merged launch ran it (``k1=False``); the launch ends with layer b's K1."""
+    previous merged launch ran it (``k1=False``); the launch ends with layer b's K1. ``build``: "loop" (general)
+    or "loop_s" (sliding)."""
     desc = _desc(C, pshard)
     if k1:
         _k1(K, C, C.x0, C.layers[a], epoch, LAYER0 + a, stream)
-    K["loop"](
+    K[build](
         epoch.data_ptr(), desc.data_ptr(), C.q.data_ptr(), C.o.data_ptr(), C.g.data_ptr(), C.prefix.data_ptr(),
         C.scratch_a.data_ptr(), C.scratch_k1.data_ptr(), C.table.data_ptr(), C.table.data_ptr(), C.peers.local,
         C.peers.addresses.data_ptr(), C.res.data_ptr(), C.ids.data_ptr(), C.scores.data_ptr(), C.xin.data_ptr(),
@@ -464,6 +493,17 @@ def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
                 _moe(K, C, li, epoch, stream, pshard)
         elif form == "loop":
             _loop(K, C, epoch, stream, pshard)
+        elif form == "sloop":
+            # the runner's LOOP_SPLIT order: K1 of layer 0, then the sliding runs as loop launches and every other
+            # layer split merged (each launch ends with the next layer's K1)
+            if PLAN_IN:
+                _plan(K, C, stream)
+            _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+            for a, b, lp in sloop_segs():
+                if lp:
+                    _loop_seg(K, C, epoch, stream, pshard, a, b, k1=False, build="loop_s")
+                else:
+                    _merged(K, C, a, epoch, stream, pshard, split=True)
         elif form == "mixed":
             # the runner's DFlash-verify order (LOOP_VERIFY): split merged launches for the first and last two
             # layers, one general loop launch between (merged -> loop -> merged hand-offs through K1 and state)
@@ -579,6 +619,10 @@ def _bench(K, C, epoch, form, pshard, reps=40):
         variants["loop"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="loop")
         if KINDS:
             variants["split"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="split")
+        if KINDS and SLOOP:  # A B B A against the served split chain
+            variants["sloop"] = lambda s: _chain(K, C, epoch, s, True, pshard, form="sloop")
+            variants["sloop2"] = variants["sloop"]
+            variants["split2"] = variants["split"]
     else:
         variants["layer"] = lambda s: _chain(K, C, epoch, s, True, pshard)
     out = {}
@@ -747,7 +791,8 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
         elif which == "chain" and form == "loop":
             outs = {}
             # with MUSE_KINDS (LAYERS >= 5): also the split merged chain and the mixed one (merged -> loop -> merged)
-            forms = ("loopref", "loop") + (("split", "mixed") if KINDS and LAYERS >= 5 else ())
+            forms = ("loopref", "loop") + (("split", "mixed") if KINDS and LAYERS >= 5 else ()) + (
+                ("sloop",) if KINDS and SLOOP else ())  # fmt: skip
             for f in forms:
                 for _ in range(2):  # the second step's tags differ from the first's
                     torch.cuda.synchronize()

@@ -131,6 +131,11 @@ USE_LOOP = os.environ.get("SGLANG_AMD_MONO_MUSE_LOOP", "1") == "1"
 # for its layers, not the split sliding / full ones): spec.py ends each segment at a DFlash aux-capture layer (the
 # stream is copied to aux after it); the layers outside a segment of >= 2 stay merged launches
 LOOP_VERIFY = os.environ.get("SGLANG_AMD_MONO_MUSE_LOOP_VERIFY", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_LOOP_SPLIT=1 (opt-in, default 0): DFLASH verify's runs of sliding layers (q_len 8, at most 7
+# requests: the split builds) as one loop launch each on the split sliding build's attention
+# (``LayerLoopBuild.kind`` "sliding"); the full layers stay merged launches. With LOOP_VERIFY=1 too, the steps of
+# more than 7 requests take the general loop as LOOP_VERIFY alone does
+LOOP_SPLIT = os.environ.get("SGLANG_AMD_MONO_MUSE_LOOP_SPLIT", "0") == "1"
 # SGLANG_AMD_MONO_MUSE_AUX_FOLD=1 (opt-in, default 0): DFLASH verify's merged launches store the aux capture in their
 # FFN boundary (``LayerBuild.aux_ld``, ``ffn.store_aux``: the bits of the copy) instead of a copy after the launch;
 # a capture layer's merged verify launch takes the aux build (``set_aux``), the slot address in its ``arg_pad``; the
@@ -346,7 +351,9 @@ class MuseMonoRunner:
         self.cover = COVER
         self.use_layer = USE_LAYER and COVER == "layer" and USE_KERNELS
         self.use_loop = USE_LOOP and self.use_layer
-        self.loop_verify = LOOP_VERIFY and self.use_loop
+        # (spec.py takes the loop path in verify when this is set; ``_loop_kind`` picks the layers and the build)
+        self.loop_verify = (LOOP_VERIFY or LOOP_SPLIT) and self.use_loop
+        self.loop_split = LOOP_SPLIT and self.use_loop
         self.aux_ld = 0  # (AUX_FOLD) the verify launches' aux row stride, bf16 elements (``set_aux``); 0: copies
         # the layers that take the kernels; the others run SGLang's decoder layer (``launch``)
         self.covered = _layer_set(LAYERS, len(self.views))
@@ -630,8 +637,8 @@ class MuseMonoRunner:
             )
         return self._layer[key]
 
-    def layer_loop_kernel(self, rows: int, q_len: int):
-        key = (rows, q_len, self.kv_rows, self.swa_rows)
+    def layer_loop_kernel(self, rows: int, q_len: int, kind: str = ""):
+        key = (rows, q_len, self.kv_rows, self.swa_rows, kind)
         if key not in self._layer_loop:
             from sgl_amd_mono.muse_spark.gfx1250.layer import (
                 LayerLoopBuild,
@@ -661,21 +668,38 @@ class MuseMonoRunner:
                     **k2_router_opts(rows),
                     **merged_handoff_opts(),
                     bfree=K2_BFREE and self._pshard(rows),
+                    **({"kind": kind} if kind else {}),
                 )
             )
         return self._layer_loop[key]
 
+    def _loop_kind(self, i: int, rows: int, q_len: int):
+        """The loop build layer ``i`` would run in (``LayerLoopBuild.kind``), None: no loop at this shape. LOOP_SPLIT:
+        the sliding layers of a split-build step take the sliding loop and its full layers none (a segment is a run
+        of sliding layers); the wider steps take the general loop under LOOP_VERIFY only. Else LOOP_VERIFY's (and
+        q_len 1's) general loop for every layer."""
+        if q_len == 1:
+            return ""
+        if not (q_len == 8 and self.loop_verify):
+            return None
+        kind = self._kind(i, rows, q_len)
+        if not self.loop_split:
+            return ""
+        if kind == "sliding":
+            return "sliding"
+        return "" if kind == "" and LOOP_VERIFY else None
+
     def can_loop_layer(self, i: int, rows: int, q_len: int) -> bool:
-        """Whether layer ``i`` can participate in a persistent multi-layer loop launch."""
+        """Whether layer ``i`` can participate in a persistent multi-layer loop launch (a segment's layers share
+        one ``_loop_kind``: a step's layers are all "" or all split, the full ones outside every loop)."""
         return (
             self.use_loop
             and self.use_kernels
-            and (q_len == 1 or (self.loop_verify and q_len == 8))
+            and self._loop_kind(i, rows, q_len) is not None
             and i < len(self.modules) - 1
             and self.views[i].kind == "mxfp4"
             and self.merged(i, rows, q_len)
             and self._next_k1(i)
-            and (self._kind(i, rows, q_len) == "" or (self.loop_verify and q_len == 8))
         )
 
     def _pf_note(self, i: int, rows: int, kernel) -> None:
@@ -899,15 +923,15 @@ class MuseMonoRunner:
                     compile_only(
                         self.layer_kernel(rows, q_len, next_k1, kind, bf16_exp=bf16_exp)
                     )
-                if (
-                    self.use_loop
-                    and (q_len == 1 or (self.loop_verify and q_len == 8))
-                    and any(
-                        self.can_loop_layer(i, rows, q_len)
-                        for i in range(len(self.views))
-                    )
-                ):
-                    compile_only(self.layer_loop_kernel(rows, q_len))
+                if self.use_loop:
+                    for kind in sorted(
+                        {
+                            self._loop_kind(i, rows, q_len)
+                            for i in range(len(self.views))
+                            if self.can_loop_layer(i, rows, q_len)
+                        }
+                    ):
+                        compile_only(self.layer_loop_kernel(rows, q_len, kind))
         if not (self.use_layer and rows % q_len == 0):
             compile_only(self.k2_kernel(rows))
             compile_only(self.k3_kernel(rows))
@@ -1594,7 +1618,10 @@ class MuseMonoRunner:
             self._desc_table_pshard if self._pshard(rows) else self._desc_table_full
         )
         local_start = int(self.modules[start].mlp.local_expert_start)
-        kern = self.layer_loop_kernel(rows, q_len)
+        kind = self._loop_kind(start, rows, q_len)
+        if kind is None or any(self._loop_kind(k, rows, q_len) != kind for k in range(start, end)):
+            raise RuntimeError(f"Muse Spark launch_loop: layers [{start}, {end}) span loop builds")
+        kern = self.layer_loop_kernel(rows, q_len, kind)
         self._go(
             kern,
             _ptr(self.epoch), _ptr(desc_table), _ptr(self.q), _ptr(self.o), _ptr(self.g),

@@ -1147,6 +1147,10 @@ class LayerLoopBuild(msgspec.Struct, frozen=True):
     msplit: int = 1
     og_skew: bool = False  # the og rows' LDS token pitch skewed by 16 B (K2Build.og_skew)
     bfree: bool = False  # (pshard) the boundary CTAs without a router / pooler job (K2Build.bfree)
+    # "sliding" (q_len 8, at most 7 requests: the shapes of the runner's split builds): every layer of the launch is
+    # a sliding one and runs the split sliding build's attention (KAttnBuild.kind "sliding": the runner's
+    # sliding-only segments, SGLANG_AMD_MONO_MUSE_LOOP_SPLIT); "": the general build's attention for any layer
+    kind: str = ""
     tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
     k3_wave: int = K3_WAVE  # SGLANG_AMD_MONO_K3_WAVE (K3's item form: 2 served): read at import, so in the key
     peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
@@ -1210,8 +1214,11 @@ def build_layer_loop(key: LayerLoopBuild):
         **({"ms": key.msplit} if key.msplit != 1 else {}),
         **({"sk": 1} if key.og_skew else {}),
         **({"bfr": 1} if key.bfree else {}),
+        **({"k": key.kind} if key.kind else {}),
     )
     keyed = key_tuple(key, SOURCES)
+    assert key.kind in ("", "sliding") and (not key.kind or (QL == 8 and S // QL <= 7)), (
+        "kind: the split sliding build's shapes only", key)  # fmt: skip
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
     defer = key.defer_k1
     k1_key = K1Build(
@@ -1230,7 +1237,7 @@ def build_layer_loop(key: LayerLoopBuild):
         fault_site=fault_site,
         fault_after=fault_after,
         trace=tr,
-        kind="",
+        kind=key.kind,
         kv_rows=key.kv_rows,
         swa_rows=key.swa_rows,
         kv5d=key.kv5d,
