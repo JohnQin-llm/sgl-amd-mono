@@ -58,8 +58,9 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     release_stores,
     step_tag,
 )
-from sgl_amd_mono.muse_spark.gfx1250.layer import NEXTL, k1_ogs_task_rearm, k1_xs_rearm
+from sgl_amd_mono.muse_spark.gfx1250.layer import NEXTL, NEXTL_QP, k1_ogs_task_rearm, k1_xs_rearm
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
+    kvp_word,
     ATTNX_OGS,
     ELEMS,
     GATE_TASKS,
@@ -94,6 +95,8 @@ class K1TBuild(msgspec.Struct, frozen=True):
     nextl: bool = bool(NEXTL)  # (NEXTL F-d) device-scope outputs, the stream on the task CTAs, k1_done flags
     xsn: bool = K1_XSN  # (NEXTL BND-XS) the step-start re-arm of the sentinel x copy (layer.k1_xs_rearm)
     axo: bool = ATTNX_OGS  # (ATTNX_OGS) the first layer's og sentinel parity re-armed (layer.k1_ogs_task_rearm)
+    qp: int = NEXTL_QP & 1  # (NEXTL QP bit 1) the q rows also as tagged pairs (``k1_qp``), as a standalone K1's
+    kvp: int = (NEXTL_QP >> 2) & 1  # (NEXTL KVP) the new tokens' fp8 K / V words also as tagged pairs (``k1_kvp``)
 
 
 def k1t_takes_k1_state() -> bool:
@@ -144,6 +147,10 @@ def _head_task(c, h):
     col = is_q.select(h * HEAD_DIM, kv_head * HEAD_DIM) + d0
     KV_ROWS, SWA_ROWS, KV5 = c["kv_rows"], c["swa_rows"], c["kv5d"]
     DEV = c.get("dev", False)  # (NEXTL F-d) device-scope stores, as stage_head's dev_store
+    QPON = c.get("qp_on", False)  # (NEXTL QP bit 1) the q rows also as tagged pairs
+    KVPON = c.get("kvp_on", False)  # (NEXTL KVP) the new tokens' fp8 K / V words also as tagged pairs
+    kvp_reg = c.get("kvp") if KVPON else None
+    kvp_put = c.get("put_words") if KVPON else None
     cmk = {"cache_modifier": CM_DEV} if DEV else {}
     gstore = gstore_dev if DEV else gstore_raw
     for p in range_constexpr(token_passes(S)):
@@ -201,6 +208,10 @@ def _head_task(c, h):
             vec = fx.Vector.from_elements(out, fx.Float32).to(fx.BFloat16)
             if is_q:
                 bo.buffer_store(vec, rsrc(a["q_out"]), tk * Q_K + h * HEAD_DIM + d0, **cmk)
+                if const_expr(QPON):
+                    # (NEXTL QP bit 1) the same 4 bf16 as 2 tagged pairs (pre_attn.stage_head's form)
+                    qw = vec.bitcast(fx.Int32)
+                    c["put_words"](c["qp"], (tk * Q_K + h * HEAD_DIM + d0) // 2, [qw[0], qw[1]])
             else:
                 if is_k:
                     bo.buffer_store(vec, rsrc(a["k_out"]), tk * KV_K + kv_head * HEAD_DIM + d0)
@@ -223,6 +234,24 @@ def _head_task(c, h):
                                     vec[j],
                                     2,
                                 )
+                elif const_expr(KVPON):
+                    # (NEXTL KVP) the kvpk word as a tagged pair whatever the slot, then the cache append as below
+                    kvpk = fp8_pack4(clamp_fp8(out[0]), clamp_fp8(out[1]), clamp_fp8(out[2]), clamp_fp8(out[3]))
+                    kvp_put(kvp_reg, kvp_word(kv_head, is_k.select(fx.Int32(0), fx.Int32(1)), tk, d0), [kvpk])
+                    if slot >= 0:
+                        idx = (slot * LOCAL_KV_HEADS + kv_head) * (HEAD_DIM // 4) + d0 // 4
+                        idx_swa = idx
+                        if const_expr(SWA_ROWS > 0):
+                            idx_swa = (kv_head * SWA_ROWS + slot) * (HEAD_DIM // 4) + d0 // 4
+                        idx_full = idx
+                        if const_expr(KV_ROWS > 0):
+                            idx_full = (kv_head * KV_ROWS + slot) * (HEAD_DIM // 4) + d0 // 4
+                        if const_expr(KV_ROWS > 0 or SWA_ROWS > 0):
+                            idx = (use_swa != 0).select(idx_swa, idx_full)
+                        if is_k:
+                            bo.buffer_store(kvpk, rsrc(a["k_cache"]), idx, **cmk)
+                        else:
+                            bo.buffer_store(kvpk, rsrc(a["v_cache"]), idx, **cmk)
                 elif slot >= 0:
                     packed = fp8_pack4(clamp_fp8(out[0]), clamp_fp8(out[1]), clamp_fp8(out[2]), clamp_fp8(out[3]))
                     idx = (slot * LOCAL_KV_HEADS + kv_head) * (HEAD_DIM // 4) + d0 // 4
@@ -327,6 +356,8 @@ def build_k1t(key: K1TBuild):
         **({"nx": 1} if key.nextl else {}),
         **({"xs": 1} if key.xsn else {}),
         **({"axo": 1} if key.axo else {}),
+        **({"qp": 1} if key.qp else {}),
+        **({"kvp": 1} if key.kvp else {}),
     )
     keyed = key_tuple(key, SOURCES)
     ntask = HEAD_TASKS + GATE_TASKS
@@ -354,6 +385,14 @@ def build_k1t(key: K1TBuild):
             c["put"] = mb.put
             c["done"] = sreg(scratch, layout["k1_done"][0], "k1_done")
             c["dev"] = key.nextl
+            if const_expr(key.qp):
+                c["put_words"] = mb.put_words  # (NEXTL QP bit 1) layer 0's q rows as tagged pairs too
+                c["qp"] = sreg(scratch, layout["k1_qp"][0], "k1_qp")
+                c["qp_on"] = True
+            if const_expr(key.kvp):
+                c["put_words"] = mb.put_words  # (NEXTL KVP) layer 0's new K / V words as tagged pairs too
+                c["kvp"] = sreg(scratch, layout["k1_kvp"][0], "k1_kvp")
+                c["kvp_on"] = True
             if const_expr(key.xsn):
                 k1_xs_rearm(c, scratch, layout, layer, tokens)
             if const_expr(key.axo):

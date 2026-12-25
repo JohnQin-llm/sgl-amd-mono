@@ -19,6 +19,8 @@ Everything else (the split-KV tasks, the one-task-a-CTA partition sizing, the
 lazy rescale, the transposed V reads, the two-level merge) is K-attn's.
 """
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -441,7 +443,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
             fx.ptr_store(
                 qv.bitcast(fx.BFloat16), qs + ((i_t * 16 + q_row) * Q_PITCH + d0)
             )
-        gpu.barrier()
+        hand_barrier()
 
         # each tile's B operands of this lane: row l16, dims 32 step + 16 g2 .. + 15 (the
         # K operand takes the same dims)
@@ -519,7 +521,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
             b_lo = c_lo + b * IDS_CHUNKS
             b_hi = fx.min(b_lo + IDS_CHUNKS, c_hi)
             b_last = b_hi - 1
-            gpu.barrier()  # the previous block's ids are consumed
+            hand_barrier()  # the previous block's ids are consumed
             if tid < IDS_CHUNKS * PPC:
                 if (b == 0) & use_pre:
                     fx.ptr_store(
@@ -531,7 +533,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                     cc_i = fx.min(b_lo + idx // PPC, c_last)
                     slot0 = fx.Int32(bo.buffer_load(r_pt, rpi * table_stride + (cc_i * PPC + idx % PPC) * 16, vec_width=1, dtype=T.i32))  # fmt: skip
                     fx.ptr_store(slot0 // 16, ids + idx)
-            gpu.barrier()
+            hand_barrier()
             stamp(c, 17)  # (trace) the block's page ids staged
             # this wave's chunks of the block [w_lo, w_last]: the block's first chunk only
             # if the wave holds a key of it in the window, the last only if one before the
@@ -684,7 +686,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                     stamp(c, 4)  # the first chunk done
             wait_lds_dma(0)  # every copy landed before the LDS is reused
         stamp(c, 5)  # the chunk loop done
-        gpu.barrier()  # every wave is done with the ring: the merge tree reuses the LDS
+        hand_barrier()  # every wave is done with the ring: the merge tree reuses the LDS
 
         # ---- the key splits merge in LDS in two rounds: a round's waves write their
         # (m, l, O) rows (a (split, tile, row) record is COMB_ROW floats, O from
@@ -720,7 +722,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                                 fx.Float32(accs[it][dt][e]),
                                 base + (O_OFF + dt * 16 + l16),
                             )
-            gpu.barrier()
+            hand_barrier()
             for src in range_constexpr(WAVES // 2):
                 base = comb_at(src, it_f, row_f)
                 m2 = fx.ptr_load(base)
@@ -731,7 +733,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                 a1 = hw_exp2(m_f - mg)
                 a2 = hw_exp2(m2 - mg)
                 m_f, l_f, o_f = mn, l_f * a1 + l2 * a2, o_f * a1 + v2 * a2
-            gpu.barrier()  # the tree is rewritten by the next round / the next task
+            hand_barrier()  # the tree is rewritten by the next round / the next task
         stamp(c, 18)  # (trace) the key splits merged
         # ---- the task's partial rows: plain fp32 words, then the flag
         row = rt0 * 16 + trow
@@ -816,7 +818,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
         if tb < total:
             if tid < IDS_CHUNKS * PPC:
                 fx.ptr_store(pre_id // 16, ids + tid)
-            gpu.barrier()
+            hand_barrier()
             if e0:
                 issue_pages_h(hq0, c_lo0, 0, c_lo0, 0)
             if e1:
@@ -1173,6 +1175,21 @@ from sgl_amd_mono.muse_spark.gfx1250.device import step_tag  # noqa: E402
 from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import DEV_GAP, PEER_GAP  # noqa: E402
 
 BRIDGE = compat.install()
+
+# SGLANG_AMD_MONO_MUSE_DRH_BAR: see draft_mlp.DRH_BAR (read here too: draft_attn imports nothing from draft_mlp).
+DRH_BAR = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_BAR", "0"))
+
+
+def hand_barrier():
+    """An LDS hand-off barrier: s_wait_dscnt 0 + s_barrier with ``DRH_BAR`` (draft_mlp.lds_barrier), else
+    ``gpu.barrier`` (the served form)."""
+    if DRH_BAR:
+        rocdl.s_wait_dscnt(0)
+        rocdl.s_barrier_signal(-1)
+        rocdl.s_barrier_wait(-1)
+    else:
+        gpu.barrier()
+
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
 

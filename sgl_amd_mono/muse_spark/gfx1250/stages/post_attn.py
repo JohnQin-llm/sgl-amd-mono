@@ -84,6 +84,8 @@ from sgl_amd_mono.common.plan import (
 )
 from sgl_amd_mono.common.sync import preg, shift
 from sgl_amd_mono.muse_spark.gfx1250.config import (
+    LAYERS,
+    LAYER_SLOTS,
     EXPERTS,
     HEAD_DIM,
     HIDDEN,
@@ -103,6 +105,10 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
 )
 from sgl_amd_mono.muse_spark.gfx1250.die import og_copy
 from sgl_amd_mono.muse_spark.gfx1250.device import (
+    ATTNX_OROT,
+    OROT_T,
+    ATTN_COLS,
+    ATTNX_OSR,
     ATTN_CM,
     CRFIX_OGR,
     ATTN_SLOTS,
@@ -228,6 +234,50 @@ def relfirst(tokens: int, npes: int) -> bool:
 # rank's next push to the word comes after its next attention, which waits (through the xn task, K3 and the x of
 # the step) for that ss put, so a word is pushed again only after its re-arm. Bitwise: the same bf16 values.
 O_SENT = os.environ.get("SGLANG_AMD_MONO_MUSE_O_SENT", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_ATTNX_OSR=1 (ATTNX; opt-in, default 0; read at import, in LayerBuild's key and the symbol as
+# osr): the o all-reduce's one-stage push as sentinel words (``put_sent_bf``: a bf16 pair a 4 B word, no tag word; a
+# payload word equal to SENT goes out as SENT_NAN, ``sync.sent_word``: a NaN pair stays a NaN pair), half the bytes
+# of the tagged pairs, in two layer-parity copies of ``attn``: copy (layer & 1) at word offset (layer & 1) osr_words
+# (the region's pair count: two copies of 4 B words fill its bytes). The boundary thread polls its words without
+# re-arming them and re-arms them after its ss put (``stage_a_part``), so the re-arm is off the o -> x path; its
+# stream update's release (``stage_a_part_res``, before the res flag) covers the re-arm stores. The next push to a
+# word is layer + 2's, which every rank sends after its own layer + 1 attention, which waits (res flag -> K3 -> the
+# next K1's x -> k1_done, or the launch boundary) for that release: a word is pushed again only after its re-arm.
+# Consecutive launches use the other copy, also across a step (LAYERS is even: layer LAYERS - 1, then layer 0) and
+# across a harness pass (a pass ends with a synchronize). Bitwise: the same bf16 values, summed in rank order.
+OSR = ATTNX_OSR  # (device.ATTNX_OSR)
+assert not (OSR and O_SENT), "ATTNX_OSR is its own sentinel form: not with O_SENT (tep8_word defaults O_SENT to 1)"
+# SGLANG_AMD_MONO_MUSE_ATTNX_OROT (device.ATTNX_OROT; in LayerBuild's key): an 8-row merged launch's one-stage
+# CTA-major o round as sentinel words (``put_sent_bf``: a bf16 pair a 4 B word, no tag word; SENT_NAN for a payload
+# equal to SENT) in slot (step % 3, layer) of ``attn_rot_s`` ([source][o CTA][token < OROT_T][slot][16 columns], the
+# ``attn`` CTA-major order at OROT_T tokens). The boundary polls its words and never re-arms them. Each merged launch
+# (every width, OROT on) re-arms its layer's slot of the next step (``layer.orot_rearm``) with no release: the slot's
+# readers were step - 2's (two steps ago), its writers are step + 1's (every rank's next step starts after this step's
+# last launch, the logits gather between). Bitwise: the same bf16 values, summed in rank order.
+assert not (ATTNX_OROT and (OSR or O_SENT)), "ATTNX_OROT: its own sentinel form (not with OSR / O_SENT)"
+
+
+assert LAYER_SLOTS & (LAYER_SLOTS - 1) == 0, LAYER_SLOTS
+
+
+def orot_slot_words(npes: int) -> int:
+    """(ATTNX_OROT) the words of one (step % 3, layer) slot of ``attn_rot_s``."""
+    return npes * OROT_T * ATTN_COLS // 2
+
+
+def orot_at(src, tok, col, oc=BLOCKS):
+    """(ATTNX_OROT) the element (a word holds two) of (source ``src``, token ``tok``, column ``col``) in a slot:
+    ``attn_at``'s CTA-major order with OROT_T tokens."""
+    task = col // ROWS
+    return ((src * BLOCKS + task % oc) * OROT_T + tok) * (O_PER_CTA * ROWS) + (task // oc) * ROWS + col % ROWS
+
+
+def orot_slot(tag, layer, npes: int, nxt: int = 0):
+    """(ATTNX_OROT) the word offset of slot ((step + nxt) % 3, layer); the step from the launch's mailbox tag
+    (``device.step_tag``: step LAYER_SLOTS + layer + 1)."""
+    lay = fx.Int32(layer)
+    step = (fx.Int32(tag) - lay - 1) >> (LAYER_SLOTS.bit_length() - 1)  # (LAYER_SLOTS a power of 2)
+    return (((step + nxt) % 3) * LAYERS + lay) * orot_slot_words(npes)
 # SGLANG_AMD_MONO_MUSE_O_SELF=1 (opt-in, default 0; read at import, not in a key: a cache dir an arm; the CTA-major
 # one-stage form only): the o all-reduce's own-rank partial through this GPU's L2 instead of its own (uncached) peer
 # buffer. An o CTA's wave group whose destination is its own rank stores the rows as tagged pairs to the
@@ -238,6 +288,7 @@ O_SENT = os.environ.get("SGLANG_AMD_MONO_MUSE_O_SENT", "0") == "1"
 # next store comes after its reader's poll, as with ``attn``.
 O_SELF = os.environ.get("SGLANG_AMD_MONO_MUSE_O_SELF", "0") == "1"
 assert not O_SELF or (not O_SENT and ATTN_CM and not (FANOUT & {"split", "msk"})), "O_SELF: tagged CTA-major, no split / msk"
+assert not (ATTNX_OROT and O_SELF), "ATTNX_OROT: not with O_SELF"
 # SGLANG_AMD_MONO_MUSE_K2_MASKW=1 (opt-in, default 0; read at import, not in a key: a cache dir an arm; for K3's
 # mask-first plan, KS2 S3): the route task (``stage_route``, a merged launch's) puts, first after its top-8, token
 # t's picks among this rank's LOCAL_EXPERTS experts (local expert e = pick - ``local_start``) as two tagged pairs
@@ -298,9 +349,25 @@ def red_wave(c):
 O_TILE = os.environ.get("SGLANG_AMD_MONO_MUSE_O_TILE", "0") == "1"
 
 
+def osr_words(npes: int) -> int:
+    """(ATTNX_OSR) words a layer-parity copy of ``attn``: the region's pair count (``ffn.k3_sym_layout``)."""
+    return npes * MAX_TOKENS * ATTN_COLS // 2
+
+
+def osr_par(c):
+    """(ATTNX_OSR) this layer's copy of ``attn``: its word offset."""
+    assert c.get("layer") is not None, "ATTNX_OSR: the K2 context's layer"
+    return (fx.Int32(c["layer"]) & 1) * osr_words(c["W"])
+
+
 def o_put(c, region, e, vs):
     """The o all-reduce's push of elements e .. e + len(vs) (e even) to ``region``: tagged bf16 pairs, or with
-    ``O_SENT`` sentinel words (word e / 2 ..)."""
+    ``O_SENT`` sentinel words (word e / 2 ..), or with ``ATTNX_OSR`` sentinel words in this layer's copy."""
+    if const_expr(OSR):
+        par = osr_par(c)
+        for k0 in range_constexpr(0, len(vs), 8):
+            c["put_sent_bf"](region, par + ((e + k0) >> 1), vs[k0 : k0 + 8])
+        return
     if const_expr(O_SENT):
         for k0 in range_constexpr(0, len(vs), 8):
             c["put_sent_bf"](region, (e + k0) >> 1, vs[k0 : k0 + 8])
@@ -312,12 +379,27 @@ def o_poll(c, specs, batch):
     """The o all-reduce's poll of [(region, pair index, n pairs)]: the value words, n a spec (``Mailbox.poll``),
     or with ``O_SENT`` the sentinel words at the same indices, re-armed (``poll_sent_words``, ``batch`` specs a
     batch)."""
+    if const_expr(OSR):
+        # (ATTNX_OSR) this layer's copy, not re-armed here (``osr_rearm`` after the ss put)
+        par = osr_par(c)
+        sh = [(a_, par + i_, n_) for a_, i_, n_ in specs]
+        out = []
+        for b0 in range_constexpr(0, len(sh), batch):
+            out += c["poll_sent_words"](sh[b0 : b0 + batch], rearm=False, limit=batch)
+        return out
     if const_expr(not O_SENT):
         return c["poll"](specs, batch=batch)
     out = []
     for b0 in range_constexpr(0, len(specs), batch):
         out += c["poll_sent_words"](specs[b0 : b0 + batch], limit=batch)
     return out
+
+
+def osr_rearm(c, specs):
+    """(ATTNX_OSR) SENT back into the words ``o_poll`` read for ``specs`` (this layer's copy). Plain Python, outside
+    the traced body (the mailbox's method)."""
+    par = osr_par(c)
+    c["mb"].rearm_sent_words([(a_, par + i_, n_) for a_, i_, n_ in specs])
 
 
 def o_poll_self(c, t, e0, NQ, PW):
@@ -640,7 +722,7 @@ def sym_init(peer_bytes, npes: int) -> None:
 
     lay = sym_layout(npes)
     arm_sent_regions(peer_bytes, lay)
-    if O_SENT:  # the o all-reduce's regions hold sentinel words
+    if O_SENT or OSR:  # the o all-reduce's regions hold sentinel words (ATTNX_OSR: both copies of ``attn``)
         for r in ("attn", "ared"):
             off, nb = lay[r]
             peer_bytes[off : off + nb].fill_(0xFF)
@@ -1323,6 +1405,23 @@ def o_push_all(c, j0, n):
     pusher = c["tid"] < THREADS // 2 if split else None
     region = preg(rank_base(peer_bases, dest), sy_attn, "attn")
     n_quads = n * S * QT
+    if const_expr(c.get("orot", False)):
+        # (ATTNX_OROT) the same stores' rows as sentinel words (8 B a lane) into this layer's slot of the
+        # destination's ``attn_rot_s``, CTA-major at OROT_T tokens
+        assert ATTN_CM and S == OROT_T and not split, "ATTNX_OROT: 8-row CTA-major one-stage pushes"
+        bid = c["bid"]
+        rreg = preg(rank_base(peer_bases, dest), c["sy_rot"], "attn_rot_s")
+        sbase = orot_slot(c["mb"].tag, c["layer"], len(peer_bases))
+        for qq in range_constexpr(cdiv(n_quads, TPD)):
+            k = td + qq * TPD
+            tok = k // (n * QT)
+            jj = (k // QT) % n
+            r4 = (k % QT) * 4
+            if k < n_quads:
+                vv = fx.ptr_load(misc + ((jj * S + tok) * ROWS + r4), result_type=V4)
+                e_r = ((my_rank * BLOCKS + bid) * OROT_T + tok) * (O_PER_CTA * ROWS) + (j0 + jj) * ROWS + r4
+                c["put_sent_bf"](rreg, sbase + (e_r >> 1), [fx.Float32(vv[e]) for e in range(4)])
+        return
     if const_expr(ATTN_CM):
         # CTA-major: store k of the round is (token k / (4 n), slot j0 + (k / 4) % n, rows 4 (k % 4) ..): a wave's
         # 32 lanes are 512 B of the CTA's tokens' blocks in memory order (a round's slots of a token are whole
@@ -1664,6 +1763,10 @@ def stage_a_part(c, t, part):
     # ranks' partials, every other thread polls the reduced columns that rank pushed (W copies of one spec,
     # so both kinds poll the same number of words)
     mine = (e0 // (HIDDEN // W)) == c["rank"]
+    # (ATTNX_OSR) the one-stage CTA-major form only (its specs are re-armed after the ss put)
+    assert not OSR or (ATTN_CM and not O_SELF and not (rsag(S) and W > 1) and not RELFIRST), "ATTNX_OSR: one-stage CTA-major o"
+    assert not c.get("orot", False) or (ATTN_CM and not (rsag(S) and W > 1) and not RELFIRST and S == OROT_T), (
+        "ATTNX_OROT: 8-row one-stage CTA-major o")
     iprefetch()  # (SGLANG_AMD_MONO_MUSE_IPF) the boundary's code after the wait
     if const_expr(rsag(S) and W > 1):
         src_reg = preg(mine.select(own.value, c["own_ared"].value), 0, "attn")
@@ -1675,7 +1778,17 @@ def stage_a_part(c, t, part):
     elif const_expr(O_SELF and W > 1):
         ws = o_poll_self(c, t, e0, PAIRS // PW, PW)
     else:
-        if const_expr(ATTN_CM):
+        if const_expr(c.get("orot", False)):
+            # (ATTNX_OROT) this layer's slot of ``attn_rot_s``: the same columns' words, no re-arm (the slot is
+            # re-armed a step ahead by ``layer.orot_rearm``)
+            OC = o_ctas(S)
+            rbase = orot_slot(c["mb"].tag, c["layer"], W)
+            specs = [
+                (c["own_rot"], rbase + orot_at(src, t, e0 + 2 * PW * q, OC) // 2, PW)
+                for q in range(PAIRS // PW)
+                for src in range(W)
+            ]
+        elif const_expr(ATTN_CM):
             OC = o_ctas(S)
             specs = [
                 (own, attn_at(src, t, e0 + 2 * PW * q, OC) // 2, PW)
@@ -1688,7 +1801,12 @@ def stage_a_part(c, t, part):
                 for q in range(PAIRS // PW)
                 for src in range(W)
             ]
-        if const_expr("msk" in FANOUT and not O_SENT and len(specs) <= 16):
+        if const_expr(c.get("orot", False)):
+            ws = []
+            bo_ = min(16, max(8, (PAIRS // PW) * W))
+            for b0 in range_constexpr(0, len(specs), bo_):
+                ws += c["poll_sent_words"](specs[b0 : b0 + bo_], rearm=False, limit=bo_)
+        elif const_expr("msk" in FANOUT and not O_SENT and not OSR and len(specs) <= 16):
             ws = c["poll_masked"](specs, limit=len(specs))  # (FANOUT "msk") re-polls only the late words
         else:
             ws = o_poll(c, specs, min(16, max(8, (PAIRS // PW) * W)))
@@ -1730,6 +1848,10 @@ def stage_a_part(c, t, part):
     ssp, A_, B_, C_ = block_sum4(c, ssp, A_, B_, C_, rel=not rf)
     if tid < 4:
         put(ss_mb, (t * A_PARTS_MAX + part) * 4 + tid, (tid == 0).select(ssp, (tid == 1).select(A_, (tid == 2).select(B_, C_))))  # fmt: skip
+    if const_expr(OSR):
+        # (ATTNX_OSR) this thread's words of this layer's copy back to SENT, after the ss put: the stream update's
+        # release (``stage_a_part_res``, before the res flag) covers them, ahead of layer + 2's pushes
+        osr_rearm(c, specs)
     return v
 
 
@@ -1741,6 +1863,8 @@ def stage_a_part_split(c, t, part):
     (the additions ``block_sum4`` makes). Waves 0 .. WAVES / 2 pushed this CTA's o rows (``o_push_all``): they poll,
     store and release nothing here. Returns both threads' v (thread i's, then H + i's; zeros on the first half)."""
     S, tid, W = c["S"], c["tid"], c["W"]
+    assert not OSR, "ATTNX_OSR: not with FANOUT split (stage_a_part_split)"
+    assert not c.get("orot", False), "ATTNX_OROT: not with FANOUT split (stage_a_part_split)"
     lane, wave, red, put = c["lane"], c["wave"], c["red"], c["put"]
     own, ss_mb, xbuf, xbuf2 = c["own_attn"], c["ss"], c["xbuf"], c["xbuf2"]
     a = c["args"]

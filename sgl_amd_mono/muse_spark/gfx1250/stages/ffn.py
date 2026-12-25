@@ -83,8 +83,9 @@ from sgl_amd_mono.common.ops import (
     wmma_bf16,
 )
 from sgl_amd_mono.common.plan import BLOCKS, PAIR_BYTES, THREADS, WAVES, cdiv, pair_layout
-from sgl_amd_mono.common.sync import POLL_MAX, Addr, Mailbox, preg, shift
+from sgl_amd_mono.common.sync import POLL_MAX, Addr, Mailbox, _spin, preg, shift
 from sgl_amd_mono.muse_spark.gfx1250.config import (
+    LAYERS,
     TP,
     EXPERTS,
     HIDDEN,
@@ -99,7 +100,10 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     TOP_K,
 )
 from sgl_amd_mono.muse_spark.gfx1250.device import (
+    ATTNX_OROT,
+    OROT_T,
     ROT,
+    TRACE_WAITS,
     ATTN_COLS,
     FLAG_STRIDE,
     PF_LINE,
@@ -382,6 +386,25 @@ assert not (K3_DNPRE and K3_MIDFIRST), "K3_DNPRE splits the default order's prol
 K3_DNJ = int(os.environ.get("SGLANG_AMD_MONO_K3_DNJ", "0"))  # (any TP size, opt-in: the mids are this GPU's)
 assert K3_DNJ in (0, 1, 3), K3_DNJ
 assert not (K3_DNJ and K3_MIDFIRST == 2), "K3_MIDFIRST 2 issues the unmasked first round"
+# SGLANG_AMD_MONO_MUSE_FFNJ (lane FFNJ, default 0; bits; any TP size): the dn K-split rounds' mids hand-off in the
+# per-k-block form NVIDIA serves (TRT-LLM persistent_experts: an FC2 k-block waits only for the FC1 tiles it reads).
+# 1: the mids poll's first round goes out ahead of the dn ring prologue and is waited after it (FK3's K3_MIDK form,
+# masked under K3_DNJ): the poll's round trip no longer queues behind the prologue's copies. 2: a K range waits only
+# for its own mids: wave w stages the mid blocks of K quarter w // 4 (columns w % 4 and w % 4 + 4), counts itself in
+# its quarter's LDS word, and a K-split wave streams once the quarters of its K range are counted, with no workgroup
+# barrier. Bitwise: the same words land in the same LDS slots and the same products accumulate in the same order.
+FFNJ = int(os.environ.get("SGLANG_AMD_MONO_MUSE_FFNJ", "0"))
+assert FFNJ in (0, 1, 2, 3), FFNJ
+# SGLANG_AMD_MONO_MUSE_L1FFN=1 (lane FFNJ, default 0; NUMERICS CLASS, approved by the user 12-25: the split-K
+# join-free down projection): K3's experts without the ug -> dn join (``K3_WAVE`` 2, <= 8 rows). A CTA keeps its ug
+# items' mids (its contiguous range of (tile, 32-mid block) units) in LDS (``l1m``), streams W2's K-slice of those
+# blocks for all of the tile's rows and stores fp32 partial y rows a (segment, super-row) (``stage_l1_dn``,
+# ``k3_l1p``), flagged once a segment (``k3_l1f``). The dn items' CTAs (``dn_tile_slot``) sum a super-row's partials
+# in K order (producer slots ascending, VR's byte-cut order) and finish it as ``dn_epilogue`` (``stage_l1_red``): the
+# y rows and sums of squares the fin task reads, so fin, buddy and FIN_PARTS are unchanged. A step with more than
+# ``L1_TILES`` column tiles takes the join form (every CTA computes the same plan, so the branch is grid-uniform).
+L1FFN = os.environ.get("SGLANG_AMD_MONO_MUSE_L1FFN", "0") == "1"
+L1_TILES = 8  # (<= 4 items a CTA: a segment's blocks fit two 128-K chunks; <= 4 dn items a CTA: one item a wave group)
 # SGLANG_AMD_MONO_K3_UGROT (TP4; DIAGNOSTIC, default 0): the ug item ranges rotated by this many CTA slots (CTA bid
 # takes slot (bid + UGROT) % BLOCKS's items), to tell whether a CTA's persistently late ug stream follows its items
 # (memory side) or stays with the CTA (CU side). Not bitwise at odd item counts (a moved item may change K split).
@@ -397,6 +420,17 @@ assert 0 <= K3_UGROT < 256, K3_UGROT
 # (any TP size, opt-in: the remap reads BLOCKS and ROT only, the expert items per slot are the plan's at every EP size)
 K3_DIESLOT = os.environ.get("SGLANG_AMD_MONO_K3_DIESLOT", "0") == "1"
 assert not K3_DIESLOT or ROT in tuple("01234567"), f"K3_DIESLOT needs a constant SGLANG_AMD_MONO_MUSE_ROT (got {ROT!r})"
+# SGLANG_AMD_MONO_K3_FDIE (any TP size, the UNP_FULL=0 fin / unpool form without K3_DRF / K3_UP3, under a constant
+# SGLANG_AMD_MONO_MUSE_ROT; default 0): the roles after the dn (fin tasks, unpool jobs, bnd tasks) are numbered by die,
+# ``k3_fslot``: die FDIE - 1's CTAs take ids 0 .. BLOCKS / 2 - 1 in die rank order (``k3_slot``'s rank), the other
+# die's CTAs the rest. ``k3_bases``' fin tasks (ids S .. S + S AP) and unpool jobs (ids 0 .. S, S + S AP ..) then sit
+# on one die while they fit its BLOCKS / 2 CTAs (8 rows: 32 + 64), so an unpool CTA's poll of the S AP fin flags has
+# no cross-die producer (np8 traced b11 tr8: fin summed -> every unpool CTA's flags in, 2.0 us p50; a die-local fan-in
+# is ~0.9 us loaded and any cross-die member ~2.3 [M JOIN wscan]), and the staged fin rows were written on the same
+# die. Only the CU that runs a task moves: bitwise. 1 = die 0, 2 = die 1.
+K3_FDIE = int(os.environ.get("SGLANG_AMD_MONO_K3_FDIE", "0"))
+assert K3_FDIE in (0, 1, 2), K3_FDIE
+assert not K3_FDIE or ROT in tuple("01234567"), f"K3_FDIE needs a constant SGLANG_AMD_MONO_MUSE_ROT (got {ROT!r})"
 
 
 def k3_slot(bid):
@@ -407,6 +441,15 @@ def k3_slot(bid):
     x = (bid - fx.Int32(int(ROT))) & 7
     rank = (bid >> 3) * 4 + (x & 3)
     return (x < 4).select(rank + fx.Int32(BLOCKS // 2), rank)
+
+
+def k3_fslot(bid):
+    """(``K3_FDIE``) CTA role ``bid``'s id for the roles after the dn: die FDIE - 1's CTAs 0 .. BLOCKS / 2 - 1 in die
+    rank order (``k3_slot``'s), the other die's BLOCKS / 2 ..; a bijection on 0 .. BLOCKS - 1."""
+    x = (bid - fx.Int32(int(ROT))) & 7
+    rank = (bid >> 3) * 4 + (x & 3)
+    on = (x < 4) if K3_FDIE == 1 else (x >= 4)
+    return on.select(rank, rank + fx.Int32(BLOCKS // 2))
 # SGLANG_AMD_MONO_K3_WPAD / K3_SPAD (TP4; BENCH-ONLY, default 0): bytes added to the per-expert stride of the MXFP4
 # weights (w13 and w2) / of their E8M0 scales (s13 and s2), so the same expert items sit at other addresses (k3bench
 # --wpad / --spad lays the tables out to match): does a persistently late ug item stay late at another address?
@@ -471,6 +514,15 @@ assert (
     RED_SLOT_FLOATS % 64 == 0
     and 48 + (WAVES - 1) * RED_WT + WAVE * ACC + ACC <= RED_SLOT_FLOATS
 )
+# (L1FFN) partial segments: a CTA slot's first tile (id = the slot), then tile boundary b's straddling slot (id
+# BLOCKS + b, b < L1_TILES - 1: a slot's <= 4 items span <= 2 tiles)
+L1_COLS = 8  # a tile's columns at <= 8 rows
+L1_SEGS = BLOCKS + L1_TILES
+L1_SR_FLOATS = 2 * 2 * L1_COLS * 8  # a segment's super-row partial: [tile t][half h][column][8 rows] fp32
+L1P_BYTES = L1_SEGS * DN_T * L1_SR_FLOATS * 4
+L1M_CODE_WORDS = 2 * 2 * L1_COLS * 32  # ``l1m``: [segment][chunk slot][column][a 128-K chunk's 32 code words] ..
+L1M_WORDS = L1M_CODE_WORDS + 2 * 2 * L1_COLS  # .. then the chunk scale words [segment][chunk slot][column]
+W2_BYTES = MOE_HIDDEN * W_ROW_BYTES  # an expert's W2 codes: the dn K-slice loads' buffer range (past it: 0, no traffic)
 
 
 def red_at(slot, w, lane):
@@ -627,6 +679,8 @@ def k3_scratch_layout() -> dict:
         # s13 / w2 / s2 of rank r - 1's experts, int64, written by the host once the copies are loaded
         + [("k3_budtab", LAYER_SLOTS * 4)]
         + ([("k3_up3g", BLOCKS * 16)] if K3_UP3G else [])
+        # (L1FFN) the partial y rows [segment][super-row][t][h][column][8 rows] fp32, then a tagged flag a segment
+        + ([("k3_l1p", L1_SEGS * DN_T * L1_SR_FLOATS // 2), ("k3_l1f", L1_SEGS)] if L1FFN else [])
         # (K3_LEAF) leaf pairs: 1 [row tile][token]; 2 / 3 [slot][token]; 3 also the wave sums, [w][token]
         + ([("k3_leaf", (UNP_TASKS if K3_LEAF == 1 else BLOCKS) * MAX_TOKENS)] if K3_LEAF else [])
         + ([("k3_leafw", LEAF_GROUPS * MAX_TOKENS)] if K3_LEAF == 3 else [])
@@ -645,20 +699,27 @@ def k3_sym_layout(npes: int) -> dict:
     ``FOLD_SYM``'s regions follow the flags, so the flags' offset (a build constant)
     and every non-fold build of a fold server stay the T3 layout's."""
     base = _k3_sym_base(npes)
-    if not FOLD_SYM:
-        return base
-    fold = pair_layout(
-        [
-            # (FOLD_SYM) ``K2Build.fold``: K2's fold partials as fp32 sentinel words (post_attn ``fold_ix``), two
-            # layer-parity copies of [source][token][MOE_HIDDEN + EXPERTS]: ``k2p_s`` the og terms (pooled, then
-            # logits), ``k2s_s`` the stream terms
-            ("k2p_s", npes * MAX_TOKENS * (MOE_HIDDEN + EXPERTS)),
-            ("k2s_s", npes * MAX_TOKENS * (MOE_HIDDEN + EXPERTS)),
-        ],
-        align=256,
-        start=k3_sym_flags(npes) + FLAG_BYTES,
-    )
-    return {**base, **fold}
+    out = dict(base)
+    if FOLD_SYM:
+        fold = pair_layout(
+            [
+                # (FOLD_SYM) ``K2Build.fold``: K2's fold partials as fp32 sentinel words (post_attn ``fold_ix``), two
+                # layer-parity copies of [source][token][MOE_HIDDEN + EXPERTS]: ``k2p_s`` the og terms (pooled, then
+                # logits), ``k2s_s`` the stream terms
+                ("k2p_s", npes * MAX_TOKENS * (MOE_HIDDEN + EXPERTS)),
+                ("k2s_s", npes * MAX_TOKENS * (MOE_HIDDEN + EXPERTS)),
+            ],
+            align=256,
+            start=k3_sym_flags(npes) + FLAG_BYTES,
+        )
+        out.update(fold)
+    if ATTNX_OROT:
+        # (ATTNX_OROT) the o all-reduce's sentinel words, per-layer slots rotated by step: [step % 3][layer][source]
+        # [o CTA][token < OROT_T][slot][16 columns] bf16 pairs a 4 B word (a pair here holds two words). After the
+        # flags and any FOLD_SYM region: the flags' offset (a build constant of every K2 / K3 build) stays
+        start = max([k3_sym_flags(npes) + FLAG_BYTES] + [o + b for k, (o, b) in out.items() if k not in base])
+        out.update(pair_layout([("attn_rot_s", 3 * LAYERS * npes * OROT_T * ATTN_COLS // 4)], align=256, start=start))
+    return out
 
 
 def k3_sym_flags(npes: int) -> int:
@@ -765,6 +826,9 @@ def k3_lds_floats(bf16_exp: bool = False, buddy: bool = False, tokens: int = 0) 
         "ring": WAVES * RING_W_BYTES // 4 if use_ring else 4,
         # ``K3_YDBM``: a CTA's staged y words ([pick][item][64 B]) and sums of squares ([pick][item])
         **({"ystg": YDBM_STG_FLOATS} if K3_YDBM else {}),
+        # (L1FFN) the CTA's own mids, the dn K-slice's B operand: [segment][chunk slot][column][32 words], then the
+        # chunks' scale words [segment][chunk slot][column]
+        **({"l1m": L1M_WORDS} if L1FFN else {}),
     }
 
 
@@ -780,6 +844,7 @@ def k3_lds(tokens: int, bf16_exp: bool = False, buddy: bool = False):
     n_pick_of, n_cnt_of, n_start_of = f["pick_of"], f["cnt_of"], f["start_of"]
     n_tile_of, n_nt, n_pw, n_ring = f["tile_of"], f["nt"], f["pw"], f["ring"]
     n_ystg = f.get("ystg", 0)
+    n_l1m = f.get("l1m", 0)
 
     @fx.struct
     class Lds:
@@ -796,6 +861,8 @@ def k3_lds(tokens: int, bf16_exp: bool = False, buddy: bool = False):
         ring: fx.Array[fx.Int32, n_ring, 16]
         if K3_YDBM:
             ystg: fx.Array[fx.Int32, n_ystg, 16]
+        if L1FFN:
+            l1m: fx.Array[fx.Float32, n_l1m, 16]
 
     return Lds
 
@@ -1116,9 +1183,9 @@ def unp_gtask(c, k, before_fin=False):
     """CTA ``bid``'s k-th unpool job: (its index among the rank's jobs, its row tile of
     the unpooler, its token pass; outside the rank's jobs: the tile past the buffer, no
     traffic). ``UNP_FULL``: job bid + BLOCKS k of every row tile; ``before_fin``: a fin
-    CTA has none yet (its first job's weights go out after its fin task)."""
+    CTA has none yet (its first job's weights go out after its fin task). (``K3_FDIE``: ``bid`` = the post-dn id.)"""
     b = c["bases"]
-    bid = c["bid"]
+    bid = c.get("fbid", c["bid"])
     fin = (bid >= b["fin0"]) & (bid < b["unp0"])
     if UNP_FULL and not K3_UP3:
         job = bid + BLOCKS * k
@@ -1787,27 +1854,89 @@ def stage_xq_cols(c, e, col0, n, xv=None):
     lds_barrier()
 
 
+# (FFNJ 2) the K quarters' mids counters: four LDS words in ``xcol``'s last column, which the dn never stages at
+# <= 8 rows; a quarter is in once its four staging waves have each added one a lane
+FFNJ_CNT = (TILE_COLS - 1) * XQP
+FFNJ_QUARTER = 4 * WAVE
+
+
+def ffnj_q_on(S: int, kp_val: int) -> bool:
+    """(FFNJ 2) whether a dn K-split round of ``kp_val`` waves an item at ``S`` rows takes the per-quarter mids
+    readiness: wave w stages K quarter w // 4 (``ffnj_v``), which needs 4 waves of 32 lanes a quarter of 32 blocks."""
+    return bool(FFNJ & 2) and kp_val in (2, 4) and tile_cols(S) <= 8 and UG_T == 4 * WAVE and WAVES == 16
+
+
+def ffnj_v(c, i: int):
+    """(FFNJ 2) the staged mid block of thread (wave w, lane l), round i, as ``stage_mid_q``'s index v (block
+    v % UG_T of column v / UG_T): block 32 (w // 4) + l of column w % 4 + 4 i."""
+    wave, lane = c["wave"], c["lane"]
+    return (wave // 4) * WAVE + lane + UG_T * (wave % 4 + 4 * i)
+
+
+def ffnj_arrive(c):
+    """(FFNJ 2) this wave's staged mids are in LDS: count them in its quarter's word (every lane adds one)."""
+    rocdl.s_wait_dscnt(0)
+    rocdl.sched_barrier(0)
+    llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.add, (c["xcol"] + (FFNJ_CNT + c["wave"] // 4)).llvm_ptr, as_ir_value(fx.Int32(1)),
+        llvm.AtomicOrdering.monotonic, syncscope="workgroup",
+    )  # fmt: skip
+    rocdl.s_wait_dscnt(0)
+
+
+def ffnj_wait(c, qs):
+    """(FFNJ 2) wait until the K quarters ``qs`` (traced indices) are staged: their counters at ``FFNJ_QUARTER``
+    (volatile LDS loads: the stream's operand loads are volatile too, so none moves above the wait)."""
+    base = lds_addr(c["xcol"]) + FFNJ_CNT * 4
+
+    def load_all():
+        return fx.Vector.from_elements([lds_load4(base + q * 4) for q in qs], fx.Int32)
+
+    def pending(v):
+        bad = v[0] < fx.Int32(FFNJ_QUARTER)
+        for k in range_constexpr(1, len(qs)):
+            bad = bad | (v[k] < fx.Int32(FFNJ_QUARTER))
+        return bad
+
+    _spin(load_all, pending)
+    rocdl.sched_barrier(0)
+
+
 @flyc.jit
-def stage_mid_q(c, e, col0, n, first=None, issue_only=False):
+def stage_mid_q(c, e, col0, n, first=None, issue_only=False, qmap=False):
     """Expert e's columns col0 .. col0 + n's mid blocks (MX FP8, from the ug items)
     into LDS in ``stage_xq_cols``' layout; every round polled in one spin (a column
     past n polls the last one's, its store skipped). ``issue_only``: issue the poll's
     first round and return its words (``Mailbox.poll_issue``); ``first``: those words
-    (``Mailbox.poll_wait``)."""
+    (``Mailbox.poll_wait``). ``qmap`` (FFNJ 2): the threads take ``ffnj_v``'s blocks and each wave
+    counts itself in its K quarter's word (``ffnj_arrive``) instead of the workgroup barrier."""
     S, tid, xcol, poll, mid = c["S"], c["tid"], c["xcol"], c["poll"], c["mid"]
     XR = cdiv(tile_cols(S) * UG_T, THREADS)
+    assert not qmap or XR <= 2, XR
+
+    def v_at(i):
+        return ffnj_v(c, i) if qmap else tid + THREADS * i
 
     def specs(i):
-        v = tid + THREADS * i  # block v % UG_T of column v / UG_T
+        v = v_at(i)  # block v % UG_T of column v / UG_T
         j = fx.min(v // UG_T, n - 1)
         base = (pick_at(c, e, col0 + j) * UG_T + v % UG_T) * MID_W
         return [(mid, base + 2 * w, 2) for w in range(4)] + [(mid, base + 8, 1)]
 
     all_specs = [sp for i in range(XR) for sp in specs(i)]
     if const_expr(issue_only):
+        if const_expr(K3_DNJ and FFNJ & 1):
+            return c["mb"].poll_issue_masked(all_specs, plain=(K3_DNJ & 2) != 0, limit=len(all_specs))
         return c["mb"].poll_issue(all_specs)
     if const_expr(first is not None):
-        got = c["mb"].poll_wait(all_specs, first)
+        if const_expr(K3_DNJ and FFNJ & 1):
+            # (the DNJ re-polls of the default order below, from the first round issued ahead of the prologue)
+            if const_expr(PIPE2 & 4):
+                got = c["mb"].poll_masked_pipe(all_specs, limit=len(all_specs), first=first)
+            else:
+                got = c["mb"].poll_wait_masked(all_specs, first, limit=len(all_specs))
+        else:
+            got = c["mb"].poll_wait(all_specs, first)
     elif const_expr(K3_DNJ):
         mb, ns = c["mb"], len(all_specs)
         w0 = mb.poll_issue_masked(all_specs, plain=(K3_DNJ & 2) != 0, limit=ns)
@@ -1818,7 +1947,7 @@ def stage_mid_q(c, e, col0, n, first=None, issue_only=False):
     else:
         got = poll(all_specs, batch=5 * XR)
     for i in range_constexpr(XR):
-        v = tid + THREADS * i
+        v = v_at(i)
         g = 5 * i
         blk = v % UG_T
         sw = butterfly((got[g + 4][0] & 0xFF) << (8 * (blk % 4)), (1, 2), bor)
@@ -1838,7 +1967,10 @@ def stage_mid_q(c, e, col0, n, first=None, issue_only=False):
                     sw.bitcast(fx.Float32),
                     xcol + (XS_BASE + (v // UG_T) * XSW + blk // 4),
                 )
-    lds_barrier()
+    if const_expr(qmap):
+        ffnj_arrive(c)
+    else:
+        lds_barrier()
 
 
 @flyc.jit
@@ -2904,10 +3036,15 @@ def dn_srcs(c, ti, blk, n_tiles):
 
 
 @flyc.jit
-def ug_epilogue(c, accs, e, col0, n, blk):
-    """An ug item's MX FP8 mid block a column from its accumulators (``ug_item_w``'s epilogue)."""
+def ug_epilogue(c, accs, e, col0, n, blk, q=None):
+    """An ug item's MX FP8 mid block a column from its accumulators (``ug_item_w``'s epilogue). ``q`` (L1FFN): the
+    item's index, whose mids also go to the CTA's ``l1m`` (``l1m_at``)."""
     lane, mid, put = c["lane"], c["mid"], c["put"]
     assert K3_PUBX == 1 or c["S"] <= 8, "K3_PUBX's repeats sit past 8 rows' picks"
+    l1 = L1FFN and q is not None
+    if const_expr(l1):
+        l1w, l1s = l1m_at(c, q, blk)
+        l1go = c["l1_go"]  # (a step past L1_TILES tiles: the join form, no l1m)
     acts = []
     for sr in range_constexpr(2):
         for t in range_constexpr(2):
@@ -2932,9 +3069,16 @@ def ug_epilogue(c, accs, e, col0, n, blk):
             word = fp8_byte(v[0] * inv) | (fp8_byte(v[1] * inv) << 8) | (fp8_byte(v[2] * inv) << 16) | (fp8_byte(v[3] * inv) << 24)  # fmt: skip
             for r in range_constexpr(K3_PUBX):  # (a repeat: the same words past the step's picks, unread)
                 put(mid, base + r * PUBX_MID + (2 * k + h), word)
+            if const_expr(l1):
+                # (the block's 8 words at 8 (blk % 4) of its chunk slot's column: ``stage_mid_q``'s staging order)
+                if l1go:
+                    fx.ptr_store(fx.Int32(word).bitcast(fx.Float32), c["l1m"] + (l1w + N * 32 + 2 * k + h))
         if h == 0:
             for r in range_constexpr(K3_PUBX):
                 put(mid, base + r * PUBX_MID + 8, e8)
+            if const_expr(l1):
+                if l1go:
+                    lds_atomic_or(c["l1m"] + (l1s + N), fx.Int32(e8) << (8 * (blk % 4)))
 
 
 def tile_ss(c, a, blk, t):
@@ -3093,11 +3237,11 @@ K3_BND_GAP = int(os.environ.get("SGLANG_AMD_MONO_K3_BND_GAP", "0"))
 # the fin flags (S x parts flags, a thread each, device scope; the CTA's rows staging waits on it). K3_BND_GAP also
 # sets the tagged bnd poll's sleeps (UNP_FULL's own rows, device scope; SENT without bit 2: the peers' pushes).
 K3_FFL_GAP = int(os.environ.get("SGLANG_AMD_MONO_K3_FFL_GAP", "0"))
-# SGLANG_AMD_MONO_K3_FCHUNK (TP4; default 0): an unpool CTA stages the fin result a (token, AR part) piece at a time as
+# SGLANG_AMD_MONO_K3_FCHUNK (any TP size; default 0): an unpool CTA stages the fin result a (token, AR part) piece at a time as
 # each piece's fin flag lands (wave w: pieces w PPW ..), instead of every wave waiting for all S x parts flags and
 # then the whole 64 KB (at 8 rows; ~0.9 us on the CU's ~72 GB/s path) going out at once: the staging overlaps the
 # last fin tasks' (fin done p50 -> max ~0.6 us). The same rows in the same LDS places (bitwise).
-K3_FCHUNK = TP == 4 and os.environ.get("SGLANG_AMD_MONO_K3_FCHUNK", "0") == "1"
+K3_FCHUNK = os.environ.get("SGLANG_AMD_MONO_K3_FCHUNK", "0") == "1"  # (12-24 FK3: any TP size, opt-in; TP8 KT local)
 # SGLANG_AMD_MONO_K3_DRF (TP4 with K3_YD; default 0, lane JOIN): every fin task once a die, so an unpool CTA polls its
 # own die's fin flags and stages its own die's ``k3_fbuf`` copy (a fan-in from the other die costs ~1 us loaded on
 # gfx1250, whatever its width). Fin task j = t AP + part runs on die d's j-th block of CTAs fin0 .. fin0 + 2 S AP
@@ -3505,6 +3649,17 @@ def stage_ug_r(c, n_tiles, issued=False):
     q0, n_items = item_range((k3_slot(bid) + K3_UGROT) % BLOCKS if K3_UGROT else k3_slot(bid), TU)
     end = q0 + n_items
     last = fx.max(TU - 1, fx.Int32(0))
+    l1 = l1_on(S)
+    if const_expr(l1):
+        assert not K3_UGROT, "L1FFN: the dn K-slice is the CTA's own ug range"
+        c["l1_q0"] = q0
+        c["l1_go"] = n_tiles <= L1_TILES
+        # the CTA's l1m zeroed (a chunk's blocks the CTA does not own read 0): before the K-split rounds' barriers,
+        # so before any item's epilogue (at <= L1_TILES tiles a CTA has <= 4 items: the KP 4 round)
+        for i in range_constexpr(cdiv(L1M_WORDS, THREADS)):
+            wi = c["tid"] + THREADS * i
+            if wi < L1M_WORDS:
+                fx.ptr_store(fx.Float32(0.0), c["l1m"] + wi)
 
     def _run_kp1(tail_kp: bool = False):
         if const_expr(tail_kp):
@@ -3571,7 +3726,8 @@ def stage_ug_r(c, n_tiles, issued=False):
                 if i == 0:
                     wstamp(c, 2)
                 ug_epilogue(
-                    c, [accs[0][0], accs[0][1], accs[1][0], accs[1][1]], e, col0, n, blk
+                    c, [accs[0][0], accs[0][1], accs[1][0], accs[1][1]], e, col0, n, blk,
+                    **({"q": qs[i]} if l1 else {}),
                 )
                 if i == 0:
                     wstamp(c, 3)
@@ -3631,7 +3787,7 @@ def stage_ug_r(c, n_tiles, issued=False):
             a0, a1, a2, a3 = accs[0][0], accs[0][1], accs[1][0], accs[1][1]
         a0, a1, a2, a3 = _mxfp4_quad_k_reduce(c, a0, a1, a2, a3, kp_val, ws)
         if live & (kp == 0):
-            ug_epilogue(c, [a0, a1, a2, a3], e, col0, n, blk)
+            ug_epilogue(c, [a0, a1, a2, a3], e, col0, n, blk, **({"q": q} if l1 else {}))
 
     if const_expr(K3_BAL and 3 <= S <= 16 and K3_RAW and not issued and K3_PROBE_TILES == 4):
         if n_items <= WAVES // 4:
@@ -4018,6 +4174,10 @@ def stage_dn_r(c, n_tiles):
             c["yd_is_fin"] = (bid >= fin0) & (bid < fin0 + nfin)
     else:
         b0, step, n_dnm = sub_, my_cpt, None
+    if const_expr(ffnj_q_on(S, 4)):
+        assert tile_cols(S) < TILE_COLS, "FFNJ 2: the counters sit in a column the x / mids staging never writes"
+        if c["tid"] < 4:
+            fx.ptr_store(fx.Float32(0.0), c["xcol"] + (FFNJ_CNT + c["tid"]))  # (the K quarters' counters, before the barrier)
     lds_barrier()  # every wave is done with the staged x (and its ring)
 
     def _run_kp1():
@@ -4079,9 +4239,13 @@ def stage_dn_r(c, n_tiles):
 
         live = (ti < n_tiles) & ok_blk()
         mid_first = K3_MIDFIRST == 1 and stage_mid
-        # (MIDFIRST 2: the poll's first round, the prologue, then the poll's wait; all inside the tile's branch, as
-        # the prologue only runs there)
-        mid_issue = K3_MIDFIRST == 2 and stage_mid and 5 * cdiv(tile_cols(S) * UG_T, THREADS) <= POLL_MAX
+        # (MIDFIRST 2 / FFNJ 1: the poll's first round, the prologue, then the poll's wait; all inside the tile's
+        # branch, as the prologue only runs there. FFNJ 1 keeps the DNJ masked poll.)
+        poll_fits = 5 * cdiv(tile_cols(S) * UG_T, THREADS) <= POLL_MAX
+        midk = bool(FFNJ & 1) and stage_mid and not mid_first and poll_fits
+        mid_issue = (K3_MIDFIRST == 2 and stage_mid and poll_fits) or midk
+        # (FFNJ 2: each wave stages its K quarter's blocks and this round's waves wait only for their K range's)
+        ffq = stage_mid and not mid_first and ffnj_q_on(S, kp_val)
         dn_pre = pre_split(K3_DNPRE if (stage_mid and not (mid_first or mid_issue)) else 0, [None], n_chunks)  # (1 super-row)
         dn_rest = dn_pre < ring_depth(1)  # (K3_DNPRE: the prologue's rest after the mids)
         if const_expr(not (mid_first or mid_issue)):
@@ -4090,17 +4254,21 @@ def stage_dn_r(c, n_tiles):
         if ti < n_tiles:
             e, col0, n = tile_info(c, ti, n_tiles)
             if const_expr(mid_issue):
-                first = stage_mid_q(c, e, col0, n, issue_only=True)
+                first = stage_mid_q(c, e, col0, n, issue_only=True, qmap=ffq)
                 if live:
                     ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
-                stage_mid_q(c, e, col0, n, first=first)
+                stage_mid_q(c, e, col0, n, first=first, qmap=ffq)
                 stamp(c, 12)  # the tile's mids arrived (trace builds)
             elif const_expr(stage_mid):
-                stage_mid_q(c, e, col0, n)
+                stage_mid_q(c, e, col0, n, qmap=ffq)
                 stamp(c, 12)  # the tile's mids arrived (trace builds)
                 if const_expr(dn_rest):
                     if live:
                         ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks, first=dn_pre)
+            if const_expr(ffq):
+                # the K quarters this wave's chunks read: [kc_lo, kc_lo + n_chunks) = quarters kp 4 / kp_val ..
+                qn = 4 // kp_val
+                ffnj_wait(c, [kp * qn + i for i in range(qn)])
             if const_expr(mid_first):
                 if live:
                     ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
@@ -4295,6 +4463,196 @@ def dn_tile_slot(bid, n_tiles):
     sub_ = in_hi.select(bid % (cpt + 1), (bid - split) % cpt_safe)
     my_cpt = in_hi.select(cpt + 1, cpt_safe)
     return ti, sub_, my_cpt
+
+
+# ---------------------------------------------------------------- L1FFN: the join-free experts (numerics class)
+L1_RED_U = 48  # a reducing thread's partial loads in flight (its producers, a round; P <= 48 from 6 tiles up)
+S2_BYTES = MOE_HIDDEN * W_SCALE_COLS  # an expert's W2 scale bytes
+
+
+def l1_on(S: int) -> bool:
+    """(L1FFN) whether this build's K3 takes the join-free form when a step has <= ``L1_TILES`` tiles: the ring
+    build's ug in its K-split rounds (3 <= S <= 8: no tile form, no PF_EXP prologue; a round's K-reduce barrier
+    orders the zeroed ``l1m`` before every item's epilogue)."""
+    return L1FFN and K3_WAVE == 2 and 3 <= S and tile_cols(S) <= L1_COLS and ugq_max(S) == 0 and not PF_EXP and not K3_YDBM
+
+
+def l1m_at(c, q, blk):
+    """(L1FFN) ug item ``q`` (block ``blk`` of its tile) in the CTA's ``l1m``: (the code word of its 8 words in column
+    0, the scale word of column 0) of its segment (0: the first tile of the CTA's ug range, 1: the next one) and chunk
+    slot (its chunk's place among the segment's, from the segment's first block)."""
+    q0 = c["l1_q0"]
+    j = q // UG_T - q0 // UG_T
+    bl = (j == 0).select(q0 % UG_T, fx.Int32(0))
+    sl = j * 2 + (blk // 4 - bl // 4)
+    return sl * (L1_COLS * 32) + (blk % 4) * 8, L1M_CODE_WORDS + sl * L1_COLS
+
+
+def l1_slot_of(q, total):
+    """(L1FFN) the CTA slot whose ``item_range`` of ``total`` items holds item ``q``."""
+    m, r = total // BLOCKS, total % BLOCKS
+    split = (BLOCKS - r) * m
+    return (q < split).select(q // fx.max(m, fx.Int32(1)), (BLOCKS - r) + (q - split) // (m + 1))
+
+
+@flyc.jit
+def stage_l1_dn(c, n_tiles):
+    """(L1FFN) this CTA's dn K-slice. A segment = the blocks [bl, bh) of one tile in the CTA's ug range (<= 4 blocks,
+    two 128-K chunk slots of ``l1m`` from block 4 (bl / 4)); super-row w + WAVES i on wave w: W2's 32 rows over the
+    two chunks, the blocks the CTA does not own read as 0 (out-of-range loads, no traffic; their ``l1m`` codes are 0
+    too), K ascending -> the fp32 partial rows of the segment's columns to ``k3_l1p`` [segment][super-row]; then,
+    every wave's stores done, the segments' flags (tagged words)."""
+    bid, lane, wave, tid = c["bid"], c["lane"], c["wave"], c["tid"]
+    l16, h, N = lane % 16, lane // 16, lane % 16
+    slot = k3_slot(bid)
+    q0, n_items = item_range(slot, n_tiles * UG_T)
+    b0, ti0 = q0 % UG_T, q0 // UG_T
+    lds_barrier()  # every ug epilogue's l1m words and scale bytes in
+    rp = rsrc(c["l1p"].value)
+    segs, lives = [], []
+    for j in range_constexpr(2):
+        if const_expr(j == 0):
+            live = n_items > 0
+            ti, bl, bh, seg = ti0, b0, fx.min(b0 + n_items, fx.Int32(UG_T)), slot
+        else:
+            live = (n_items > 0) & (b0 + n_items > UG_T)
+            ti, bl, bh, seg = ti0 + 1, fx.Int32(0), b0 + n_items - UG_T, fx.Int32(BLOCKS) + ti0
+        segs.append(seg)
+        lives.append(live)
+        e, col0, n = tile_info(c, ti, n_tiles)
+        w, s = w_addrs(c, e, True)
+        r_w, r_s = rsrc(w, W2_BYTES), rsrc(s, S2_BYTES)
+        kcb = bl // 4
+        col = fx.min(l16, n - 1)
+        xbs = []
+        for cs in range_constexpr(2):
+            wb = ((j * 2 + cs) * L1_COLS + col) * 32 + h * 4
+            xb = cat([fx.ptr_load(c["l1m"] + (wb + 8 * jj), result_type=_v(4)) for jj in range(4)]).bitcast(fx.Int32)
+            xs = fx.ptr_load(c["l1m"] + (L1M_CODE_WORDS + (j * 2 + cs) * L1_COLS + col)).bitcast(fx.Int32)
+            xbs.append((xb, xs))
+
+        def loads(i):
+            # super-row wave + WAVES i: per chunk slot, the two tiles' A words (own blocks only) and the scale word
+            sr = wave + WAVES * i
+            out = []
+            for cs in range_constexpr(2):
+                kc = kcb + cs
+                ok = live & (kc < K_CHUNKS)
+                sc = fx.Int32(bo.buffer_load(r_s, ok.select((sr * SR_SCALE_BYTES + kc * 128 + lane * 4) // 4, fx.Int32(S2_BYTES // 4)), vec_width=1, dtype=T.i32))  # fmt: skip
+                ts = []
+                for t in range_constexpr(2):
+                    base = (sr * 2 + t) * TILE_BYTES + l16 * 16
+                    blo, bhi = 4 * kc + h, 4 * kc + 2 + h
+                    olo = (ok & (blo >= bl) & (blo < bh)).select((base + blo * 256) // 4, fx.Int32(W2_BYTES // 4))
+                    ohi = (ok & (bhi >= bl) & (bhi < bh)).select((base + bhi * 256) // 4, fx.Int32(W2_BYTES // 4))
+                    ts.append(cat([ld4(r_w, olo), ld4(r_w, ohi)]))
+                out.append((ts[0], ts[1], sc))
+            return out
+
+        n_sr = DN_T // WAVES
+        fifo = [loads(i) for i in range(min(2, n_sr))]
+        rocdl.sched_barrier(0)
+        for i in range_constexpr(n_sr):
+            cur = fifo.pop(0)
+            if i + 2 < n_sr:
+                fifo.append(loads(i + 2))
+                rocdl.sched_barrier(0)
+            acc0 = fx.Vector.filled(ACC, 0.0, fx.Float32)
+            acc1 = fx.Vector.filled(ACC, 0.0, fx.Float32)
+            for cs in range_constexpr(2):
+                a0, a1, sa = cur[cs]
+                xb, xs = xbs[cs]
+                acc0 = wmma_s(a0, xb, acc0, sa, xs, 0)
+                acc1 = wmma_s(a1, xb, acc1, sa, xs, 1)
+            sr = wave + WAVES * i
+            if live & (N < n):
+                for t in range_constexpr(2):
+                    a = acc0 if t == 0 else acc1
+                    pf = ((seg * DN_T + sr) * 4 + t * 2 + h) * (L1_COLS * 8) + N * 8
+                    for g in range_constexpr(2):
+                        bo.buffer_store(fx.Vector.from_elements([fx.Float32(a[4 * g + k]) for k in range(4)], fx.Float32), rp, pf + 4 * g, cache_modifier=CM_DEV)  # fmt: skip
+    release_stores()
+    lds_barrier()  # every wave's partial stores done
+    for j in range_constexpr(2):
+        if (tid == j) & lives[j]:
+            c["put"](c["l1f"], segs[j], fx.Int32(1))
+
+
+@flyc.jit
+def l1_poll_flags(c, live, P, s_lo, seg0):
+    """(L1FFN, one wave) until every producer segment of the tile has its flag: lane l polls producers l + WAVE i."""
+    lane = c["lane"]
+    tag = c["mb"].tag
+    rf = rsrc(c["l1f"].value, L1_SEGS * PAIR_BYTES)
+    ps = [lane + WAVE * i for i in range(cdiv(BLOCKS // 2 + 1, WAVE))]
+    acts = [live & (p < P) for p in ps]
+    offs = [a.select((p == 0).select(seg0, s_lo + p) * 2, fx.Int32(L1_SEGS * 2)) for a, p in zip(acts, ps)]
+
+    def load_all():
+        return fx.Vector.from_elements([fx.Vector(bo.buffer_load(rf, o, vec_width=2, dtype=T.i32, cache_modifier=CM_DEV))[1] for o in offs], fx.Int32)  # fmt: skip
+
+    def pending(v):
+        bad = acts[0] & (v[0] != tag)
+        for i in range_constexpr(1, len(acts)):
+            bad = bad | (acts[i] & (v[i] != tag))
+        return bad
+
+    _spin(load_all, pending)
+
+
+@flyc.jit
+def stage_l1_red(c, n_tiles):
+    """(L1FFN) the dn items of ``dn_tile_slot``: item k (block sub_ + my_cpt k, k < 4) on waves 4 k .. 4 k + 3. Wave 0
+    polls the flags of the tile's producer segments (slots s_lo .. s_hi; s_lo's is its second segment when its range
+    starts in the tile before); thread (row r, column N, N + 4) of an item sums the producers' partials of its
+    element in K order (producer slots ascending), ``L1_RED_U`` loads a round; the sums go through ``red`` into the
+    WMMA accumulator layout and wave 4 k finishes item k as ``dn_epilogue`` (y rows and sums of squares)."""
+    bid, lane, wave, tid = c["bid"], c["lane"], c["wave"], c["tid"]
+    ti, sub_, my_cpt = dn_tile_slot(k3_slot(bid), n_tiles)
+    live = ti < n_tiles
+    e, col0, n = tile_info(c, ti, n_tiles)
+    TU = n_tiles * UG_T
+    s_lo = l1_slot_of(ti * UG_T, TU)
+    s_hi = l1_slot_of(ti * UG_T + (UG_T - 1), TU)
+    P = s_hi - s_lo + 1
+    f_lo, _ = item_range(s_lo, TU)
+    seg0 = (f_lo < ti * UG_T).select(fx.Int32(BLOCKS) + ti - 1, s_lo)
+    if wave == 0:
+        l1_poll_flags(c, live, P, s_lo, seg0)
+    lds_barrier()  # the producers' partials are in (their flags seen)
+    rp = rsrc(c["l1p"].value, L1P_BYTES)
+    k = wave // 4
+    u = (wave % 4) * WAVE + lane
+    r, nb = u % 32, u // 32
+    t, hh, r8 = r // 16, (r % 16) // 8, r % 8
+    blk = sub_ + my_cpt * k
+    okk = live & (blk < DN_T)
+    blkc = fx.min(blk, fx.Int32(DN_T - 1))
+    n_rounds = live.select((P + (L1_RED_U - 1)) // L1_RED_U, fx.Int32(0))
+    for pas in range_constexpr(2):
+        nn = nb + 4 * pas
+        oke = okk & (nn < n)
+        eoff = (t * 2 + hh) * (L1_COLS * 8) + nn * 8 + r8
+        acc = fx.Float32(0.0)
+        rr = fx.Int32(0)
+        while rr < n_rounds:
+            vals = []
+            for i in range_constexpr(L1_RED_U):
+                p = rr * L1_RED_U + i
+                segp = (p == 0).select(seg0, s_lo + p)
+                off = (oke & (p < P)).select((segp * DN_T + blkc) * L1_SR_FLOATS + eoff, fx.Int32(L1P_BYTES // 4))
+                vals.append(fx.Float32(bo.buffer_load(rp, off, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV)))
+            for i in range_constexpr(L1_RED_U):
+                acc = acc + vals[i]
+            rr = rr + 1
+        if oke:
+            fx.ptr_store(acc, c["red"] + (((k * 2 + t) * WAVE + nn + 16 * hh) * ACC + r8))
+    lds_barrier()  # the items' sums in ``red``
+    if (wave % 4 == 0) & okk:
+        V8F = fx.Vector.make_type(ACC, fx.Float32)
+        acc0 = fx.Vector(fx.ptr_load(c["red"] + (((k * 2) * WAVE + lane) * ACC), result_type=V8F))
+        acc1 = fx.Vector(fx.ptr_load(c["red"] + (((k * 2 + 1) * WAVE + lane) * ACC), result_type=V8F))
+        dn_epilogue(c, [acc0, acc1], e, col0, n, blkc)
 
 
 # ---------------------------------------------------------------- bf16 experts in place (layers 0 / 61)
@@ -4804,8 +5162,10 @@ def fin_push_first(c, t, col, vals, act, owner, rs):
 
 
 def trace_release(c):
-    """``release_stores`` in trace builds only (a stamp after it times the wave's stores' completion)."""
-    if const_expr(c.get("trace_on", False)):
+    """``release_stores`` in trace builds with SGLANG_AMD_MONO_TRACE_WAITS=1 only (a stamp after it times the wave's
+    stores' completion). By default a trace build does not wait (device.TRACE_WAITS): the wait held the 128 unpool
+    CTAs ~3.9 us after their pushes, so a traced K1 (whose last GEMV partials come from those CTAs) ran late."""
+    if const_expr(c.get("trace_on", False) and TRACE_WAITS):
         release_stores()
 
 
@@ -5810,7 +6170,7 @@ def stage_unpool(c, first_w):
     assert S % unp_tokens(S) == 0, S  # a job is one whole pass
     task0, _, _ = unp_gtask(c, 0)
     live = (task0 >= 0) & (task0 < b["unp_jobs"])
-    bid = c["bid"]
+    bid = c.get("fbid", c["bid"])  # (K3_FDIE: the post-dn id)
     fin = (bid >= b["fin0"]) & (bid < b["unp0"])
     if const_expr(PF_UNP):
         # the CTAs without a fin task: the unpooler into GL2 once the rank's dn reads are over
@@ -6531,7 +6891,17 @@ def run_k3(
         else:
             stage_ug_r(c, n_tiles, issued=early)
         stamp(c, 3)  # this CTA's ug items done
-        if const_expr(K3_DNQ):
+        if const_expr(l1_on(S)):
+            if n_tiles <= L1_TILES:
+                stage_l1_dn(c, n_tiles)
+                stamp(c, 12)  # (L1FFN) this CTA's partials and their flags out
+                stage_l1_red(c, n_tiles)
+            else:
+                if const_expr(K3_DNQ):
+                    stage_dn_a(c, n_tiles)
+                else:
+                    stage_dn_r(c, n_tiles)
+        elif const_expr(K3_DNQ):
             stage_dn_a(c, n_tiles)
         else:
             stage_dn_r(c, n_tiles)
@@ -6548,6 +6918,11 @@ def run_k3(
         (stage_dn2 if K3_SLOTS == 2 else stage_dn)(c, n_tiles, dn_first)
     stamp(c, 4)  # this CTA's dn items done
     drf = b.get("drf", False)
+    if const_expr(K3_FDIE):
+        # (K3_FDIE) the fin / unpool / bnd roles by die: every role test below takes the post-dn id
+        assert not (drf or UNP_FULL or K3_UP3 or yd_fin), "K3_FDIE: the UNP_FULL=0 stage_fin / stage_unpool form"
+        c["fbid"] = k3_fslot(bid)
+        bid = c["fbid"]
     if const_expr(drf):
         # (K3_DRF) the fin task a die: this CTA's role from its die (the launch's rotation, read once)
         assert yd_fin, "K3_DRF: the YD fin form"

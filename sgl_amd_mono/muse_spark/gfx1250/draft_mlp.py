@@ -35,6 +35,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
@@ -44,8 +45,10 @@ from sgl_amd_mono.common.epoch import kernel_symbol
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf2_f32,
+    bf16_pair,
     bf16_round,
     butterfly,
+    fresh,
     hw_exp2,
     hw_rsq,
     lane_gather,
@@ -63,7 +66,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import POLL_MAX, Addr, Mailbox, preg, sreg
+from sgl_amd_mono.common.sync import POLL_MAX, Addr, Mailbox, preg, shift, sreg
 from sgl_amd_mono.muse_spark import (
     TP,  # a build's TP degree unless its key names another (``tp``)
 )
@@ -72,7 +75,9 @@ from sgl_amd_mono.muse_spark.gfx1250.config import LOG2E, MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     TRACE_LAYERS,
     TRACE_SLOTS,
+    acquire_loads,
     async_copy16,
+    hw_rotation,
     l2_prefetch,
     lds_addr,
     lds_load16,
@@ -83,6 +88,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     wait_lds_dma,
     wstamp,
 )
+from sgl_amd_mono.muse_spark.gfx1250.die import rank_up
 
 BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
@@ -200,6 +206,120 @@ PUSH_IDLE_ROWS = 8
 # rows go to ``dpart`` and the TP sum's CTA adds its column block's KD partials in part order. 1: each CTA the
 # whole K of its column block (``down_kparts``: where the intermediate does not split so)
 DOWN_KPARTS = 8
+# SGLANG_AMD_MONO_MUSE_D8MLP (lanes DR3 / FDR "D8 MLP", default 0 = off): at D8_ROWS rows on TP D8_TP shapes (any
+# other width or TP builds as without it) D-MLP runs ``run_dmlp_d8``, die = shard for the gate / up, the act and the
+# down GEMV. The front (the norm, the coefficient GEMV) takes K part v % K_PARTS on CTA v = (bid + c) & 255 with
+# bits 2 and 4 swapped (c: ``hw_rotation``), so each K part has CTAs on both base dies; CTA v < 2 K_PARTS (one a K
+# part a die) runs conv0 and publishes its hc slice (8 KB, ``dm_hc``) and a flag (``dm_hcf``).
+# TP 8 (I 3584): today's down GEMV is whole-K a CTA with D8_WK = 7 wave groups of D8_KW K, its fp32 partials summed
+# in group order from 0 (``gemv``). Die 0 takes groups 0 .. D8_G0 - 1 (dims 0 .. 2047), die 1 the rest (2048 ..
+# 3583), and each die's CTAs own the act dims of its groups: D8_DIMS[die] dims at die rank r (``d8_dims``), their
+# gate and up rows over the whole K (wave w: K part w, 16 steps from 0, at the WMMA row slot dim % 16, as today's
+# gate / up CTA of K part w with its wk 1), the 16 waves' partials summed in part order from 0 and the act as
+# ``stage_act``: the same bits at the same ``act`` pairs, every act a down CTA reads made on its own die. A CTA and
+# its twin bid ^ 4 (the other die, the same die rank) both compute their die's groups of both column blocks
+# (``d8_down``); die 0 sums its groups in order (s = p0 + .. + p3), die 1 keeps p4, p5, p6, and over a twin hop
+# (``dm_twin``) each column block's owner gets the other half: ((s + p4) + p5) + p6, today's order and bits.
+D8MLP = os.environ.get("SGLANG_AMD_MONO_MUSE_D8MLP", "0") == "1"
+
+
+# SGLANG_AMD_MONO_MUSE_FDR_CP (lane FDR "CP", default 0 = off): where a rank's coefficient rows are all its own
+# (``coef_shard`` without peers) and no plain ``coef_out`` tensor is asked for, the readers of the coefficients poll
+# the K parts' partials (``cpart``) and sum them in part order from part 0 (``cp_sum``: ``stage_coef_reduce``'s
+# arithmetic, the same bits): conv0 side 0, conv1 side 1. One hand-off fewer before conv0 (no reduce stage, no
+# ``coef`` region read).
+FDR_CP = os.environ.get("SGLANG_AMD_MONO_MUSE_FDR_CP", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_FDR_CTS (lane FDR P9, default 0 = off; D8MLP + FDR_CP, rows <= 8): the consumer-side TP sum. D-MLP's
+# norm does not wait for D-post's attn_out flags: each CTA sums the ranks' pushed pairs of its own K part's 512 columns
+# from the D-post box (``sum_partials``, rank order) and applies conv1 over the part's groups as the column owners do
+# (``cts_kpart``: the same function a pair), so the owner -> consumer hop is gone and the bits are today's.
+FDR_CTS = os.environ.get("SGLANG_AMD_MONO_MUSE_FDR_CTS", "0") == "1"
+KG = K_PART // GROUP  # convolution groups a K part (32)
+
+# SGLANG_AMD_MONO_MUSE_DRH_BAR (lane DRH "D2", default 0 = off): the draft's workgroup barriers that only hand LDS
+# over (or end a stage whose LDS the next stage reuses) wait for this wave's LDS operations only (``lds_barrier``).
+# ``gpu.barrier`` lowers to s_wait_storecnt (+ dscnt) + s_barrier on gfx1250 (ISA of the served ddraft), so every
+# wave waited there for its global stores to be acknowledged: pushes, tagged puts, flag stores (a cross-node round
+# trip after a TP-sum push). Kept as ``gpu.barrier``: every barrier that orders global stores before a flag
+# (``release_stores`` + barrier + put), the norm's r_out stores before its tagged ss puts (``stage_norm``), the final
+# norm and D-FC. The swapped barriers guard LDS only; the data other CTAs read is tagged (data as flag) or flagged
+# with its own release, so the bits do not change.
+# DRH_BAR=2 adds D2b: after a TP sum in the idle-push form (``tp_sum_conv1``: waves WAVES - W .. only push, the sum and
+# conv1's ``out`` stores are in the waves before them), the release before the CTA's flag waits in the storing waves
+# only; the pushing waves (their pushes are tagged words their readers poll) do not wait for their cross-node acks.
+DRH_BAR = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_BAR", "0"))
+assert DRH_BAR in (0, 1, 2), DRH_BAR
+
+
+def knob_key() -> tuple:
+    """The import-time knobs above that are set (``FDR_C1``, ``D8MLP``, ``FDR_CP``), as JIT cache key pairs to append
+    to ``key_tuple``'s: none at their defaults, so the default keys are unchanged, and a cache shared between arms
+    serves each arm its own kernels."""
+    kv = (("fdr_c1", FDR_C1), ("d8mlp", int(D8MLP)), ("fdr_cp", int(FDR_CP)), ("fdr_cts", int(FDR_CTS)), ("drh_bar", DRH_BAR), ("drh_ring3", int(DRH_RING3)), ("drh_pf1", int(DRH_PF1)), ("drh_actf", DRH_ACTF), ("drh_ctsp", int(DRH_CTSP)))
+    return tuple((k, v) for k, v in kv if v)
+
+
+def cp_on(c: dict) -> bool:
+    """(``FDR_CP``) whether this context's coefficient readers poll the K parts' partials (a Python bool)."""
+    return bool(c.get("cp")) and c.get("coef_out") is None
+
+
+def cp_sum(c, cpart, t, row):
+    """(``FDR_CP``) this rank's coefficient (token ``t``, ``row``): the K parts' partials in ``cpart`` polled in one
+    batch, summed in part order from part 0 as ``stage_coef_reduce`` sums them."""
+    got = c["poll"]([(cpart, (kp * MAX_TOKENS + t) * COEF_ROWS + row, 1) for kp in range(K_PARTS)], K_PARTS)
+    v = got[0][0].bitcast(fx.Float32)
+    for kp in range(1, K_PARTS):
+        v = v + got[kp][0].bitcast(fx.Float32)
+    return v
+
+D8_ROWS = 8  # the width D8 builds for (S = 8: a token a thread's hc chunk, 512 of them)
+D8_TP = 8
+# SGLANG_AMD_MONO_MUSE_DRH_RING3 (lane DRH "P6", default 0 = off): D-MLP's GEMV rings at TP 8 three units a wave
+# (``mlp_ring``: 2 today, 4 does not fit) and D8's gate / up ring three (the hc parts then end at exactly LDS_BYTES).
+# One more unit in flight a wave: the streams' in-flight bytes a CU go 128 -> 192 KB (gate / up at 73 % of the HBM
+# floor, down at 78 % [M trc1]). Only when copies issue changes; every unit is consumed in the same order: bitwise.
+DRH_RING3 = os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_RING3", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_DRH_PF1 (lane DRH "POLLQ-1", default 0 = off): poll first, copies after (B-proto P4; [M DR2]
+# poll-first 4.32 -> 1.44 us at a target level). D-pre's and D-MLP's coefficient-GEMV ring head goes out after the x-in
+# flag poll instead of before it: a gfx1250 poll queues behind the wave's own async copies (16 a wave here, ~1.7 us to
+# land), while the K part's 16 producers' flags are in ~0.5-1 us after this CTA's own previous stage. The head stays in
+# flight over the norm's ss round. Not with FDR_CTS at D-MLP (its x-in is the cross-node pair poll, which covers the head).
+# Only the issue point moves: bitwise.
+DRH_PF1 = os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_PF1", "0") == "1"
+D8_RING = 3 if DRH_RING3 else 2  # the gate / up ring a wave (units; = the D-MLP ring at TP 8): the hc parts take the LDS past it
+D8_WK = 7  # the TP 8 down GEMV's K groups (``gemv_wk(MAXG, 3584)``)
+D8_KW = 512  # a group's K
+D8_G0 = 4  # groups on die 0 (dims 0 .. D8_G0 D8_KW - 1); die 1 the other D8_WK - D8_G0
+D8_DIMS = (16, 12)  # act dims a CTA on die 0 / 1: its groups' K / (BLOCKS / 2)
+D8_HC = D8_ROWS * K_PART * 2  # a K part's hc slice (bytes)
+D8_HC_LDS = WAVES * D8_RING * UNIT_BYTES  # the hc parts' LDS offset (wave w's part at + w D8_HC)
+D8_FLAG = 16  # pairs between two hc flags (a 128 B line a flag)
+D8_TW = 2 * ROWS  # rows of a column block (MAXG groups of 16) in a twin message
+# SGLANG_AMD_MONO_MUSE_DRH_ACTF (lane DRH "DM2-act", default 0 = off; D8MLP only): the act hand-off (gate / up owners ->
+# their die's down CTAs) as values + one flag a producer CTA (B-proto P1, DR2 X2 [M r1b npes 1: flags + coarse reads beat
+# device-scope tagged pairs, -28.5 us/launch for two such hand-offs]) instead of tagged pairs. A producer (die d, die rank
+# r) stores its nd dims of every token as bf16 pairs in slot [layer][d][r][token][16 dims] (a 256 B block: its own two
+# lines, so no line mixes values of two flags), waits for every store (release_stores), a barrier, then its flag (a line
+# each, the layer's tag). A down CTA polls its die's 128 flags (one a thread), then reads the values: 1 = device-scope
+# loads (no cache maintenance), 2 = plain loads after one ``global_inv scope:SCOPE_DEV`` a CTA (the KB acquire_cta form).
+# Each layer has its own slot (no address is read twice in a launch). The same values in the same LDS rows: bitwise.
+DRH_ACTF = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_ACTF", "0"))
+assert DRH_ACTF in (0, 1, 2), DRH_ACTF
+ACTF_RANKS = 128  # producers a die (die ranks)
+ACTF_ROW = 32  # bytes a (producer, token) row: 16 bf16 dims (die 1 fills 12)
+ACTF_SLOT = 2 * ACTF_RANKS * 8 * ACTF_ROW  # a layer's values [die][rank][token][16 dims] at 8 rows: 64 KB
+ACTF_SLOTS = 5  # a slot a draft layer (draft_layer.LAYERS)
+ACTF_VBYTES = ACTF_SLOTS * ACTF_SLOT
+ACTF_FL = 16  # pairs between two flags (a 128 B line a flag)
+# SGLANG_AMD_MONO_MUSE_DRH_CTSP (lane DRH "CTS-pre", default 0 = off; needs FDR_CP, D8MLP, the one-hop TP sum): FDR_CTS at
+# the D-pre front. In layers 1-4 D-pre does not wait for the previous layer's out flags: each CTA sums its K part's columns
+# from the previous D-MLP's box (the ranks' pushed pairs, rank order, ``sum_partials``) and applies that D-MLP's conv1 (its
+# side-1 coefficient partials, ``cp_sum``, and the previous layer's base taps) as the column owners do (``cts_kpart``), into
+# the LDS rows the norm reads. Its polls take the previous layer's tag. The owners still store out (the final norm reads it).
+# The same function a pair as the owners': bitwise.
+DRH_CTSP = os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_CTSP", "0") == "1"
+assert D8_DIMS[0] * (BLOCKS // 2) == D8_G0 * D8_KW and D8_DIMS[1] * (BLOCKS // 2) == (D8_WK - D8_G0) * D8_KW
 assert K_PARTS * K_PART == H and BLOCKS % K_PARTS == 0 and GROUPS % K_PARTS == 0
 assert THREADS % CL == 0 and UNIT_CHUNKS == 16 and COPIES * WAVE == ROWS * UNIT_CHUNKS
 # a K part's columns are exactly the column blocks of its RGS CTAs (``col_block``)
@@ -225,6 +345,17 @@ def down_kparts(tp: int = TP) -> int:
     )
 
 
+def d8_on(tokens: int, tp: int = TP) -> bool:
+    """Whether a D-MLP of ``tokens`` rows at TP ``tp`` runs ``run_dmlp_d8`` (``D8MLP``)."""
+    return (
+        D8MLP and not MLPC and tokens == D8_ROWS and tp == D8_TP and down_kparts(tp) == 1
+        and down_chunks(tokens, tp) == 1 and inter(tp) == D8_WK * D8_KW and gemv_wk(MAXG, inter(tp)) == D8_WK
+        and BLOCKS == 256 and WAVES == K_PARTS and WAVE == 32 and GROUPS == 2 * BLOCKS and MAXG == 2
+        and mlp_ring(tokens, tp) == D8_RING and D8_HC_LDS + K_PARTS * D8_HC <= LDS_BYTES
+        and WAVES // D8_G0 >= 2 * MAXG and WAVES // (D8_WK - D8_G0) >= 2 * MAXG
+    )  # fmt: skip
+
+
 def token_tiles(s: int) -> int:
     return -(-s // TILE)
 
@@ -245,7 +376,7 @@ def _wk(max_tiles: int, klen: int, wk=None) -> int:
     """``gemv_wk``, or a pinned ``wk`` (``coef_wk``): K ranges of whole KC units, WAVES / wk tile strides."""
     if wk is None:
         return gemv_wk(max_tiles, klen)
-    assert klen % (wk * KC) == 0 and WAVES % wk == 0, (klen, wk)
+    assert klen % (wk * KC) == 0 and WAVES // wk >= 1, (klen, wk)
     return wk
 
 
@@ -265,18 +396,22 @@ def dm_scratch_layout(tp: int = TP) -> dict:
     squares, the coefficient partials and sums, the gate / up partials, the
     activations (bf16 pairs), the trace."""
     i = inter(tp)
-    return pair_layout(
-        [
-            ("dm_ss", SS_COPIES * K_PARTS * MAX_TOKENS),
-            ("dm_cpart", K_PARTS * MAX_TOKENS * COEF_ROWS),
-            ("dm_coef", MAX_TOKENS * COEF_ROWS),
-            ("dm_gpart", K_PARTS * MAX_TOKENS * 2 * i),
-            ("dm_act", MAX_TOKENS * i // 2),
-            ("dm_dpart", DOWN_KPARTS * MAX_TOKENS * H),
-            ("dm_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
-        ],
-        align=256,
-    )
+    regions = [
+        ("dm_ss", SS_COPIES * K_PARTS * MAX_TOKENS),
+        ("dm_cpart", K_PARTS * MAX_TOKENS * COEF_ROWS),
+        ("dm_coef", MAX_TOKENS * COEF_ROWS),
+        ("dm_gpart", K_PARTS * MAX_TOKENS * 2 * i),
+        ("dm_act", MAX_TOKENS * i // 2),
+        ("dm_dpart", DOWN_KPARTS * MAX_TOKENS * H),
+        ("dm_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
+    ]
+    if D8MLP and tp == D8_TP:
+        # (``D8MLP``, past the others: their offsets as without it) the owners' hc slices [die][K part] (raw bf16, no
+        # tags: ordered by the flags) and their flags (a line each)
+        regions += [("dm_hc", 2 * K_PARTS * D8_HC // 8), ("dm_hcf", 2 * K_PARTS * D8_FLAG)]
+        # the twin messages: receiver CTA b's [3][D8_ROWS][D8_TW] fp32 values (die 0 sends one, die 1 three)
+        regions += [("dm_twin", BLOCKS * 3 * D8_ROWS * D8_TW)]
+    return pair_layout(regions, align=256)
 
 
 def dm_sym_layout(npes: int) -> dict:
@@ -319,6 +454,8 @@ def coef_shard(c: dict, npes: int, rank, own=None, peers=None) -> dict:
     c.update(c_rows=rows, c_tiles=rows // ROWS)
     if peers is None:
         c.update(coef_row0=0, coef_puts=[c["coef"]])
+        if FDR_CP:
+            c["cp"] = True  # (``cp_on``: unless a plain ``coef_out`` is asked for)
         if FDR_C1 == 2 and c["tp"] == 8:
             # (C1p) the TP 8 shard's K split: its CTAs' row tiles, 8 ranks' share
             c["coef_wk"] = gemv_wk(-(-(COEF_ROWS // 8) // ROWS // RGS), K_PART)
@@ -415,7 +552,11 @@ def _lds_bytes(S: int, tp: int, chunks: int, ring: int = RING) -> int:
 def mlp_ring(tokens: int, tp: int = TP) -> int:
     """D-MLP's GEMV ring depth: ``MLP_RING`` where its LDS has room, else ``RING``."""
     ch = down_chunks(tokens, tp)
-    return MLP_RING if _lds_bytes(tokens, tp, ch, MLP_RING) <= LDS_BYTES else RING
+    if _lds_bytes(tokens, tp, ch, MLP_RING) <= LDS_BYTES:
+        return MLP_RING
+    if DRH_RING3 and _lds_bytes(tokens, tp, ch, 3) <= LDS_BYTES:
+        return 3
+    return RING
 
 
 def down_chunks(tokens: int, tp: int = TP) -> int:
@@ -435,6 +576,45 @@ def dm_lds(tokens: int, tp: int = TP):
     S = tokens
     XI = _xa_cols(tp, down_chunks(S, tp))  # a token's LDS row: h and hc, later a
     RB = WAVES * mlp_ring(S, tp) * UNIT_BYTES
+    if d8_on(S, tp):
+        # (``D8MLP``) today's fields and a pad to D8_HC_LDS + K_PARTS D8_HC: in the gate / up phase the waves'
+        # rings take the first D8_HC_LDS bytes and the hc parts the rest (over red, xa, the small fields and the
+        # pad, none live then)
+        KCF = S * TAPS * KG if FDR_CTS else 0  # (``FDR_CTS``) side 1's deltas of the K part's groups
+        used = RB + RED_FLOATS * 4 + S * XI * 2 + (S * K_PARTS + 2 * S + S + S * MAXC + S * TAPS * MAXG + KCF) * 4
+        PAD = max(16, (D8_HC_LDS + K_PARTS * D8_HC - used + 15) // 16 * 16)
+        assert used % 16 == 0 and S * XI * 2 % 16 == 0 and D8_HC_LDS <= RB and used + PAD <= LDS_BYTES, (used, PAD)
+
+        if FDR_CTS:
+
+            @fx.struct
+            class LdsD8C:
+                ring: fx.Array[fx.Int32, RB // 4, 16]
+                red: fx.Array[fx.Float32, RED_FLOATS, 16]
+                xa: fx.Array[fx.BFloat16, S * XI, 16]
+                ssl: fx.Array[fx.Float32, S * K_PARTS, 16]
+                ssw: fx.Array[fx.Float32, S * 2, 16]
+                nf: fx.Array[fx.Float32, S, 16]
+                dbuf: fx.Array[fx.Float32, S * MAXC, 16]
+                cf1: fx.Array[fx.Float32, S * TAPS * MAXG, 16]
+                kcf1: fx.Array[fx.Float32, KCF, 16]
+                d8pad: fx.Array[fx.Int32, PAD // 4, 16]
+
+            return LdsD8C
+
+        @fx.struct
+        class LdsD8:
+            ring: fx.Array[fx.Int32, RB // 4, 16]
+            red: fx.Array[fx.Float32, RED_FLOATS, 16]
+            xa: fx.Array[fx.BFloat16, S * XI, 16]
+            ssl: fx.Array[fx.Float32, S * K_PARTS, 16]
+            ssw: fx.Array[fx.Float32, S * 2, 16]
+            nf: fx.Array[fx.Float32, S, 16]
+            dbuf: fx.Array[fx.Float32, S * MAXC, 16]
+            cf1: fx.Array[fx.Float32, S * TAPS * MAXG, 16]
+            d8pad: fx.Array[fx.Int32, PAD // 4, 16]
+
+        return LdsD8
 
     @fx.struct
     class Lds:
@@ -451,6 +631,9 @@ def dm_lds(tokens: int, tp: int = TP):
 
 
 def dm_lds_bytes(tokens: int, tp: int = TP) -> int:
+    if d8_on(tokens, tp):  # (``D8MLP``: ``dm_lds``'s padded struct)
+        used = _lds_bytes(tokens, tp, down_chunks(tokens, tp), mlp_ring(tokens, tp)) - 8 * 16
+        return used + max(16, (D8_HC_LDS + K_PARTS * D8_HC - used + 15) // 16 * 16)
     return _lds_bytes(tokens, tp, down_chunks(tokens, tp), mlp_ring(tokens, tp))
 
 
@@ -577,7 +760,7 @@ def publish_lines(c, rows_at, tile, acc):
 @flyc.jit
 def gemv(
     c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int, xb_of, publish, pre=False, rows_at=None,
-    slot0: int = 0, chain=None, tmap=None, wk=None,
+    slot0: int = 0, chain=None, tmap=None, wk=None, fold=None,
 ):  # fmt: skip
     """Rows ``16 tile_lo`` .. ``16 (tile_lo + n_tiles)`` of the row-major bf16 matrix
     ``w`` [*, width] over K ``k0`` .. ``k0 + klen`` against every token (``xb_of``:
@@ -596,7 +779,10 @@ def gemv(
     (issued after this GEMV's head, into the slots it leaves free); each slot this GEMV frees with no unit
     of its own left takes the next GEMV's following unit, up to n_next in all (the next GEMV's slot0 =
     (NU + slot0) % RING, its ``pre`` head). A unit's wait counts the next GEMV's copies issued so far. ``tmap``
-    (``S1SHARD``): tile index -> the row tile its units load (``publish`` gets the tile index's rows)."""
+    (``S1SHARD``): tile index -> the row tile its units load (``publish`` gets the tile index's rows). ``fold``
+    (``D8MLP``, WK > 1): ``fold(i, at)`` in place of round i's wave-order sum and publish, between the round's two
+    barriers; ``at(wtt, k, tk, rr)``: the LDS address of K range k's fp32 partial of (tile wtt of the round, token
+    tk, row rr)."""
     S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     red = c["red"]
     wstamps = c.get("wt_gemv", False)
@@ -672,32 +858,39 @@ def gemv(
                             acc[tt],
                             red + (((wt * WK + wk) * TT + tt) * 256 + lane * ACC),
                         )
-                gpu.barrier()
-                n_out = WT * ROWS * S
-                for p in range_constexpr(-(-n_out // THREADS)):
-                    idx = tid + p * THREADS
-                    # rows fastest: 16 lanes store a token's 128 B of pairs
-                    rr = idx % ROWS
-                    tk = (idx // ROWS) % S
-                    wtt = idx // (S * ROWS)
-                    if (idx < n_out) & (wtt + WT * i < n_tiles):
-                        ln = (rr // 8) * 16 + tk % TILE
-                        v = fx.Float32(0.0)
-                        for k in range_constexpr(WK):
-                            v = v + fx.ptr_load(
-                                red
-                                + (
-                                    ((wtt * WK + k) * TT + tk // TILE) * 256
-                                    + ln * ACC
-                                    + rr % 8
+                hand_barrier()
+                if const_expr(fold is not None):
+
+                    def at(wtt, k, tk, rr):
+                        return red + (((wtt * WK + k) * TT + tk // TILE) * 256 + ((rr // 8) * 16 + tk % TILE) * ACC + rr % 8)  # fmt: skip
+
+                    fold(i, at)
+                else:
+                    n_out = WT * ROWS * S
+                    for p in range_constexpr(-(-n_out // THREADS)):
+                        idx = tid + p * THREADS
+                        # rows fastest: 16 lanes store a token's 128 B of pairs
+                        rr = idx % ROWS
+                        tk = (idx // ROWS) % S
+                        wtt = idx // (S * ROWS)
+                        if (idx < n_out) & (wtt + WT * i < n_tiles):
+                            ln = (rr // 8) * 16 + tk % TILE
+                            v = fx.Float32(0.0)
+                            for k in range_constexpr(WK):
+                                v = v + fx.ptr_load(
+                                    red
+                                    + (
+                                        ((wtt * WK + k) * TT + tk // TILE) * 256
+                                        + ln * ACC
+                                        + rr % 8
+                                    )
                                 )
-                            )
-                        publish((tile_lo + wtt + WT * i) * ROWS + rr, tk, v)
-                gpu.barrier()  # ``red`` is reused by the next round
+                            publish((tile_lo + wtt + WT * i) * ROWS + rr, tk, v)
+                hand_barrier()  # ``red`` is reused by the next round
     if const_expr(wstamps):
         wstamp(c, 3)
     rocdl.s_wait_dscnt(0)
-    gpu.barrier()  # the B rows and the rings are free for the next stage
+    hand_barrier()  # the B rows and the rings are free for the next stage
 
 
 def gemv_prefetch(
@@ -874,15 +1067,18 @@ def chan_lanes(c):
 
 # ---------------------------------------------------------------- S0: the norm, the coefficient GEMV
 @flyc.jit
-def stage_norm(c, kp, add_first=None):
+def stage_norm(c, kp, add_first=None, nb=None, xk=None, xk_global=None):
     """res' = bf16(res + attn_out) on this K part (``add_first``: a traced flag, res'
     is x itself when set), written out by the part's first CTA, the K part's sums of
     squares published by it, every part's polled; h = RMSNorm(res + attn_out) w ->
     ``xh`` (LDS rows of XP). As SGLang's fused add + RMSNorm (aiter's), the norm reads
     the fp32 sum, not res': the bf16 rounding of a massive channel's residual moves
     every h by its share of the sum of squares and that channel's h by up to 2^-9.
-    Arguments: ``c["norm"]`` = (res, x, w, res_out) addresses."""
+    Arguments: ``c["norm"]`` = (res, x, w, res_out) addresses. ``nb`` (``D8MLP``): the
+    CTA index the part's CTAs are counted by (``run_dmlp_d8``'s v), not ``bid``."""
     S, tid, bid = c["S"], c["tid"], c["bid"]
+    if const_expr(nb is not None):
+        bid = nb
     put, ssl, ssw, nf, xh = c["put"], c["ssl"], c["ssw"], c["nf"], c["xh"]
     a_res, a_x, a_w, a_out = c["norm"]
     cl, t0 = chan_lanes(c)
@@ -896,7 +1092,14 @@ def stage_norm(c, kp, add_first=None):
     rp = []
     for j in range_constexpr(NP):
         t = fx.min(t0 + TPP * j, S - 1)
-        xv = fx.Vector(bo.buffer_load(r_x, (t * H + ch) // 2, vec_width=4, dtype=T.i32, cache_modifier=xcm)).bitcast(fx.BFloat16)  # fmt: skip
+        if const_expr(xk is None):
+            xv = fx.Vector(bo.buffer_load(r_x, (t * H + ch) // 2, vec_width=4, dtype=T.i32, cache_modifier=xcm)).bitcast(fx.BFloat16)  # fmt: skip
+        elif const_expr(xk_global is None):  # (``FDR_CTS``) the K part's x rows this CTA summed (LDS, pitch XP)
+            xv = fx.Vector(fx.ptr_load(xk + (t * XP + 8 * cl), result_type=fx.Vector.make_type(8, fx.BFloat16)))
+        else:  # (``DRH_CTSP``) the LDS rows, or x itself where ``xk_global`` (a traced flag: the first layer) holds
+            xg = fx.Vector(bo.buffer_load(r_x, (t * H + ch) // 2, vec_width=4, dtype=T.i32, cache_modifier=xcm)).bitcast(fx.BFloat16)  # fmt: skip
+            xl = fx.Vector(fx.ptr_load(xk + (t * XP + 8 * cl), result_type=fx.Vector.make_type(8, fx.BFloat16)))
+            xv = fx.Vector.from_elements([xk_global.select(xg[e], xl[e]) for e in range(8)], fx.BFloat16)
         rv = fx.Vector(bo.buffer_load(r_res, (t * H + ch) // 2, vec_width=4, dtype=T.i32, cache_modifier=xcm)).bitcast(fx.BFloat16)  # fmt: skip
         if const_expr(add_first is None):
             s8 = [fx.Float32(rv[e]) + fx.Float32(xv[e]) for e in range(8)]
@@ -934,14 +1137,14 @@ def stage_norm(c, kp, add_first=None):
         lambda idx: [(c["ss"], (cp0 + idx % K_PARTS) * MAX_TOKENS + idx // K_PARTS, 1)],
         lambda idx, got: fx.ptr_store(got[0][0].bitcast(fx.Float32), ssl + idx),
     )  # fmt: skip
-    gpu.barrier()
+    hand_barrier()
     stamp(c, 13)  # every part's sums of squares in
     if tid < S:
         tot = fx.ptr_load(ssl + tid * K_PARTS)
         for p in range_constexpr(1, K_PARTS):
             tot = tot + fx.ptr_load(ssl + (tid * K_PARTS + p))
         fx.ptr_store(hw_rsq(tot / float(H) + EPS), nf + tid)
-    gpu.barrier()
+    hand_barrier()
     for j in range_constexpr(NP):
         t = t0 + TPP * j
         if t < S:
@@ -950,7 +1153,7 @@ def stage_norm(c, kp, add_first=None):
                 [rp[j][e] * f * fx.Float32(wv[e]) for e in range(8)], fx.Float32
             ).to(fx.BFloat16)
             fx.ptr_store(hv, xh + (t * XP + 8 * cl))
-    gpu.barrier()
+    hand_barrier()
 
 
 def kpart_tiles(c, total_tiles: int, bid):
@@ -1057,6 +1260,23 @@ def conv0_base(c, kp):
 
 
 @flyc.jit
+def cp_conv0_deltas(c, kp):
+    """(``FDR_CP``) side 0's deltas of K part ``kp``'s groups for every token -> ``red`` [token][tap][group of the
+    part] (fp32), a thread an item (``cp_sum``)."""
+    S, tid, red = c["S"], c["tid"], c["red"]
+    GP = K_PART // GROUP
+    N = S * TAPS * GP
+    hand_barrier()  # (the coefficient GEMV's last reads of ``red`` are done)
+    for q in range_constexpr(-(-N // THREADS)):
+        idx = fx.min(tid + q * THREADS, N - 1)
+        t, tap, g = idx // (TAPS * GP), (idx // GP) % TAPS, idx % GP
+        v = cp_sum(c, c["cpart"], t, (0 * TAPS + tap) * GROUPS + kp * GP + g)
+        if tid + q * THREADS < N:
+            fx.ptr_store(v, red + idx)
+    hand_barrier()
+
+
+@flyc.jit
 def stage_conv0(c, kp, b0):
     """``xhc`` <- conv0(``xh``) on this K part: coefficient = base[0][tap][channel]
     (``b0``: ``conv0_base``) + delta[token][0][tap][group], tap 1 reads the block's
@@ -1066,13 +1286,19 @@ def stage_conv0(c, kp, b0):
     V8B = fx.Vector.make_type(8, fx.BFloat16)
     cl, t0 = chan_lanes(c)
     g = cl // 2  # the thread's group within the part (eight channels: half a group)
+    if const_expr(cp_on(c)):
+        cp_conv0_deltas(c, kp)
     for j in range_constexpr(-(-S // TPP)):
         t = fx.min(t0 + TPP * j, S - 1)
         tp = fx.max(t - 1, fx.Int32(0))
-        got = poll(
-            [(c["coef"], t * COEF_ROWS + (0 * TAPS + tap) * GROUPS + kp * GP + g, 1) for tap in range(TAPS)]
-        )  # fmt: skip
-        d0, d1 = got[0][0].bitcast(fx.Float32), got[1][0].bitcast(fx.Float32)
+        if const_expr(cp_on(c)):
+            d0 = fx.ptr_load(c["red"] + ((t * TAPS + 0) * GP + g))
+            d1 = fx.ptr_load(c["red"] + ((t * TAPS + 1) * GP + g))
+        else:
+            got = poll(
+                [(c["coef"], t * COEF_ROWS + (0 * TAPS + tap) * GROUPS + kp * GP + g, 1) for tap in range(TAPS)]
+            )  # fmt: skip
+            d0, d1 = got[0][0].bitcast(fx.Float32), got[1][0].bitcast(fx.Float32)
         hv = fx.Vector(fx.ptr_load(xh + (t * XP + 8 * cl), result_type=V8B))
         pv = fx.Vector(fx.ptr_load(xh + (tp * XP + 8 * cl), result_type=V8B))
         has_prev = (t % BLOCK) >= 1
@@ -1089,7 +1315,7 @@ def stage_conv0(c, kp, b0):
                 fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16),
                 xhc + (t * XP + 8 * cl),
             )
-    gpu.barrier()
+    hand_barrier()
 
 
 @flyc.jit
@@ -1193,7 +1419,7 @@ def stage_down(c, bid, pre=False, slot0=0):
                     [fx.Int32(w) for h in range(2) for w in got[h]], fx.Int32
                 )
                 fx.ptr_store(v.bitcast(fx.BFloat16), xa + (t * XI + 8 * k8))
-        gpu.barrier()
+        hand_barrier()
         if const_expr(ck == 0):
             stamp(c, 9)  # the activations in (the GEMV after)
 
@@ -1205,7 +1431,7 @@ def stage_down(c, bid, pre=False, slot0=0):
                 fx.ptr_store(fx.ptr_load(at) + v, at)
 
         gemv(c, c["w_down"], I, ck * IC, IC, g_lo, n_g, MAXG, lds_rows_b(c, xa, XI), publish, pre and ck == 0, slot0=slot0 if ck == 0 else 0)  # fmt: skip
-    gpu.barrier()
+    hand_barrier()
 
 
 @flyc.jit
@@ -1238,7 +1464,7 @@ def stage_down_kp(c, bid, pre=False, slot0=0):
                 [fx.Int32(w) for h in range(2) for w in got[2 * q + h]], fx.Int32
             )
             fx.ptr_store(v.bitcast(fx.BFloat16), xa + (t * XI + 8 * k8))
-    gpu.barrier()
+    hand_barrier()
     stamp(c, 9)  # the activations in (the GEMV after)
     tiles = H // ROWS // (BLOCKS // KD)
 
@@ -1249,7 +1475,7 @@ def stage_down_kp(c, bid, pre=False, slot0=0):
         return dpart, (kd * MAX_TOKENS + tk) * H
 
     gemv(c, c["w_down"], I, k0, IK, j * tiles, fx.Int32(tiles), tiles, lds_rows_b(c, xa, XI), publish, pre, rows_at, slot0=slot0)  # fmt: skip
-    gpu.barrier()
+    hand_barrier()
 
 
 @flyc.jit
@@ -1270,7 +1496,7 @@ def down_reduce(c, bid):
             v = v + got[kd][0].bitcast(fx.Float32)
         if tid + p * THREADS < N:
             fx.ptr_store(v, dbuf + (t * MAXC + j))
-    gpu.barrier()
+    hand_barrier()
 
 
 def lds_barrier():
@@ -1279,6 +1505,48 @@ def lds_barrier():
     rocdl.s_wait_dscnt(0)
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
+
+
+def hand_barrier():
+    """An LDS hand-off barrier: ``lds_barrier`` with ``DRH_BAR``, else ``gpu.barrier`` (the served form)."""
+    if DRH_BAR:
+        lds_barrier()
+    else:
+        gpu.barrier()
+
+
+def inv_dev():
+    """``global_inv scope:SCOPE_DEV`` and its wait (the agent acquire): this wave drops its CU's / XCD's clean lines, so
+    its later plain loads read what other CTAs stored at device scope before (``DRH_ACTF`` 2)."""
+    llvm.inline_asm(None, [], "global_inv scope:SCOPE_DEV\n s_wait_loadcnt 0x0", "", has_side_effects=True)
+
+
+def idle_push_waves(c, rs_box):
+    """The first pushing wave of ``tp_sum_conv1``'s idle-push form for this build (``rs_box``: the call's third box),
+    or None where the call takes another form. Static: the same test as ``tp_sum_conv1``'s ``idle``."""
+    S, W = c["S"], c["W"]
+    NMAX = MAXG * (GROUP // 2) * S
+    idle = rs_box is None and 1 < W and S <= PUSH_IDLE_ROWS and NMAX <= (WAVES - W) * WAVE
+    return WAVES - W if idle else None
+
+
+@flyc.jit
+def _release_below(c, wp):
+    """(D2b) ``release_stores`` in the waves before ``wp`` only."""
+    if c["wave"] < wp:
+        release_stores()
+
+
+def flag_release(c, wp):
+    """Before a CTA's flag put: every wave's stores out, then the barrier (``release_stores`` + ``gpu.barrier``, the
+    served form). With ``DRH_BAR`` 2 and ``wp`` (``idle_push_waves``) the waves from ``wp`` on (they stored only their
+    tagged pushes) skip the wait and the barrier is an LDS one: the flag still follows every ``out`` store."""
+    if DRH_BAR >= 2 and wp is not None:
+        _release_below(c, wp)
+        lds_barrier()
+    else:
+        release_stores()
+        gpu.barrier()
 
 
 # ---------------------------------------------------------------- S5: the TP sum, conv1, out
@@ -1362,7 +1630,7 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
         if const_expr(rs):
             if mine:
                 d0, d1 = sum_partials(poll, own, pair_at, W)
-                gpu.barrier()  # every thread's reads of ``dbuf`` are done before it is rewritten
+                hand_barrier()  # every thread's reads of ``dbuf`` are done before it is rewritten
                 if live:
                     fx.ptr_store(d0, dbuf + (t * MAXC + 2 * j))
                     fx.ptr_store(d1, dbuf + (t * MAXC + 2 * j + 1))
@@ -1378,14 +1646,14 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
             d0, d1 = sum_partials(poll, own, pair_at, W)
             if const_expr(p == 0):
                 stamp(c, 16)  # (trace) the first pass's partials in
-            gpu.barrier()  # every thread's reads of ``dbuf`` are done before it is rewritten
+            hand_barrier()  # every thread's reads of ``dbuf`` are done before it is rewritten
             if live:
                 fx.ptr_store(d0, dbuf + (t * MAXC + 2 * j))
                 fx.ptr_store(d1, dbuf + (t * MAXC + 2 * j + 1))
     if const_expr(idle):
         lds_barrier()
     else:
-        gpu.barrier()
+        hand_barrier()
     stamp(c, 10)  # the ranks' partials summed (an owner's, with a reduce-scatter)
     if const_expr(rs):
         if mine:
@@ -1445,6 +1713,424 @@ def cf1_item(idx):
     return idx // (TAPS * MAXG), (idx // MAXG) % TAPS, idx % MAXG
 
 
+# ---------------------------------------------------------------- D8MLP: die = shard for the gate / up, act and down
+# (lane FDR 12-24, TP 8 form of DR3's parked WIP; ``run_dmlp_sel`` dispatches here only with SGLANG_AMD_MONO_MUSE_D8MLP=1)
+def d8_roles(c):
+    """(``D8MLP``) this CTA's roles: (v, kp, die, d0, nd). v: the front's CTA index, (bid + c) & 255 with bits 2
+    and 4 swapped (a bijection: K part v % K_PARTS, its RGS row ranges v / K_PARTS as ``kpart_tiles``), so a K
+    part's CTAs are 8 on each base die (the die is bit 2 of bid + c, ``die.die_of``: bit 4 of v); v < 2 K_PARTS
+    owns (K part v % K_PARTS, die v / K_PARTS)'s hc slice. d0, nd: the act dims this CTA computes, ``d8_dims``."""
+    bid = c["bid"]
+    rot = hw_rotation()
+    u = (bid + rot) & (BLOCKS - 1)
+    v = (u & 0xEB) | (((u >> 2) & 1) << 4) | (((u >> 4) & 1) << 2)
+    die = (u >> 2) & 1
+    d0, nd = d8_dims(bid, rot, die)
+    return v, v & (K_PARTS - 1), die, d0, nd
+
+
+def d8_dims(bid, rot, die):
+    """(``D8MLP``) CTA ``bid``'s act dims (first, count): its die's rank r (``die.rank_up``, 0 .. 127) takes
+    D8_DIMS[die] dims from its die's first (die 0: 16 r; die 1: D8_G0 D8_KW + 12 r), so every act a down CTA reads
+    (its die's groups' K) is made on its die."""
+    r = rank_up(bid, rot)
+    d0 = (die == 0).select(r * D8_DIMS[0], fx.Int32(D8_G0 * D8_KW) + r * D8_DIMS[1])
+    nd = (die == 0).select(fx.Int32(D8_DIMS[0]), fx.Int32(D8_DIMS[1]))
+    return d0, nd
+
+
+@flyc.jit
+def d8_gu_act(c, kp, die, v, d0, nd):
+    """(``D8MLP``) the gate / up GEMV and the act of this CTA's nd dims d0 .. for every token.
+
+    The owners (v < 2 K_PARTS) run conv0 on K part ``kp`` (``stage_conv0``) and publish hc as slice v of
+    ``dm_hc`` (a thread a 16 B chunk: [r][token] chunks, r = 4 ks + 2 e + h holding channels 8 (4 ks + 2 h + e) ..
+    + 8: the B operand of WMMA step ks, lane half h, its 16 B half e), whole lines, then their stores' wait, then
+    the flag (``dm_hcf``, under the layer tag). Wave w polls its die's owner of part w and copies that slice into
+    its own LDS part (device scope), then streams its units: tile ti (0 gate rows d0 .., 1 up rows I + d0 ..) x K
+    unit j (128 of part w), a ring of D8_RING; dim d0 + j lands in row slot (d0 + j) % 16 (its slot in today's
+    tile); a slot past the nd live rows (die 1) loads the last live row again (its output is not read). Each tile:
+    16 WMMA steps from 0 over part w (today's gate / up CTA of K part w on that tile, wk 1). The partials go over
+    the rings [tile][wave][lane], and thread (pair i, token t) sums the 16 waves' in wave order from 0 and runs
+    ``stage_act``'s arithmetic -> ``act``."""
+    S, tid, lane, wave, I = c["S"], c["tid"], c["lane"], c["wave"], c["I"]
+    put_bf, act, put = c["put_bf"], c["act"], c["put"]
+    assert S == D8_ROWS and THREADS == S * (K_PART // 8)
+    R = D8_RING
+    ring = lds_addr(c["ring"])
+    mine = ring + wave * (R * UNIT_BYTES)
+    wg = fx.Int64(c["w_gu"])
+    xr = lane // UNIT_CHUNKS  # the copy's row of its pair
+    ch = lane % UNIT_CHUNKS
+    sb = (d0 + xr) & (ROWS - 1)  # copy q's row slot: (sb + 2 q) % 16
+    units = [(ti, j) for ti in range(2) for j in range(K_PART // KC)]
+    NU = len(units)
+
+    def issue(u):
+        ti, j = units[u]
+        kk = fx.Int64(wave * K_PART + j * KC)
+        buf = mine + (u % R) * UNIT_BYTES
+        for q in range_constexpr(COPIES):
+            slot = (sb + 2 * q) & (ROWS - 1)
+            ro = fx.min(xr + 2 * q, nd - 1)  # copy q's dim past d0 (clamped to the live rows)
+            g = wg + (fx.Int64(ti * I + d0 + ro) * H + kk) * 2 + fx.Int64(ch * 16)
+            async_copy16(g, buf + slot * (KC * 2) + ((ch ^ slot) * 16))
+
+    def head():
+        for u in range_constexpr(min(R, NU)):
+            issue(u)
+        rocdl.sched_barrier(0)
+
+    def publish_hc():  # (a function: the dynamic if below only calls)
+        stage_conv0(c, kp, conv0_base(c, kp))
+        hr = tid >> 3
+        ht = tid & 7
+        ci = (hr & -4) | ((hr & 1) << 1) | ((hr >> 1) & 1)
+        V8B = fx.Vector.make_type(8, fx.BFloat16)
+        hv = fx.Vector(fx.ptr_load(c["xhc"] + (ht * XP + 8 * ci), result_type=V8B))
+        bo.buffer_store(hv.bitcast(fx.Int32), rsrc(c["hc"].value), v * (D8_HC // 4) + tid * 4, cache_modifier=CM_DEV)  # fmt: skip
+        release_stores()
+        gpu.barrier()
+        if tid == 0:
+            put(c["hcf"], v * D8_FLAG, fx.Int32(1))
+
+    reader = v >= 2 * K_PARTS
+    owner = v < 2 * K_PARTS
+    if reader:
+        head()  # (over the owners' conv0: nothing of this CTA waits before the hc flags)
+    if owner:
+        publish_hc()
+        head()  # (after the publish: conv0's polls do not queue behind it)
+    stamp(c, 4)
+    # wave w's hc part: its die's owner of K part w, polled by the wave, then 16 copies (device scope) into its part
+    c["poll"]([(c["hcf"], (K_PARTS * die + wave) * D8_FLAG, 1)])
+    acquire_loads()
+    gsl = fx.Int64(c["hc"].value) + fx.Int64((K_PARTS * die + wave) * D8_HC + lane * 16)
+    lsl = fresh(ring + D8_HC_LDS + wave * D8_HC + lane * 16)  # (opaque: no LDS offset over 16 bits folded)
+    for m in range_constexpr(D8_HC // (WAVE * 16)):
+        async_copy16(gsl + fx.Int64(m * WAVE * 16), lsl + m * WAVE * 16, CM_DEV)
+    wait_lds_dma(0)
+    # the B operand of step ks: token min(l % 16, S - 1), lane half h = l / 16: [r][token] chunks r = 4 ks + 2 e + h
+    hcb = fresh(ring + D8_HC_LDS + wave * D8_HC + (lane // 16) * 128 + fx.min(lane % 16, S - 1) * 16)
+
+    def xb(ks):
+        lo = lds_load16(hcb + ks * 512)
+        hi = lds_load16(hcb + (ks * 512 + 256))
+        return fx.Vector.from_elements(
+            [lo[i] for i in range(4)] + [hi[i] for i in range(4)], fx.Int32
+        ).bitcast(fx.BFloat16)
+
+    acc = [None] * 2
+    for u in range_constexpr(NU):
+        ti, j = units[u]
+        issued = min(NU, u + R)
+        wait_lds_dma((issued - u - 1) * COPIES)  # (units 0 .. R - 1: in already, the hc copies after them)
+        buf = mine + (u % R) * UNIT_BYTES
+        if const_expr(j == 0):
+            acc[ti] = fx.Vector.filled(ACC, 0.0, fx.Float32)
+        for kc in range_constexpr(KC // K_STEP):
+            acc[ti] = wmma_bf16(frag_a(buf, lane, kc), xb(j * (KC // K_STEP) + kc), acc[ti])
+        if const_expr(u + R < NU):
+            rocdl.s_wait_dscnt(0)  # this unit's reads are done before its slot's next copy
+            issue(u + R)
+            rocdl.sched_barrier(0)
+    rocdl.s_wait_dscnt(0)
+    hand_barrier()  # every wave's ring and hc reads done: the partials go over the rings
+    rp = c["ring"]
+    for ti in range_constexpr(2):
+        fx.ptr_store(acc[ti].bitcast(fx.Int32), rp + ((ti * WAVES + wave) * WAVE + lane) * ACC)
+    lds_barrier()
+    V2I = fx.Vector.make_type(2, fx.Int32)
+    pi = tid & (ROWS // 2 - 1)  # the dim pair (live: 2 pi < nd)
+    pt = tid // (ROWS // 2)
+
+    def act_pair(i, t):  # (a function: the dynamic if below only calls)
+        m = (d0 + 2 * i) & (ROWS - 1)  # the pair's row slot (even: both dims in one lane, elements m % 8, + 1)
+        at = ((m >> 3) * 16 + t) * ACC + (m & 7)
+        g0, g1, u0, u1 = fx.Float32(0.0), fx.Float32(0.0), fx.Float32(0.0), fx.Float32(0.0)
+        for w in range_constexpr(WAVES):
+            pg = fx.Vector(fx.ptr_load(rp + (w * WAVE * ACC + at), result_type=V2I))
+            pu = fx.Vector(fx.ptr_load(rp + ((WAVES + w) * WAVE * ACC + at), result_type=V2I))
+            g0 = g0 + pg[0].bitcast(fx.Float32)
+            g1 = g1 + pg[1].bitcast(fx.Float32)
+            u0 = u0 + pu[0].bitcast(fx.Float32)
+            u1 = u1 + pu[1].bitcast(fx.Float32)
+        g0, g1, u0, u1 = bf16_round(g0), bf16_round(g1), bf16_round(u0), bf16_round(u1)
+        a0 = bf16_round(g0 * sigmoid(g0)) * u0
+        a1 = bf16_round(g1 * sigmoid(g1)) * u1
+        if const_expr(DRH_ACTF):
+            # (``DRH_ACTF``) the pair's word in this producer's block of the layer's slot (device scope)
+            at_b = (((c["layer"] * 2 + die) * ACTF_RANKS + ar) * D8_ROWS + t) * ACTF_ROW + 4 * i
+            bo.buffer_store(bf16_pair(a0, a1).bitcast(fx.Int32), rsrc(c["actv"].value), at_b // 4, cache_modifier=CM_DEV)  # fmt: skip
+        else:
+            put_bf(act, t * I + d0 + 2 * i, [a0, a1])
+
+    if const_expr(DRH_ACTF):
+        ar = (die == 0).select(d0 // D8_DIMS[0], (d0 - D8_G0 * D8_KW) // D8_DIMS[1])  # this CTA's die rank
+    if (tid < (ROWS // 2) * S) & (2 * pi < nd):
+        act_pair(pi, pt)
+    if const_expr(DRH_ACTF):
+        # (``DRH_ACTF``) every value out, then this producer's flag (the layer's tag)
+        release_stores()
+        gpu.barrier()
+        if tid == 0:
+            put(c["actf"], (die * ACTF_RANKS + ar) * ACTF_FL, fx.Int32(1))
+    else:
+        lds_barrier()  # (the partials' reads done before the down GEMV's head lands over them)
+
+
+def d8_twin_at(recv, j, tk, rl):
+    """(``D8MLP``) pair index of twin value j (die 0: 0 = its groups' sum; die 1: j = its group 4 + j's partial) of
+    (token tk, row rl of the column block) in receiver CTA ``recv``'s ``dm_twin`` slots."""
+    return ((recv * 3 + j) * D8_ROWS + tk) * D8_TW + rl
+
+
+@flyc.jit
+def d8_down_die(c, d: int, bid):
+    """(``D8MLP``) the down GEMV on die ``d`` (a Python int: one instantiation a die): this die's groups of the K
+    (die 0: groups 0 .. D8_G0 - 1, die 1 the rest) of both column blocks of the twin pair (this CTA's, tiles 0 /
+    1, and its twin bid ^ 4's, tiles 2 / 3), one wave a (group, tile) as today's down CTA streams it (``gemv``
+    with wk = the die's groups and ``tmap``); its act rows polled first-hand from its die's act owners. Then the
+    twin hop (``fold``): die 0 sums its groups in order (s = p0 + .. + p3), die 1 keeps p4 .. p6; each sends the
+    twin's column block its part and the column block's owner folds ((s + p4) + p5) + p6 into ``dbuf``, today's
+    sum in today's order."""
+    S, tid, I, put, poll = c["S"], c["tid"], c["I"], c["put"], c["poll"]
+    act, xa, dbuf, twin = c["act"], c["xa"], c["dbuf"], c["twin"]
+    g0, ng = (0, D8_G0) if d == 0 else (D8_G0, D8_WK - D8_G0)
+    k0, klen = g0 * D8_KW, ng * D8_KW
+    tw = bid ^ 4  # the twin: the other die, the same die rank (``die.block_up``), whatever the rotation
+    lo0, lo1 = bid * MAXG, tw * MAXG  # the column blocks' first row tiles (``col_block``: MAXG groups a CTA)
+    NT = 2 * MAXG
+
+    def tmap(t):
+        return (t < MAXG).select(lo0 + t, lo1 + (t - MAXG))
+
+    use = gemv_head if PRE else (lambda *a, **k: gemv_prefetch(*a, RING, **k))
+    use(c, c["w_down"], I, k0, klen, fx.Int32(0), fx.Int32(NT), NT, tmap=tmap, wk=ng)
+    XI = _xa_cols(c["tp"], 1)
+    if const_expr(DRH_ACTF):
+        # (``DRH_ACTF``) the die's 128 producer flags (one a thread; a barrier and an acquire), then its values
+        poll_flags(c, [(c["actf"], d * ACTF_RANKS * ACTF_FL, ACTF_RANKS, ACTF_FL)])
+        if const_expr(DRH_ACTF == 2):
+            if c["wave"] == 0:
+                inv_dev()
+            lds_barrier()
+        vcm = CM_DEV if DRH_ACTF == 1 else 0
+        vb = rsrc(c["actv"].value)
+        slot_b = (c["layer"] * 2 + d) * (ACTF_RANKS * D8_ROWS * ACTF_ROW)
+        ND = D8_DIMS[d]
+        W8 = 8 if ND % 8 == 0 else 4  # dims an item: an item never spans two producers (16 = 2 x 8, 12 = 3 x 4)
+        Q = klen // W8
+        N = S * Q
+        for q in range_constexpr(-(-N // THREADS)):
+            idx = fx.min(tid + q * THREADS, N - 1)
+            t, kq = idx // Q, idx % Q
+            kk = W8 * kq
+            r, j = kk // ND, kk % ND
+            at_b = slot_b + (r * D8_ROWS + t) * ACTF_ROW + 2 * j
+            vv = fx.Vector(bo.buffer_load(vb, at_b // 4, vec_width=W8 // 2, dtype=T.i32, cache_modifier=vcm))
+            if tid + q * THREADS < N:
+                fx.ptr_store(vv.bitcast(fx.BFloat16), xa + (t * XI + kk))
+    else:
+        Q = klen // 8  # 16 B (four pairs) a thread item
+        N = S * Q
+        NQ = -(-N // THREADS)
+        assert 2 * NQ <= POLL_MAX, (S, NQ)
+        items, specs = [], []
+        for q in range_constexpr(NQ):
+            idx = fx.min(tid + q * THREADS, N - 1)
+            t, k8 = idx // Q, idx % Q
+            items.append((q, t, k8))
+            specs += [(act, (t * I + k0 + 8 * k8) // 2 + 2 * h, 2) for h in range(2)]
+        got = poll(specs)
+        for q, t, k8 in items:
+            if tid + q * THREADS < N:
+                vv = fx.Vector.from_elements([fx.Int32(w) for h in range(2) for w in got[2 * q + h]], fx.Int32)
+                fx.ptr_store(vv.bitcast(fx.BFloat16), xa + (t * XI + 8 * k8))
+    hand_barrier()
+    stamp(c, 9)  # the activations in (the GEMV after)
+
+    def fold(i, at):
+        # (the dynamic ifs below only call: a branch that assigns a name would have to yield it)
+        assert i == 0 and NT * ROWS * S == THREADS
+        rr = tid % ROWS
+        tk = (tid // ROWS) % S
+        wtt = tid // (S * ROWS)  # 0 / 1: this CTA's column block, 2 / 3: the twin's
+        rl = (wtt % MAXG) * ROWS + rr
+        own = wtt < MAXG
+        NR = D8_WK - D8_G0
+
+        def mine_sum(s0):
+            for k in range_constexpr(ng):
+                s0 = s0 + fx.ptr_load(at(wtt, k, tk, rr))
+            return s0
+
+        def fold_own0():  # die 0, its column block: (s + p4) + p5) + p6, p4 .. from the twin
+            tv = poll([(twin, d8_twin_at(bid, j, tk, rl), 1) for j in range(NR)])
+            s1 = mine_sum(fx.Float32(0.0))
+            for j in range_constexpr(NR):
+                s1 = s1 + tv[j][0].bitcast(fx.Float32)
+            fx.ptr_store(s1, dbuf + (tk * MAXC + rl))
+
+        def send0():  # die 0, the twin's column block: s
+            put(twin, d8_twin_at(tw, 0, tk, rl), mine_sum(fx.Float32(0.0)))
+
+        def fold_own1():  # die 1, its column block: s from the twin, then + p4 + p5 + p6
+            tv = poll([(twin, d8_twin_at(bid, 0, tk, rl), 1)])
+            fx.ptr_store(mine_sum(tv[0][0].bitcast(fx.Float32)), dbuf + (tk * MAXC + rl))
+
+        def send1():  # die 1, the twin's column block: p4, p5, p6
+            for k in range_constexpr(ng):
+                put(twin, d8_twin_at(tw, k, tk, rl), fx.ptr_load(at(wtt, k, tk, rr)))
+
+        if const_expr(d == 0):
+            if own:
+                fold_own0()
+            else:
+                send0()
+        else:
+            if own:
+                fold_own1()
+            else:
+                send1()
+
+    def no_publish(r, tk, v):
+        raise AssertionError("d8_down_die: fold only")
+
+    gemv(c, c["w_down"], I, k0, klen, fx.Int32(0), fx.Int32(NT), NT, lds_rows_b(c, xa, XI), no_publish, True, tmap=tmap, wk=ng, fold=fold)  # fmt: skip
+
+
+@flyc.jit
+def d8_down(c, die, bid):
+    """(``D8MLP``) ``d8_down_die`` of this CTA's die."""
+    if die == 0:
+        d8_down_die(c, 0, bid)
+    else:
+        d8_down_die(c, 1, bid)
+
+
+@flyc.jit
+def cts_kpart(c, kp, own, W, base, coef_cf1):
+    """(``FDR_CTS``) K part ``kp``'s x rows on this CTA, as the part's column owners make them in ``tp_sum_conv1``:
+    every (token, column pair) of the part's K_PART columns polled from ``own`` (the D-post box) and summed over the
+    ``W`` ranks in rank order (``sum_partials``), fp32 -> ``c["red"]`` [token][K_PART]; side 1's deltas of the part's
+    KG groups (``coef_cf1(t, tap, group)``) -> ``c["kcf1"]``; conv1 with ``base`` side 1's taps as ``conv1_out``
+    computes it (the same expression a pair) -> bf16 ``c["xhc"]`` rows (pitch XP; free until conv0 writes hc)."""
+    S, tid, poll = c["S"], c["tid"], c["poll"]
+    kbuf, kcf1, xk = c["red"], c["kcf1"], c["xhc"]
+    assert S * K_PART <= RED_FLOATS, S
+    PAIRS = K_PART // 2
+    N = PAIRS * S
+    c_lo = kp * K_PART
+    N1 = S * TAPS * KG
+    for p in range_constexpr(-(-N1 // THREADS)):
+        idx = tid + p * THREADS
+        if idx < N1:
+            t, tap, g = idx // (TAPS * KG), (idx // KG) % TAPS, idx % KG
+            fx.ptr_store(coef_cf1(t, tap, kp * KG + g), kcf1 + idx)
+    for p in range_constexpr(-(-N // THREADS)):
+        idx = fx.min(tid + p * THREADS, N - 1)
+        j, t = idx % PAIRS, idx // PAIRS
+        col = c_lo + 2 * j
+
+        def pair_at(src):
+            return ((src * MAX_TOKENS + t) * H + col) // 2
+
+        d0, d1 = sum_partials(poll, own, pair_at, W)
+        if tid + p * THREADS < N:
+            fx.ptr_store(d0, kbuf + (t * K_PART + 2 * j))
+            fx.ptr_store(d1, kbuf + (t * K_PART + 2 * j + 1))
+    gpu.barrier()
+    r_base = rsrc(base)
+    for p in range_constexpr(-(-N // THREADS)):
+        idx = fx.min(tid + p * THREADS, N - 1)
+        j, t = idx % PAIRS, idx // PAIRS
+        col = c_lo + 2 * j
+        g = (2 * j) // GROUP
+        bw = [bf2_f32(fx.Int32(bo.buffer_load(r_base, ((1 * TAPS + tap) * H + col) // 2, vec_width=1, dtype=T.i32))) for tap in range(TAPS)]  # fmt: skip
+        has_prev = (t % BLOCK) >= 1
+        tp = fx.max(t - 1, fx.Int32(0))
+        vals = []
+        for e in range_constexpr(2):
+            b0e, b1e = bw[0][e], bw[1][e]
+            c0 = b0e + fx.ptr_load(kcf1 + ((t * TAPS + 0) * KG + g))
+            c1 = b1e + fx.ptr_load(kcf1 + ((t * TAPS + 1) * KG + g))
+            cur = fx.ptr_load(kbuf + (t * K_PART + 2 * j + e))
+            prev = fx.ptr_load(kbuf + (tp * K_PART + 2 * j + e))
+            vals.append(c0 * cur + has_prev.select(c1 * prev, fx.Float32(0.0)))
+        if tid + p * THREADS < N:
+            fx.ptr_store(fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16), xk + (t * XP + 2 * j))
+    gpu.barrier()
+
+
+@flyc.jit
+def run_dmlp_d8(c):
+    """(``D8MLP``) ``run_dmlp`` at D8_ROWS rows on TP D8_TP (every stage, no ``MLPC``): the front on the relabelled
+    CTA v (``d8_roles``), ``d8_gu_act`` for the gate / up GEMV and the act, ``d8_down`` for the down GEMV, then the
+    TP sum as ``run_dmlp`` (``bid``)."""
+    bid = c["bid"]
+    v, kp, die, d0, nd = d8_roles(c)
+    stamp(c, 0)
+    aflag = c.get("aflag")
+    cts = c.get("cts_own")
+    pf1 = DRH_PF1 and cts is None and aflag is not None  # (``DRH_PF1``: the head after the x-in poll)
+    if const_expr(not pf1):
+        coef_head(c, v, c["w_kp"])  # (in flight over the waits of the norm)
+    if const_expr(cts is not None):
+        # (``FDR_CTS``) no attn_out flags: this K part's x from the D-post box (its pairs are the poll)
+        cpd = c["cts_cpart"]
+        cts_kpart(c, kp, cts, c["cts_w"], c["cts_base"], lambda t, tap, g: cp_sum(c, cpd, t, (1 * TAPS + tap) * GROUPS + g))  # fmt: skip
+        c["in_cm"] = CM_DEV
+    elif const_expr(aflag is not None):
+        poll_flags(c, [(aflag, kp * RGS, RGS)])
+        c["in_cm"] = CM_DEV
+    if const_expr(pf1):
+        coef_head(c, v, c["w_kp"])  # (``DRH_PF1``: after the x-in poll, in flight over the norm's ss round)
+    stamp(c, 14)
+    stage_norm(c, kp, nb=v, xk=c["xhc"] if cts is not None else None)
+    stamp(c, 1)
+    stage_coef(c, v, True)
+    stamp(c, 2)
+    if const_expr(c.get("s1_peers") is not None):
+        stage_coef_reduce_s1(c, bid)
+    elif const_expr(not cp_on(c)):
+        stage_coef_reduce(c, bid)
+    stamp(c, 3)
+    d8_gu_act(c, kp, die, v, d0, nd)
+    stamp(c, 5)
+    stamp(c, 6)
+    d8_down(c, die, bid)
+    stamp(c, 7)
+
+    def coef_cf1(idx, g_lo):
+        t, tap, g = cf1_item(idx)
+        if const_expr(cp_on(c)):
+            return cp_sum(c, c["cpart"], t, (1 * TAPS + tap) * GROUPS + g_lo + g)
+        if const_expr(c.get("s1_emu", False)):
+            # (``S1SHARD`` EMU, perf-only: side 1 as it is in ``coef``, no tag check; WRONG OUTPUTS)
+            at = t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g
+            return fx.Float32(bo.buffer_load(rsrc(c["coef"].value), at * 2, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV))  # fmt: skip
+        got = c["poll"](
+            [(c.get("coef1", c["coef"]), t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g, 1)]
+        )  # (``S1SHARD`` shard: side 1 in ``own``)
+        return got[0][0].bitcast(fx.Float32)
+
+    tp_sum_conv1(
+        c,
+        bid,
+        c["out"],
+        coef_cf1,
+        (c["own_dm"], c["peer_dm"], c.get("out_box"), c.get("peer_out")),
+    )
+    xflag, put_next = c.get("xflag"), c.get("put_next")
+    if const_expr(xflag is not None):
+        # this CTA's out columns are out: its flag under the next layer's tag (its D-pre)
+        flag_release(c, idle_push_waves(c, c.get("out_box")))
+        if c["tid"] == 0:
+            put_next(xflag, bid, fx.Int32(1))
+    stamp(c, 8)
+
+
 # ---------------------------------------------------------------- the launch
 @flyc.jit
 def run_dmlp(c):
@@ -1478,7 +2164,7 @@ def run_dmlp(c):
     stamp(c, 2)
     if const_expr(n > 2 and c.get("s1_peers") is not None):
         stage_coef_reduce_s1(c, bid)
-    elif const_expr(n > 2):
+    elif const_expr(n > 2 and not cp_on(c)):
         stage_coef_reduce(c, bid)
     stamp(c, 3)
     if const_expr(n > 4 and not mc):
@@ -1517,6 +2203,8 @@ def run_dmlp(c):
 
         def coef_cf1(idx, g_lo):
             t, tap, g = cf1_item(idx)
+            if const_expr(cp_on(c)):
+                return cp_sum(c, c["cpart"], t, (1 * TAPS + tap) * GROUPS + g_lo + g)
             if const_expr(c.get("s1_emu", False)):
                 # (``S1SHARD`` EMU, perf-only: side 1 as it is in ``coef``, no tag check; WRONG OUTPUTS)
                 at = t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g
@@ -1536,11 +2224,17 @@ def run_dmlp(c):
     xflag, put_next = c.get("xflag"), c.get("put_next")
     if const_expr(xflag is not None):
         # this CTA's out columns are out: its flag under the next layer's tag (its D-pre)
-        release_stores()
-        gpu.barrier()
+        flag_release(c, idle_push_waves(c, c.get("out_box")))
         if c["tid"] == 0:
             put_next(xflag, bid, fx.Int32(1))
     stamp(c, 8)
+
+
+def run_dmlp_sel(c):
+    """``run_dmlp_d8`` where ``d8_on`` holds for the launch (every stage), else ``run_dmlp``."""
+    if d8_on(c["S"], c["tp"]) and c["stages"] > 7:
+        return run_dmlp_d8(c)
+    return run_dmlp(c)
 
 
 class DMLPBuild(msgspec.Struct, frozen=True):
@@ -1584,7 +2278,7 @@ def dmlp_context(key: DMLPBuild, lds, args: dict, scratch, sym, peers, rank, tag
         "S": s, "W": npes, "tid": tid, "bid": fx.block_idx.x, "lane": tid % WAVE, "wave": tid // WAVE,
         "ring": lds.ring.ptr, "red": lds.red.ptr, "xh": lds.xa.ptr, "xhc": lds.xa.ptr + s * XP,
         "xa": lds.xa.ptr, "ssl": lds.ssl.ptr, "ssw": lds.ssw.ptr, "nf": lds.nf.ptr, "dbuf": lds.dbuf.ptr,
-        "cf1": lds.cf1.ptr, "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words, "poll": mb.poll, "rank": rank,
+        "cf1": lds.cf1.ptr, "kcf1": lds.kcf1.ptr if FDR_CTS and d8_on(s, key.tp) else None, "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words, "poll": mb.poll, "rank": rank,
         **mlp_shapes(key.tp, s),
         "trace_on": key.trace, "layer": layer, "stages": key.stages,
         "own_dm": preg(sym, dm_off, "dm"), "peer_dm": [preg(base, dm_off, "dm") for base in bases],
@@ -1594,6 +2288,11 @@ def dmlp_context(key: DMLPBuild, lds, args: dict, scratch, sym, peers, rank, tag
     }  # fmt: skip
     for region, (off, _) in layout.items():
         c[region[3:]] = sreg(scratch, off, region)  # "dm_cpart" -> c["cpart"]
+    if const_expr(DRH_ACTF and d8_on(s, key.tp)):
+        # (``DRH_ACTF``) in dm_gpart's bytes, which D8's gate / up does not use: the value slots, then the flags
+        assert layout["dm_gpart"][1] >= ACTF_VBYTES + 2 * ACTF_RANKS * ACTF_FL * 8, layout["dm_gpart"]
+        c["actv"] = c["gpart"]
+        c["actf"] = shift(c["gpart"], ACTF_VBYTES)
     dmc, dmo = sym_layout["dmc"][0], sym_layout["dmo"][0]
     if npes >= RS_NPES:
         c.update(
@@ -1632,7 +2331,7 @@ def build_dmlp(key: DMLPBuild):
     name = kernel_symbol(
         "muse_spark_dmlp", s=S, w=npes, f=key.fault_site, t=int(key.trace), n=key.stages, **symbol_params(key)
     )  # fmt: skip
-    keyed = key_tuple(key, SOURCES)
+    keyed = key_tuple(key, SOURCES) + knob_key()
     fault_site, fault_after = key.fault_site, key.fault_after
     layout, sym_layout = dm_scratch_layout(tp), dm_sym_layout(npes)
     Lds = dm_lds(S, tp)
@@ -1651,7 +2350,7 @@ def build_dmlp(key: DMLPBuild):
                 "w_gu": w_gu, "w_down": w_down, "res_out": res_out, "out": out,
             }  # fmt: skip
             c = dmlp_context(key, lds, args, scratch, sym, peers, rank, step_tag(epoch, layer), layout, sym_layout, layer=layer)  # fmt: skip
-            run_dmlp(c)
+            run_dmlp_sel(c)
 
     @flyc.jit
     def launch(
