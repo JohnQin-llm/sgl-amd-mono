@@ -29,12 +29,14 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     MGAP,
     NOVOPD,
     PEER_GAP,
+    PFEN,
     ROT,
     acquire_loads,
     global_atomic,
     ipf_windows,
     pin_add,
     poll_flags,
+    prefetch_enable,
     role_bid,
     role_enter,
     role_exit,
@@ -658,6 +660,13 @@ def is_gating(c, window: str, kind: str = ""):
     return t
 
 
+# SGLANG_AMD_MONO_MUSE_NOSCAL=1 (opt-in; MONO-A M-dev D5): the merged layer compiles with
+# amdgpu-scalarize-global-loads=False. LLVM otherwise turns uniform plain global loads into s_load, and that choice
+# moves the whole body's register allocation (ROCm/ATOM 337348ee1: two compile states of one source, 43% of the
+# instructions different). The same loads and arithmetic: the outputs are the same bits.
+NOSCAL = os.environ.get("SGLANG_AMD_MONO_MUSE_NOSCAL", "0") == "1"
+
+
 class LayerBuild(msgspec.Struct, frozen=True):
     """A whole-layer build: the step's row count and rows a request, the TP / EP
     size, whether the next layer's K1 ends the launch, whether the FFN boundary is
@@ -716,8 +725,21 @@ class LayerBuild(msgspec.Struct, frozen=True):
     rot: str = ROT  # device.ROT (the CTA role rotation, SGLANG_AMD_MONO_MUSE_ROT): read at import, so in the key
     ipf: str = IPF  # device.IPF (the waits' I$ prefetch windows, SGLANG_AMD_MONO_MUSE_IPF_KB): read at import, so in the key
     novopd: bool = NOVOPD  # device.NOVOPD (no VOPD pairing): read at import, so in the key
+    pfen: bool = PFEN  # device.PFEN (MODE.SCALAR_PREFETCH_EN at entry): read at import, so in the key
+    noscal: bool = NOSCAL  # NOSCAL (amdgpu-scalarize-global-loads=False): read at import, so in the key
     mgap: bool = MGAP  # device.MGAP (the sliding merge poll's s_sleep at DEV_GAP): read at import, so in the key
     crec: bool = CREC  # device.CREC (observe-only c record, word ROT_SEEN): read at import, so in the key
+    # (B1, R3 arm 2) where the launch boundary sits. "": the attention, K2, K3 and the next K1 (today). The cut after
+    # K2's o push (``post_attn.run_k2`` parts "pre" / "post"): "head" = the attention and K2's o stages (a step's
+    # first layer); "mid" = K2's rest, K3, the next K1 (its head / gate tasks flag ``k1_done``), every CTA's wait on
+    # those flags, then the NEXT layer's attention and o stages; "tail" = K2's rest, K3 and (``next_k1``) the next K1.
+    # A mid launch's attention-side arguments are the next layer's: k_cache / v_cache (= this layer's k_cache1 /
+    # v_cache1), page_table, table_stride, table_bytes, window, scale_bits and w_o; everything else is this layer's
+    # (K2's rest and K3 read none of those). Its attention reads q from this launch (device scope, ``q_dev``)
+    cut: str = ""
+    # (B1 v1, cut "mid") the next attention's prologue before the K1 wait: its plan, its first task's page ids and
+    # head chunk copies (an old chunk), then the k1_done wait inside the attention (``attention.run_kattn``'s k1_wait)
+    b1_hoist: bool = False
 
 
 # The code prefetch's table, past K1's scratch: entry (tokens, layer) = the code (address, bytes) of the kernel the
@@ -837,11 +859,20 @@ def build_layer(key: LayerBuild):
     assert key.k3_wave == K3_WAVE and key.peer_gap == PEER_GAP and key.dev_gap == DEV_GAP, (
         key, K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip
     assert (key.rot, key.ipf, key.novopd, key.mgap, key.crec) == (ROT, IPF, NOVOPD, MGAP, CREC), key  # (read by the stages)
+    assert (key.pfen, key.noscal) == (PFEN, NOSCAL), key
     ipf_main, ipf_k1 = ipf_windows(key.ipf)
     name = kernel_symbol(
         "muse_spark_layer",
-        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}), **({"rot": key.rot} if key.rot else {}), **({"ipf": key.ipf.replace(",", "_")} if key.ipf else {}), **({"nvd": 1} if key.novopd else {}), **({"mg": 1} if key.mgap else {}), **({"cr": 1} if key.crec else {}), **({"fd": 1} if key.fold else {}), **({"pk": 1} if key.part_k2 else {}))  # fmt: skip
+        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}), **({"rot": key.rot} if key.rot else {}), **({"ipf": key.ipf.replace(",", "_")} if key.ipf else {}), **({"nvd": 1} if key.novopd else {}), **({"pe": 1} if key.pfen else {}), **({"nsc": 1} if key.noscal else {}), **({"mg": 1} if key.mgap else {}), **({"cr": 1} if key.crec else {}), **({"fd": 1} if key.fold else {}), **({"pk": 1} if key.part_k2 else {}), **({"cut": key.cut} if key.cut else {}), **({"bh": 1} if key.b1_hoist else {}))  # fmt: skip
     keyed = key_tuple(key, SOURCES)
+    cut = key.cut
+    assert cut in ("", "head", "mid", "tail"), cut
+    # (B1) the attention side of a cut launch: today's unfolded boundary (``run_k2``'s parts), no S3 partials in K2,
+    # no QH diagnostic (it reads the previous launch's K1 partials), the next K1 not deferred; a mid launch has one
+    assert not cut or not (key.fold or key.part_k2 or key.defer_k1), key
+    assert cut != "mid" or next_k1, "a mid launch runs the next K1"
+    assert cut != "head" or not next_k1, "a head launch ends at K2's o push"
+    assert not key.b1_hoist or (cut == "mid" and key.kind == "sliding"), "b1_hoist: mid launches, the sliding build"
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
     defer = key.defer_k1 and next_k1
     k1_key = K1Build(
@@ -901,6 +932,7 @@ def build_layer(key: LayerBuild):
         part_k2=key.part_k2,
     )
     assert not key.part_k2 or key.kind == "sliding", "part_k2: sliding merged launches (TGP partials) only"
+    assert not cut or not (ka_key.lv & (1 << 24)), "B1: no QH (attention lv bit 24)"
     ugd = key.ug_dyn and xq and S >= 16  # (it pays from 16 rows on: more items a CTA)
     k3_key = K3Build(
         S,
@@ -985,9 +1017,12 @@ def build_layer(key: LayerBuild):
             if const_expr(pf and not pf_alias):
                 pfl = lds_alloc.allocate(PfLds)
             tag = step_tag(epoch, layer)
+            if const_expr(key.pfen):
+                prefetch_enable()  # (PFEN) before any wait: s_prefetch_inst works on this wave
             bid = role_enter(epoch, key.rot, key.crec)  # (ROT: the stage roles rotated; else the block id. CREC: c recorded)
             csync.IPF_KB[0] = ipf_main  # (IPF: the waits' I$ prefetch window while this body traces)
-            if const_expr(ugd):
+            csync.IPF_GUARD[0] = key.pfen  # (PFEN: the windows checked against the kernel's end)
+            if const_expr(ugd and cut != "head"):
                 # K3's ug queue starts at 0: CTA 0 zeroes it before its xn task (token 0),
                 # whose flag (after a release) every K3 CTA polls before its first ticket
                 if (bid == 0) & (fx.thread_idx.x == 0):
@@ -995,199 +1030,289 @@ def build_layer(key: LayerBuild):
                     global_atomic(
                         a_ug.scratch3 + fx.Int64(k3_layout["k3_ugq"][0]), 0, xchg=True
                     )
-            # ---- Stage 1: Attention (uses preloaded entry args directly; loads only scratch2 for o_flag)
-            a_args = {
-                "q": q, "o": o, "k_cache": k_cache, "v_cache": v_cache, "page_table": page_table,
-                "table_stride": table_stride, "table_bytes": table_bytes, "seq_lens": seq_lens,
-                "lens64": lens64, "extra": extra, "window": window, "part_in": part_in,
-                "scale_bits": scale_bits, "g": g,
-            }  # fmt: skip
-            aa = ka("scratch2")
-            oflag_a = sreg(aa.scratch2, k2_layout["k2_oflag"][0], "k2_oflag")
-            ca = kattn_context(
-                ka_key, lds, a_args, scratch_a, tag, ka_layout, layer=layer
-            )
-            ca["og"] = sreg(aa.scratch2, k2_layout["k2_og"][0], "k2_og")
-            if const_expr(bool(ka_key.lv & (1 << 24))):
-                # (attention lv bit 24, QH: a timing-only diagnostic) the previous launch's K1 partials, positions
-                # and RoPE table, for the attention's q rows
-                a1p = ka("scratch1", "positions", "cos_sin")
-                ca["k1part"] = sreg(a1p.scratch1, k1_layout["k1_part"][0], "k1_part")
-                ca["positions"], ca["cos_sin"] = a1p.positions, a1p.cos_sin
-            attention.run_kattn(ca, o_flag=oflag_a)
-            # ---- Stage 2: K2 (stage-local KernArgs issued before the barrier so s_loads hide under it)
-            a2 = ka(
-                "o", "g", "res", "w_o", "alpha", "beta", "pre_w", "w_router", "bias",
-                "w_pool", "xn_w", "ids", "local_start", "scores", "xin", "npw", "alpha2",
-                "scratch2", "sym", "peers", "rank", "layer",
-            )  # fmt: skip
-            k2_args = {
-                "o": a2.o, "g": a2.g, "res": a2.res, "w_o": a2.w_o, "alpha": a2.alpha,
-                "beta": a2.beta, "pre_w": a2.pre_w, "w_router": a2.w_router, "bias": a2.bias,
-                "w_pool": a2.w_pool, "xn_w": a2.xn_w, "ids": a2.ids, "local_start": a2.local_start,
-                "scores": a2.scores, "xin": a2.xin, "npw": a2.npw, "alpha2": a2.alpha2,
-            }  # fmt: skip
-            if const_expr(key.fold):
-                k2_args["fold_w"] = ka("arg_pad").arg_pad  # (K2Build.fold: the layer's fold weights)
-            if const_expr(key.part_k2):
-                # (S3) attention.sl_nparts reads the request keys and the window; merge_rows the partials
-                apk = ka("seq_lens", "lens64", "extra", "window", "scratch_a")
-                k2_args.update(seq_lens=apk.seq_lens, lens64=apk.lens64, extra=apk.extra, window=apk.window)
-            c2 = k2_context(
-                k2_key,
-                lds.k2.peek(),
-                k2_args,
-                a2.scratch2,
-                a2.sym,
-                a2.peers,
-                a2.rank,
-                tag,
-                k2_layout,
-                layer=a2.layer,
-            )
-            if const_expr(key.part_k2):
-                c2["part"] = sreg(apk.scratch_a, ka_layout["attn_part"][0], "attn_part")
-                c2["QL"] = QL
-            ffn.lds_barrier()  # this CTA is done with the attention's LDS
-            if const_expr(MUSE_TB & 1):
-                rebind_tid(c2)
-            post_attn.run_k2(
-                c2,
-                route_flag=c2["rflag"],
-                xin_flag=c2["xinflag"],
-                o_flag=c2["oflag"],
-                QL=QL,
-            )
-            # ---- Stage 3: K3 (stage-local KernArgs issued before the barrier)
-            a3 = ka(
-                "xin", "ids", "scores", "local_start", "w13", "s13", "w2", "s2", "pen_w",
-                "res", "pfw", "alpha2", "beta2", "npw", "w_unpool", "attn_out", "last_in",
-                "scratch2", "scratch3", "sym", "peers", "rank", "layer",
-                *(("scratch1",) if next_k1 else ()), *(("arg_pad",) if key.aux_ld else ()),
-            )  # fmt: skip
-            k3_args = {
-                "xin": a3.xin, "ids": a3.ids, "scores": a3.scores, "local_start": a3.local_start,
-                "w13": a3.w13, "s13": a3.s13, "w2": a3.w2, "s2": a3.s2, "pen_w": a3.pen_w,
-                "res": a3.res, "pfw": a3.pfw, "alpha": a3.alpha2, "beta": a3.beta2, "npw": a3.npw,
-                "w_unpool": a3.w_unpool, "attn_out": a3.attn_out, "last": a3.last_in,
-                "xinq": a3.scratch2 + fx.Int64(k2_layout["k2_xinq"][0]),
-            }  # fmt: skip
-            if const_expr(key.aux_ld):
-                k3_args["aux"] = a3.arg_pad  # the layer's DFlash aux slot (0: none)
-            c3 = k3_context(
-                k3_key,
-                lds.k3.peek(),
-                k3_args,
-                a3.scratch3,
-                a3.sym,
-                a3.peers,
-                a3.rank,
-                tag,
-                k3_layout,
-                sy,
-                layer=a3.layer,
-            )
-            if const_expr(key.aux_ld):
-                c3["aux_ld"] = key.aux_ld
-            rflag3 = sreg(a3.scratch2, k2_layout["k2_rflag"][0], "k2_rflag")
-            xinflag3 = sreg(a3.scratch2, k2_layout["k2_xinflag"][0], "k2_xinflag")
-            resflag3 = sreg(a3.scratch2, k2_layout["k2_resflag"][0], "k2_resflag")
-            idx3 = sreg(a3.scratch2, k2_layout["k2_idx"][0], "k2_idx")
-            ffn.lds_barrier()
-            if const_expr(MUSE_TB & 2):
-                rebind_tid(c3)
-            if const_expr(next_k1):
-                tag1 = tag + 1
-                xflag3 = sreg(a3.scratch1, k1_layout["k1_xflag"][0], "k1_xflag")
-                xput3 = Mailbox(tag1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).put
-                ffn.run_k3(
-                    c3,
-                    route_flag=rflag3,
-                    xin_flag=xinflag3,
-                    x_flag=xflag3,
-                    x_put=xput3,
-                    res_flag=(resflag3, S * post_attn.a_parts(S)),
-                    ids_mb=idx3,
-                    sc_mb=c3.get("own_scx"),
-                )
-                # ---- Stage 4: Next layer's K1 (stage-local KernArgs issued before the barrier)
-                a1 = ka(
-                    "w1", "pfw", "beta2", "npw", "cos_sin", "positions", "slots", "swa_map",
-                    "k_cache1", "v_cache1", "q", "k_out", "v_out", "g", "use_rope1", "use_swa1",
-                    "slot64", "swa64", "scratch1", "layer",
-                    *(("scratch2", "scratch3", "sym") if defer else ("attn_out",)),
-                )  # fmt: skip
-                k1_args = {
-                    "x": (a1.scratch2 + fx.Int64(k2_layout["k2_c1"][0])) if defer else a1.attn_out,
-                    "w": a1.w1, "pfw": a1.pfw, "beta2": a1.beta2, "npw": a1.npw,
-                    "cos_sin": a1.cos_sin, "positions": a1.positions, "slots": a1.slots,
-                    "swa_map": a1.swa_map, "k_cache": a1.k_cache1, "v_cache": a1.v_cache1,
-                    "q_out": a1.q, "k_out": a1.k_out, "v_out": a1.v_out, "g_out": a1.g,
-                    "use_rope": a1.use_rope1, "use_swa": a1.use_swa1, "slot64": a1.slot64,
-                    "swa64": a1.swa64,
-                }  # fmt: skip
-                c1 = k1_context(
-                    k1_key,
-                    lds.k1.peek(),
-                    k1_args,
-                    a1.scratch1,
-                    tag1,
-                    k1_layout,
-                    merged=True,
-                    layer=a1.layer + 1,
-                )
-                c1["late"] = k1_late(S, W, yd_build(k3_key))
-                c1["npes"] = W  # (pre_attn.k1_plan: K3's CTA map)
-                if const_expr(bool(ka_key.lv & (1 << 24)) and not (ka_key.lv & (1 << 25))):
-                    # (attention lv bit 24, QH) the next attention builds its q rows (bit 25: K1 keeps its heads, the
-                    # QH q check: the attention's q rows from the partials, everything else as without QH)
-                    c1["no_heads"] = True
-                if const_expr(defer):
-                    # the unpooled rows and the scalars are this layer's (K3's tag)
-                    c1.update(
-                        d_poll=Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll,
-                        d_unp=preg(a1.sym, sy["unp"][0], "unp"),
-                        d_nscal=sreg(a1.scratch3, k3_layout["k3_nscal"][0], "k3_nscal"),
-                    )
-                ffn.lds_barrier()
-                csync.IPF_KB[0] = ipf_k1  # (the launch's tail: K1's waits)
-                if const_expr(pf_alias):
-                    from sgl_amd_mono.muse_spark.gfx1250.device import lds_addr
 
-                    c1["pf_alias"] = True
-                    pf_off, pf_lim = pre_attn.pf_alias(S, c1["late"])
-                    _, pf_cnt = pre_attn.spread_tiles(c1, bid)
-                    # the launch's spread against the build's: a prefetching CTA holds no tile in the words' slot
-                    if (bid < pf_lim) & (pf_cnt >= pre_attn.RES_RING):
-                        pf_alias_stop()
-                    prefetch_code_at(
-                        a1.scratch1
-                        + fx.Int64(pf_entry(S, 0))
-                        + fx.Int64(a1.layer) * 16,
-                        lds_addr(lds.k1.peek().red.ptr) + pf_off,
-                        bid,
-                        pf_lim,
-                    )
-                elif const_expr(pf):
-                    prefetch_code(
-                        a1.scratch1
-                        + fx.Int64(pf_entry(S, 0))
-                        + fx.Int64(a1.layer) * 16,
-                        pfl.peek().buf.ptr,
-                        bid,
-                    )
-                pre_attn.run_k1(c1, bid, x_flag=c1["xflag"])
-            else:
-                ffn.run_k3(
-                    c3,
-                    route_flag=rflag3,
-                    xin_flag=xinflag3,
-                    res_flag=(resflag3, S * post_attn.a_parts(S)),
-                    ids_mb=idx3,
-                    sc_mb=c3.get("own_scx"),
+            def stage_attn(a_args, scratch_x, tag_x, layer_x, q_dev, k1w=None):
+                # ---- Stage 1: Attention (loads only scratch2 for o_flag). Cut "" / "head": this layer's, from the
+                # preloaded entry args; "mid": the next layer's (stage-local KernArgs; its q from this launch's K1)
+                aa = ka("scratch2")
+                oflag_a = sreg(aa.scratch2, k2_layout["k2_oflag"][0], "k2_oflag")
+                ca = kattn_context(
+                    ka_key, lds, a_args, scratch_x, tag_x, ka_layout, layer=layer_x, **({"q_dev": True} if q_dev else {})
                 )
+                ca["og"] = sreg(aa.scratch2, k2_layout["k2_og"][0], "k2_og")
+                if const_expr(q_dev):
+                    rebind_tid(ca)  # (a mid launch: after K1 and K3) its own lane-derived values, as K2's o stages'
+                if const_expr(k1w is not None):
+                    ca["k1_wait"] = k1w  # (b1_hoist) the K1 wait inside the attention, after its prologue
+                if const_expr(bool(ka_key.lv & ((1 << 24) | (1 << 39) | (1 << 40)))):
+                    # (attention lv bit 24, QH: a timing-only diagnostic; bit 39, HC) the previous launch's K1
+                    # partials, positions and RoPE table, for the attention's q rows (HC: and the merges' o_gate rows)
+                    a1p = ka("scratch1", "positions", "cos_sin")
+                    ca["k1part"] = sreg(a1p.scratch1, k1_layout["k1_part"][0], "k1_part")
+                    ca["positions"], ca["cos_sin"] = a1p.positions, a1p.cos_sin
+                attention.run_kattn(ca, o_flag=oflag_a)
+
+            def stage_k2(part, shift):
+                # ---- Stage 2: K2 (stage-local KernArgs issued before the barrier so s_loads hide under it). ``part``:
+                # run_k2's "all" / "pre" (o stages) / "post"; ``shift`` 1: the next layer's (a mid launch's o stages)
+                a2 = ka(
+                    "o", "g", "res", "w_o", "alpha", "beta", "pre_w", "w_router", "bias",
+                    "w_pool", "xn_w", "ids", "local_start", "scores", "xin", "npw", "alpha2",
+                    "scratch2", "sym", "peers", "rank", "layer",
+                )  # fmt: skip
+                k2_args = {
+                    "o": a2.o, "g": a2.g, "res": a2.res, "w_o": a2.w_o, "alpha": a2.alpha,
+                    "beta": a2.beta, "pre_w": a2.pre_w, "w_router": a2.w_router, "bias": a2.bias,
+                    "w_pool": a2.w_pool, "xn_w": a2.xn_w, "ids": a2.ids, "local_start": a2.local_start,
+                    "scores": a2.scores, "xin": a2.xin, "npw": a2.npw, "alpha2": a2.alpha2,
+                }  # fmt: skip
+                if const_expr(key.fold):
+                    k2_args["fold_w"] = ka("arg_pad").arg_pad  # (K2Build.fold: the layer's fold weights)
+                if const_expr(key.part_k2):
+                    # (S3) attention.sl_nparts reads the request keys and the window; merge_rows the partials
+                    apk = ka("seq_lens", "lens64", "extra", "window", "scratch_a")
+                    k2_args.update(seq_lens=apk.seq_lens, lens64=apk.lens64, extra=apk.extra, window=apk.window)
+                c2 = k2_context(
+                    k2_key,
+                    lds.k2.peek(),
+                    k2_args,
+                    a2.scratch2,
+                    a2.sym,
+                    a2.peers,
+                    a2.rank,
+                    (tag + 1) if shift else tag,
+                    k2_layout,
+                    layer=(a2.layer + 1) if shift else a2.layer,
+                )
+                if const_expr(key.part_k2):
+                    c2["part"] = sreg(apk.scratch_a, ka_layout["attn_part"][0], "attn_part")
+                    c2["QL"] = QL
+                if const_expr(part != "all"):
+                    c2["k2_part"] = part
+                if const_expr(shift):
+                    # (a mid launch's o stages) lane-derived values from an opaque thread id: else the compiler shares
+                    # them with K2's rest at the launch's start (the same expressions) and holds them across it (spills)
+                    rebind_tid(c2)
+                ffn.lds_barrier()  # this CTA is done with the attention's LDS
+                if const_expr(MUSE_TB & 1):
+                    rebind_tid(c2)
+                post_attn.run_k2(
+                    c2,
+                    route_flag=c2["rflag"],
+                    xin_flag=c2["xinflag"],
+                    o_flag=c2["oflag"],
+                    QL=QL,
+                )
+
+            def stage_k3k1(done):
+                # ---- Stage 3: K3 (stage-local KernArgs issued before the barrier)
+                a3 = ka(
+                    "xin", "ids", "scores", "local_start", "w13", "s13", "w2", "s2", "pen_w",
+                    "res", "pfw", "alpha2", "beta2", "npw", "w_unpool", "attn_out", "last_in",
+                    "scratch2", "scratch3", "sym", "peers", "rank", "layer",
+                    *(("scratch1",) if next_k1 else ()), *(("arg_pad",) if key.aux_ld else ()),
+                )  # fmt: skip
+                k3_args = {
+                    "xin": a3.xin, "ids": a3.ids, "scores": a3.scores, "local_start": a3.local_start,
+                    "w13": a3.w13, "s13": a3.s13, "w2": a3.w2, "s2": a3.s2, "pen_w": a3.pen_w,
+                    "res": a3.res, "pfw": a3.pfw, "alpha": a3.alpha2, "beta": a3.beta2, "npw": a3.npw,
+                    "w_unpool": a3.w_unpool, "attn_out": a3.attn_out, "last": a3.last_in,
+                    "xinq": a3.scratch2 + fx.Int64(k2_layout["k2_xinq"][0]),
+                }  # fmt: skip
+                if const_expr(key.aux_ld):
+                    k3_args["aux"] = a3.arg_pad  # the layer's DFlash aux slot (0: none)
+                c3 = k3_context(
+                    k3_key,
+                    lds.k3.peek(),
+                    k3_args,
+                    a3.scratch3,
+                    a3.sym,
+                    a3.peers,
+                    a3.rank,
+                    tag,
+                    k3_layout,
+                    sy,
+                    layer=a3.layer,
+                )
+                if const_expr(key.aux_ld):
+                    c3["aux_ld"] = key.aux_ld
+                # (K3_BND_NOREL) this layer ends with the launch: a whole merged launch or a cut "tail" / "mid" one
+                # whose next layer is in the next launch; not a deferred K1 (it reads the stream in this launch)
+                c3["ends_launch"] = not defer
+                rflag3 = sreg(a3.scratch2, k2_layout["k2_rflag"][0], "k2_rflag")
+                xinflag3 = sreg(a3.scratch2, k2_layout["k2_xinflag"][0], "k2_xinflag")
+                resflag3 = sreg(a3.scratch2, k2_layout["k2_resflag"][0], "k2_resflag")
+                idx3 = sreg(a3.scratch2, k2_layout["k2_idx"][0], "k2_idx")
+                ffn.lds_barrier()
+                if const_expr(MUSE_TB & 2):
+                    rebind_tid(c3)
+                if const_expr(next_k1):
+                    tag1 = tag + 1
+                    xflag3 = sreg(a3.scratch1, k1_layout["k1_xflag"][0], "k1_xflag")
+                    xput3 = Mailbox(tag1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).put
+                    ffn.run_k3(
+                        c3,
+                        route_flag=rflag3,
+                        xin_flag=xinflag3,
+                        x_flag=xflag3,
+                        x_put=xput3,
+                        res_flag=(resflag3, S * post_attn.a_parts(S)),
+                        ids_mb=idx3,
+                        sc_mb=c3.get("own_scx"),
+                    )
+                    # ---- Stage 4: Next layer's K1 (stage-local KernArgs issued before the barrier)
+                    a1 = ka(
+                        "w1", "pfw", "beta2", "npw", "cos_sin", "positions", "slots", "swa_map",
+                        "k_cache1", "v_cache1", "q", "k_out", "v_out", "g", "use_rope1", "use_swa1",
+                        "slot64", "swa64", "scratch1", "layer",
+                        *(("scratch2", "scratch3", "sym") if defer else ("attn_out",)),
+                    )  # fmt: skip
+                    k1_args = {
+                        "x": (a1.scratch2 + fx.Int64(k2_layout["k2_c1"][0])) if defer else a1.attn_out,
+                        "w": a1.w1, "pfw": a1.pfw, "beta2": a1.beta2, "npw": a1.npw,
+                        "cos_sin": a1.cos_sin, "positions": a1.positions, "slots": a1.slots,
+                        "swa_map": a1.swa_map, "k_cache": a1.k_cache1, "v_cache": a1.v_cache1,
+                        "q_out": a1.q, "k_out": a1.k_out, "v_out": a1.v_out, "g_out": a1.g,
+                        "use_rope": a1.use_rope1, "use_swa": a1.use_swa1, "slot64": a1.slot64,
+                        "swa64": a1.swa64,
+                    }  # fmt: skip
+                    c1 = k1_context(
+                        k1_key,
+                        lds.k1.peek(),
+                        k1_args,
+                        a1.scratch1,
+                        tag1,
+                        k1_layout,
+                        merged=True,
+                        layer=a1.layer + 1,
+                    )
+                    c1["late"] = k1_late(S, W, yd_build(k3_key))
+                    c1["npes"] = W  # (pre_attn.k1_plan: K3's CTA map)
+                    if const_expr(bool(ka_key.lv & (1 << 24)) and not (ka_key.lv & (1 << 25))):
+                        # (attention lv bit 24, QH) the next attention builds its q rows (bit 25: K1 keeps its heads, the
+                        # QH q check: the attention's q rows from the partials, everything else as without QH)
+                        c1["no_heads"] = True
+                    if const_expr(bool(ka_key.lv & (1 << 39))):
+                        # (attention lv bit 39, HC) the next attention builds its q rows and its merges the o_gate
+                        # rows from the partials: K1 runs only its k / v head tasks (the new keys' cache rows)
+                        c1["kv_heads_only"] = True
+                    if const_expr(defer):
+                        # the unpooled rows and the scalars are this layer's (K3's tag)
+                        c1.update(
+                            d_poll=Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll,
+                            d_unp=preg(a1.sym, sy["unp"][0], "unp"),
+                            d_nscal=sreg(a1.scratch3, k3_layout["k3_nscal"][0], "k3_nscal"),
+                        )
+                    ffn.lds_barrier()
+                    csync.IPF_KB[0] = ipf_k1  # (the launch's tail: K1's waits)
+                    if const_expr(pf_alias):
+                        from sgl_amd_mono.muse_spark.gfx1250.device import lds_addr
+
+                        c1["pf_alias"] = True
+                        pf_off, pf_lim = pre_attn.pf_alias(S, c1["late"])
+                        _, pf_cnt = pre_attn.spread_tiles(c1, bid)
+                        # the launch's spread against the build's: a prefetching CTA holds no tile in the words' slot
+                        if (bid < pf_lim) & (pf_cnt >= pre_attn.RES_RING):
+                            pf_alias_stop()
+                        prefetch_code_at(
+                            a1.scratch1
+                            + fx.Int64(pf_entry(S, 0))
+                            + fx.Int64(a1.layer) * 16,
+                            lds_addr(lds.k1.peek().red.ptr) + pf_off,
+                            bid,
+                            pf_lim,
+                        )
+                    elif const_expr(pf):
+                        prefetch_code(
+                            a1.scratch1
+                            + fx.Int64(pf_entry(S, 0))
+                            + fx.Int64(a1.layer) * 16,
+                            pfl.peek().buf.ptr,
+                            bid,
+                        )
+                    if const_expr(done):
+                        # (a mid launch) the head / gate tasks flag k1_done under tag1 after device-scope q / k / v /
+                        # g stores and a release (``run_k1``'s layer-loop form)
+                        done1 = sreg(a1.scratch1, k1_layout["k1_done"][0], "k1_done")
+                        pre_attn.run_k1(c1, bid, x_flag=c1["xflag"], done_flag=done1)
+                    else:
+                        pre_attn.run_k1(c1, bid, x_flag=c1["xflag"])
+                else:
+                    ffn.run_k3(
+                        c3,
+                        route_flag=rflag3,
+                        xin_flag=xinflag3,
+                        res_flag=(resflag3, S * post_attn.a_parts(S)),
+                        ids_mb=idx3,
+                        sc_mb=c3.get("own_scx"),
+                    )
+
+            def k1_done_wait():
+                # (a mid launch) every CTA waits for the next layer's K1 (its 20 head + 16 gate tasks' k1_done flags,
+                # tag1) before that layer's attention: the poll, a barrier (this CTA is done with K1's LDS), an acquire
+                a_sy = ka("scratch1")
+                done_reg = sreg(a_sy.scratch1, k1_layout["k1_done"][0], "k1_done")
+                poll_flags(
+                    {"tid": fx.thread_idx.x, "poll": Mailbox(tag + 1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll},
+                    [(done_reg, 0, K1_DONE_COUNT, FLAG_STRIDE)],
+                    sync=False,
+                )
+                ffn.lds_barrier()
+                acquire_loads()
+
+            if const_expr(cut == ""):
+                stage_attn(
+                    {
+                        "q": q, "o": o, "k_cache": k_cache, "v_cache": v_cache, "page_table": page_table,
+                        "table_stride": table_stride, "table_bytes": table_bytes, "seq_lens": seq_lens,
+                        "lens64": lens64, "extra": extra, "window": window, "part_in": part_in,
+                        "scale_bits": scale_bits, "g": g,
+                    },
+                    scratch_a, tag, layer, False,
+                )  # fmt: skip
+                stage_k2("all", 0)
+                stage_k3k1(False)
+            elif const_expr(cut == "head"):
+                stage_attn(
+                    {
+                        "q": q, "o": o, "k_cache": k_cache, "v_cache": v_cache, "page_table": page_table,
+                        "table_stride": table_stride, "table_bytes": table_bytes, "seq_lens": seq_lens,
+                        "lens64": lens64, "extra": extra, "window": window, "part_in": part_in,
+                        "scale_bits": scale_bits, "g": g,
+                    },
+                    scratch_a, tag, layer, False,
+                )  # fmt: skip
+                stage_k2("pre", 0)
+            elif const_expr(cut == "tail"):
+                stage_k2("post", 0)
+                stage_k3k1(False)
+            else:
+                stage_k2("post", 0)
+                stage_k3k1(True)
+                if const_expr(key.b1_hoist):
+                    ffn.lds_barrier()  # this CTA is done with K1's LDS before the attention's copies land in it
+                else:
+                    k1_done_wait()
+                csync.IPF_KB[0] = ipf_main
+                # the next layer's attention side: its arguments in this launch's attention slots (``LayerBuild.cut``)
+                am = ka(
+                    "q", "o", "k_cache", "v_cache", "page_table", "table_stride", "table_bytes", "seq_lens",
+                    "lens64", "extra", "window", "part_in", "scale_bits", "g", "scratch_a", "layer",
+                )  # fmt: skip
+                stage_attn(
+                    {
+                        "q": am.q, "o": am.o, "k_cache": am.k_cache, "v_cache": am.v_cache,
+                        "page_table": am.page_table, "table_stride": am.table_stride,
+                        "table_bytes": am.table_bytes, "seq_lens": am.seq_lens, "lens64": am.lens64,
+                        "extra": am.extra, "window": am.window, "part_in": am.part_in,
+                        "scale_bits": am.scale_bits, "g": am.g,
+                    },
+                    am.scratch_a, tag + 1, am.layer + 1, True, k1_done_wait if key.b1_hoist else None,
+                )  # fmt: skip
+                stage_k2("pre", 1)
             role_exit()
             csync.IPF_KB[0] = 0
+            csync.IPF_GUARD[0] = False
 
     ka = KernArgs(
         [
@@ -1235,6 +1360,8 @@ def build_layer(key: LayerBuild):
     opts = {"amdgpu-kernarg-preload-count": preload} if preload > 0 else {}
     if key.novopd:  # (no VOPD pairing: v_dual_* off)
         opts["amdgpu-enable-vopd"] = False
+    if key.noscal:  # (NOSCAL) uniform global loads stay vector loads (ROCm/ATOM 337348ee1: the faster compile state)
+        opts["amdgpu-scalarize-global-loads"] = False
     if opts:
         launch = flyc.compile[{"llvm_options": opts}](launch)
     return launch

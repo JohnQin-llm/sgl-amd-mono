@@ -273,18 +273,26 @@ def gfx1250_packed_experts(experts):
     return None
 
 
+_LAYOUT_SAID: set = set()  # the expert-layout refusal reasons already given (once a process, not once a layer)
+
+
 def _gfx1250_expert_reasons(experts, i: int) -> list[str]:
     """gfx1250: the MXFP4 experts as SGLang left them after loading, shuffled once into
     aiter's gfx1250 layout (``gfx1250_packed_experts``). The kernels read those
     in place, so only their bytes are checked (the layout is aiter's)."""
     E, what = LOCAL_EXPERTS, f"layer {i} experts"
+    from sgl_amd_mono.muse_spark.gfx1250.expert_layout import layout_reasons
+
+    # (once a process) aiter's live expert shuffles against the layout K3 reads in place: a re-laid layout refuses
+    lay = [r for r in layout_reasons() if r not in _LAYOUT_SAID]
+    _LAYOUT_SAID.update(lay)
     packed = gfx1250_packed_experts(experts)
     if packed is None:
-        return [
+        return lay + [
             f"{what}: no gfx1250 A8W4 layout (SGLANG_ROCM_MUSE_GFX1250_A8W4, or a MoE backend "
             "that shuffles the stored tensors in place)"
         ]
-    why = []
+    why = lay
     want = (
         ("w13", E * 2 * INTER * MOE_HIDDEN // 2),
         ("w2", E * MOE_HIDDEN * INTER // 2),

@@ -16,9 +16,9 @@ from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.ops import CM_DEV, clock, rsrc, uniform, wait_stores
-from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
+from sgl_amd_mono.common.plan import BLOCKS, PAIR_BYTES, THREADS, WAVES
 from sgl_amd_mono.muse_spark import TP
-from sgl_amd_mono.muse_spark.gfx1250.config import HIDDEN, LAYER_SLOTS
+from sgl_amd_mono.muse_spark.gfx1250.config import HIDDEN, LAYER_SLOTS, MAX_TOKENS, Q_K
 
 
 def step_tag(epoch_ptr, layer):
@@ -54,6 +54,29 @@ _ROLE: list = []  # the role index the stage contexts read (``role_bid``), set b
 # compiled without VOPD pairing (amdgpu-enable-vopd=False, ROCm/ATOM 7e9a491db).
 IPF = os.environ.get("SGLANG_AMD_MONO_MUSE_IPF_KB", "")
 NOVOPD = os.environ.get("SGLANG_AMD_MONO_MUSE_NOVOPD", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_PFEN=1 (opt-in; MONO-A M-dev D1): every wave of the merged layer sets MODE.SCALAR_PREFETCH_EN
+# (MODE bit 24) at entry. s_prefetch_inst is a no-op without it, and a wave starts with it set only if it is the first
+# of its program on the WGP (aiter 908a0b02b, gemm_common_gfx1250.prefetch_kernel_code), so the IPF windows above did
+# nothing on relaunches of the same binary. The bit gates scalar prefetch only: the outputs are the same bits.
+PFEN = os.environ.get("SGLANG_AMD_MONO_MUSE_PFEN", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_PIPE2 (opt-in bits; MONO-A M-dev D4; read at import, not in a key: a cache dir an arm): two poll
+# rounds in flight (``Mailbox.poll_masked_pipe``) at bit 1 the og pairs (post_attn.stage_og_rows, OGJ 0 / 1), bit 2
+# the next K1's x pairs (pre_attn x poll, K1_XPF 0, no K1_XA), bit 4 the dn's mids pairs (ffn.stage_mid_q, K3_DNJ: its
+# first round as today, then the pipe): a round goes out about every half round trip instead of every round trip +
+# s_sleep. The same words: bitwise. (The fin task's y poll in the pipe spilled 22 VGPRs at TP8: not offered.)
+PIPE2 = int(os.environ.get("SGLANG_AMD_MONO_MUSE_PIPE2", "0"))
+_HWREG_MODE_SCALAR_PREFETCH_EN = 1 | (24 << 6)  # hwreg(HW_REG_MODE, 24, 1)
+
+
+def prefetch_enable():
+    """Set MODE.SCALAR_PREFETCH_EN on this wave (``PFEN``)."""
+    llvm.call_intrinsic(
+        None,
+        "llvm.amdgcn.s.setreg",
+        [fx.Int32(_HWREG_MODE_SCALAR_PREFETCH_EN).ir_value(), fx.Int32(1).ir_value()],
+        [],
+        [],
+    )
 # SGLANG_AMD_MONO_MUSE_MGAP=1 (opt-in): the sliding merge's tagged-record poll (attention.tagged_recs) re-polls at
 # DEV_GAP like every other device-scope poll, not s_sleep 1 (analysis/sync_hygiene_audit.md (D))
 MGAP = os.environ.get("SGLANG_AMD_MONO_MUSE_MGAP", "0") == "1"
@@ -321,6 +344,15 @@ XF_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_XF_GAP", str(DEV_GAP)))
 # and not in a build key: an A/B takes a cache directory an arm.
 OG_HINT = os.environ.get("SGLANG_AMD_MONO_MUSE_OG_HINT", "1") == "1"
 OG_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_OG_GAP", str(DEV_GAP)))
+# SGLANG_AMD_MONO_K2_OGR (default 1) nrep: the merge's tagged og pairs written into nrep copies of ``k2_og``
+# (``OG_COPY_BYTES`` apart, every writer every copy), so a line has ~BLOCKS / nrep readers instead of BLOCKS. K2's
+# block reads copy ``die.og_copy(nrep)``: copies by XCD group, so a copy's readers share one L2 (2: a copy a die, 4:
+# an XCD pair, 8: an XCD, 16: half an XCD). The same words in every copy, the readers' words unchanged: bitwise.
+# Needs the og_tag hand-off. Read at import and not in a build key: an A/B takes a cache directory an arm.
+# (JOIN 5a17e80's OGR hunks, ported onto T4max b9600ba: r16o)
+K2_OGR = int(os.environ.get("SGLANG_AMD_MONO_K2_OGR", "1") or 1)
+assert K2_OGR in (1, 2, 4, 8, 16), K2_OGR
+OG_COPY_BYTES = MAX_TOKENS * Q_K // 2 * PAIR_BYTES  # one ``k2_og`` copy: an og dword a (word, tag) pair
 
 
 @flyc.jit

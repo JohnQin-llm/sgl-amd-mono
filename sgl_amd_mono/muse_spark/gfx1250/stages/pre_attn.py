@@ -75,6 +75,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     FLAG_STRIDE,
     K1_RV,
     PF_LINE,
+    PIPE2,
     ROT,
     async_copy16,
     gstore_dev,
@@ -125,6 +126,15 @@ KV5_PAGE = 64  # keys a page of the bf16 vectorized_5d cache (``stage_head``)
 # land, under the x wait, instead of after the GEMV (two dependent round trips before the head task's first poll).
 # 0: the loads in ``stage_head``.
 K1_HPF = os.environ.get("SGLANG_AMD_MONO_K1_HPF", "1") == "1"
+# SGLANG_AMD_MONO_K1_HPFN (merged launches without the K1_RES form; default 0): K1_HPF's gathers on the ring form. At
+# TP8 (K1_RES off) the head tasks loaded them after the GEMV: a q / v head task ended ~3.6-4.2 us after its GEMV
+# (gate tasks, no gathers: ~2), the launch's last CTAs (npes-1 trace, 12-24).
+K1_HPFN = os.environ.get("SGLANG_AMD_MONO_K1_HPFN", "0") == "1"
+# SGLANG_AMD_MONO_K1_HSPLIT (default 1: off): a head / gate task's fan-in over this many thread groups (8 tokens x 16
+# lanes use 128 of the CTA's 512 threads): group g polls K parts g PARTS / n .., 2 PARTS / n specs a thread instead of
+# 2 PARTS (32 at TP8: a round's 32 loads a thread, every pair every round), the raw values meet in LDS and group 0 sums
+# them in slot order (bitwise ``half_sum``).
+K1_HSPLIT = int(os.environ.get("SGLANG_AMD_MONO_K1_HSPLIT", "1"))
 # SGLANG_AMD_MONO_K1_HGAP (default 2): the head / gate tasks poll the K parts' partials with masked re-polls (only the
 # stale pairs) and this s_sleep between rounds (each pair has one reader); 0: ``Mailbox.poll`` at the mailbox's
 # DEV_GAP, every pair every round.
@@ -138,6 +148,14 @@ K1_XPF = os.environ.get("SGLANG_AMD_MONO_K1_XPF", "1") == "1"
 # SGLANG_AMD_MONO_K1_HPIPE (K1_HGAP > 0; default 1): the head / gate tasks' masked partial polls keep two rounds in
 # flight (``Mailbox.poll_masked_pipe``): a round goes out about every half round trip, not every round trip + sleep
 K1_HPIPE = os.environ.get("SGLANG_AMD_MONO_K1_HPIPE", "1") == "1"
+# SGLANG_AMD_MONO_K1_FK12 (default 0; FCAMP 754babf's fan-in, opt-in here): a head task's first fan-in round from the
+# cache. A K part's partial pair is stored once (value and tag in one store), so a pair whose tag is current holds this
+# launch's value at any scope: the task takes every landed partial with a plain load, and only where a pair is still
+# stale falls back to the device poll (``half_sum_fast`` + the caller's fallback). The same sum order (bitwise)
+K1_FK12 = os.environ.get("SGLANG_AMD_MONO_K1_FK12", "0") == "1"
+# SGLANG_AMD_MONO_K1_KVR (attention lv bit 39, HC; default 0): K1's 4 k / v head tasks on the highest CTAs below the
+# 16 merge CTAs that are not late (attention jobs fill from CTA 0), so no attention CTA carries a K1 head tail
+K1_KVR = os.environ.get("SGLANG_AMD_MONO_K1_KVR", "0") == "1"
 # SGLANG_AMD_MONO_K1_PACK (K1_RV, one token tile of at most 8 tokens; default 1): a WMMA accumulator's lanes l % 16 >= 8
 # hold token columns 8..15, which at S <= 8 are clamped copies the wave-order sum never reads. Tiles 2p and 2p + 1 go
 # to LDS as one packed vector: lanes l % 16 < 8 tile 2p's, lanes l % 16 >= 8 tile 2p + 1's lane l - 8 (DPP row_shr:8,
@@ -237,7 +255,11 @@ def x_poll(c, kpart, toks):
         first = None
         if const_expr(xa is not None):
             first = xa_first(c, [specs[i] for i in ids], [spec_at[i] for i in ids], xa)
-        for i, ws in zip(ids, mb.poll_masked([specs[i] for i in ids], plain_first=K1_XPF, first=first)):
+        if const_expr(PIPE2 & 2 and not K1_XPF and xa is None):
+            res = mb.poll_masked_pipe([specs[i] for i in ids])  # (PIPE2 bit 2) two rounds in flight
+        else:
+            res = mb.poll_masked([specs[i] for i in ids], plain_first=K1_XPF, first=first)
+        for i, ws in zip(ids, res):
             got[i] = ws
     xb, e = [], 0
     for _ in toks:
@@ -1495,6 +1517,72 @@ def half_sum(poll, part, tk, pb, pm=None):
     return out[0], out[1], out[2], out[3]
 
 
+def half_sum_fast(poll, part, tk, pb):
+    """(K1_FK12) ``half_sum``'s first round from the cache: a plain 4-word load a spec (its two value words at even
+    offsets, its tags at odd), summed in slot order, and a running ``bad`` of any stale pair. Returns the four sums
+    (valid where ``bad`` is false) and ``bad``; the caller re-polls at the space's scope where ``bad``."""
+    tag = poll.__self__.tag
+    r_part = rsrc(part.value)
+    sums = [None] * ELEMS
+    bad = None
+    for hf in range_constexpr(PARTS):
+        for p in range_constexpr(2):
+            i = (hf * MAX_TOKENS + tk) * QKVG_ROWS + pb + 2 * p
+            w = fx.Vector(bo.buffer_load(r_part, fx.Int32(i) * 2, vec_width=4, dtype=T.i32))
+            v0, v1 = w[0].bitcast(fx.Float32), w[2].bitcast(fx.Float32)
+            d = 2 * p  # pair p: dims 2 p, 2 p + 1 (``half_sum``'s order)
+            sums[d] = v0 if hf == 0 else sums[d] + v0
+            sums[d + 1] = v1 if hf == 0 else sums[d + 1] + v1
+            tb = (w[1] != tag) | (w[3] != tag)
+            bad = tb if bad is None else (bad | tb)
+    out = [bf16_round(sums[j]) for j in range_constexpr(ELEMS)]
+    return (out[0], out[1], out[2], out[3]), bad
+
+
+def hsplit_on(S: int) -> bool:
+    """(build time, K1_HSPLIT) a head / gate task's fan-in over K1_HSPLIT thread groups: one pass whose groups fill
+    the CTA (S tokens x TOKEN_LANES lanes x K1_HSPLIT = THREADS) and a whole number of K parts a group."""
+    return K1_HSPLIT > 1 and token_passes(S) == 1 and S * TOKEN_LANES * K1_HSPLIT == THREADS and PARTS % K1_HSPLIT == 0
+
+
+def hsplit_poll(c, pb):
+    """(K1_HSPLIT) Every thread: group g = tid / (S TOKEN_LANES) polls K parts g PPG .. g PPG + PPG - 1 of its token's
+    elements ``pb`` .. ``pb + ELEMS`` (2 PPG specs, not 2 PARTS) and leaves the raw fp32 values in LDS at
+    ``red`` [part][r][ELEMS], r = tid % (S TOKEN_LANES); ``hsplit_sum`` reads them back after a barrier."""
+    S, tid = c["S"], c["tid"]
+    NR, PPG = S * TOKEN_LANES, PARTS // K1_HSPLIT
+    g, r = tid // NR, tid % NR
+    tk = r // TOKEN_LANES
+    specs = [
+        (c["part"], ((g * PPG + lh) * MAX_TOKENS + tk) * QKVG_ROWS + pb + 2 * p, 2)
+        for lh in range(PPG)
+        for p in range(2)
+    ]
+    pm = c.get("hpoll")  # (K1_HGAP: masked re-polls; K1_HPIPE: two rounds in flight, at most 31 specs)
+    if const_expr(pm is not None):
+        gq = pm(specs, limit=2 * PPG)
+    else:
+        gq = c["poll"](specs, batch=2 * PPG)
+    for lh in range_constexpr(PPG):
+        v = [gq[lh * 2 + j // 2][j % 2].bitcast(fx.Float32) for j in range(ELEMS)]
+        fx.ptr_store(fx.Vector.from_elements(v, fx.Float32), c["red"] + ((g * PPG + lh) * NR + r) * ELEMS)
+
+
+def hsplit_sum(c):
+    """(K1_HSPLIT, group 0) ``half_sum``'s result from the groups' LDS values: the K parts summed in slot order, bf16."""
+    NR = c["S"] * TOKEN_LANES
+    r = c["tid"] % NR
+    V4 = fx.Vector.make_type(ELEMS, fx.Float32)
+    q4 = [fx.Vector(fx.ptr_load(c["red"] + (hf * NR + r) * ELEMS, result_type=V4)) for hf in range(PARTS)]
+    out = []
+    for j in range_constexpr(ELEMS):
+        v = q4[0][j]
+        for hf in range_constexpr(1, PARTS):
+            v = v + q4[hf][j]
+        out.append(bf16_round(v))
+    return out[0], out[1], out[2], out[3]
+
+
 def head_gathers_a(c, tk):
     """A head task's first gathers for token ``tk``: its position and its cache slot (positions are int64 and
     slots int64 or int32: the token's low word)."""
@@ -1579,6 +1667,11 @@ def stage_head(c, h, dev_store: bool = False):
     hpf = c.get("hpf")  # (K1_HPF: this thread's gathers, loaded under the x wait, ``head_gathers``)
     assert hpf is None or token_passes(S) == 1
     pm = c.get("hpoll")  # (K1_HGAP: masked partial polls)
+    hs = hsplit_on(S)
+    if const_expr(hs):
+        lds_barrier()  # (K1_HSPLIT) every wave's GEMV LDS reads over before the groups' values land in ``red``
+        hsplit_poll(c, col0 + d0)
+        lds_barrier()
     for p in range_constexpr(token_passes(S)):
         tk = tid // TOKEN_LANES + p * TOKENS_PER_PASS
         if tk < S:
@@ -1619,7 +1712,14 @@ def stage_head(c, h, dev_store: bool = False):
                     )
                 )
             stamp(c, 9)  # (trace builds) the head task's gathers in (K1_HPF: its entry)
-            e0, e1, e2, e3 = half_sum(poll, part, tk, col0 + d0, pm)
+            if const_expr(hs):
+                e0, e1, e2, e3 = hsplit_sum(c)
+            elif const_expr(K1_FK12 and pm is None):
+                (e0, e1, e2, e3), bad = half_sum_fast(poll, part, tk, col0 + d0)
+                if bad:  # a stale pair: the device poll's slot-order sum
+                    e0, e1, e2, e3 = half_sum(poll, part, tk, col0 + d0)
+            else:
+                e0, e1, e2, e3 = half_sum(poll, part, tk, col0 + d0, pm)
             stamp(c, 10)  # (trace builds) thread 0's partials polled
             out = head_math([e0, e1, e2, e3], cs, sn, is_q, normed, use_rope)
             vec = fx.Vector.from_elements(out, fx.Float32).to(fx.BFloat16)
@@ -1717,10 +1817,18 @@ def stage_gate(c, g, dev_store: bool = False):
     store_cm = CM_DEV if dev_store else 0
     d0 = (lane % 16) * ELEMS
     pm = c.get("hpoll")  # (K1_HGAP: masked partial polls)
+    hs = hsplit_on(S)
+    if const_expr(hs):
+        lds_barrier()  # (K1_HSPLIT) as ``stage_head``'s
+        hsplit_poll(c, G_OFF + g * HEAD_DIM + d0)
+        lds_barrier()
     for p in range_constexpr(token_passes(S)):
         tk = tid // TOKEN_LANES + p * TOKENS_PER_PASS
         if tk < S:
-            e = half_sum(poll, part, tk, G_OFF + g * HEAD_DIM + d0, pm)
+            if const_expr(hs):
+                e = hsplit_sum(c)
+            else:
+                e = half_sum(poll, part, tk, G_OFF + g * HEAD_DIM + d0, pm)
             stamp(c, 10)  # (trace builds) thread 0's partials polled
             vec = fx.Vector.from_elements(list(e), fx.Float32).to(fx.BFloat16)
             bo.buffer_store(
@@ -1816,6 +1924,12 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                 c["hpf"] = head_gathers_b(c, pos_h, slot_h, d0h)
             stamp(c, 8)  # (trace builds) this CTA's tiles landed in its LDS (K1_RES)
         else:
+            hpn = K1_HPFN and token_passes(S) == 1 and not c.get("no_heads", False)
+            if const_expr(hpn):
+                # (K1_HPFN) K1_HPF's head-task gathers without the RES form: the first ones ahead of the tile
+                # copies, the dependent ones behind them, all under the x wait
+                tkh, d0h = head_tk_d0(c)
+                pos_h, slot_h = head_gathers_a(c, tkh)
             # the first tiles' copies go out before the wait (a CTA without tiles issues none)
             nf = ring_first(S, len(rows))
             if cnt > 0:
@@ -1823,6 +1937,8 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                 if const_expr(PF_K1):
                     # the later tiles into GL2 meanwhile (a slot past ``cnt`` holds row 0: a valid line)
                     ring_prefetch(c, kp, lo, cnt, range(nf, len(rows)))
+            if const_expr(hpn):
+                c["hpf"] = head_gathers_b(c, pos_h, slot_h, d0h)
         if const_expr(K1_XDAF):
             # no x flag: the ring GEMV polls x's tagged pairs into its WMMA operands (``x_poll``)
             assert RING_OK and c.get("xmb") is not None
@@ -1857,7 +1973,22 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
     dev_store = done_flag is not None
     # (attention lv bit 24, a timing-only diagnostic: the next attention builds its q rows from the partials) no
     # head / gate tasks
-    if const_expr(not c.get("no_heads", False)):
+    if const_expr(c.get("kv_heads_only", False)):
+        # (attention lv bit 39, HC) the k / v head tasks only: the next launch builds q and the o_gate rows itself
+        assert not dev_store, "HC: merged layers only"
+        if const_expr(K1_KVR):
+            # (K1_KVR) the k / v head j on the j-th highest CTA below the merge CTAs that is not late
+            late = set(b0 + i for b0, n in c.get("late", ()) for i in range(n))  # ([(first CTA, count)])
+            kvb = [b for b in range(BLOCKS - 17, -1, -1) if b not in late][: HEAD_TASKS - LOCAL_Q_HEADS]
+            kv = fx.Int32(-1)
+            for j_, b_ in enumerate(kvb):
+                kv = (bid == b_).select(fx.Int32(j_), kv)
+            if kv >= 0:
+                stage_head(c, LOCAL_Q_HEADS + kv)
+        else:
+            if (task >= HT0 + LOCAL_Q_HEADS) & (task < HT0 + HEAD_TASKS):
+                stage_head(c, task - HT0)
+    elif const_expr(not c.get("no_heads", False)):
         if (task >= HT0) & (task < HT0 + HEAD_TASKS):
             stage_head(c, task - HT0, dev_store=dev_store)
             if const_expr(dev_store):

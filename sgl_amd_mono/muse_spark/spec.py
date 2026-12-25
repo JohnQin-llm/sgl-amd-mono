@@ -440,6 +440,23 @@ class _Built:
         self._moe_ref = None  # check mode: the MoE block against a float64 reference (``moe_ref``)
         self._k2_ref = None  # check mode: K2's routed input against a float64 reference (``moe_ref.K2Ref``)
         self._picks = None  # SGLANG_AMD_MONO_MUSE_PICKS: the eager steps' routing log (``picks``)
+        self.cpu_group = None  # the TP group's host group (set by ``_build``): the first launch's barrier
+        self._aligned = False
+
+    def _align_ranks(self) -> None:
+        """Before this rank's first launch: a host barrier over the TP group, so every rank enters its first mono
+        launch together (a rank still loading or compiling would otherwise hold the others' first waits past their
+        5 s deadline). Logs the wait (the rank's start skew against the last rank) once."""
+        import time
+
+        self._aligned = True
+        if self.cpu_group is None or getattr(self.runner, "npes", 1) <= 1:
+            return
+        import torch.distributed as dist
+
+        t0 = time.monotonic()
+        dist.barrier(group=self.cpu_group)
+        logger.info("monokernel first launch: waited %.3f s at the TP group's host barrier", time.monotonic() - t0)
 
     def forward(
         self,
@@ -452,6 +469,8 @@ class _Built:
         **kwargs,
     ):
         """``MuseSparkForConditionalGeneration.forward`` for a routed step."""
+        if not self._aligned:
+            self._align_ranks()
         lm = self.lm
         if (
             input_ids is not None
@@ -1065,6 +1084,7 @@ def _build(model, hf_config, ctx) -> _Built:
     # the class's forward, bound now: attach replaces the instance's afterwards
     original = type(model).forward.__get__(model, type(model))
     built = _Built(model, runner, original)
+    built.cpu_group = p.tp_group.cpu_group
     built.widths, built.q_len = tuple(widths), q_len  # (``_bind``: the aux builds' widths)
     return built
 

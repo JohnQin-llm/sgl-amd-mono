@@ -33,4 +33,33 @@ HF_CONFIG = dict(
 )
 # attention TP and expert EP (SGLANG_AMD_MONO_MUSE_TP, default 8; the launcher sets it from the server's tp_size)
 TP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_TP", "8"))
+
+
+def _gfx1250() -> bool:
+    """``common.arch``'s target test without importing it (its import sizes the grid, which needs a device or
+    SGLANG_AMD_MONO_BLOCKS): the override variables first, else the current device."""
+    for var in ("SGLANG_AMD_MONO_ARCH", "FLYDSL_COMPILE_ARCH", "FLYDSL_GPU_ARCH"):
+        v = os.environ.get(var)
+        if v:
+            return v.split(":")[0].startswith("gfx125")
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.version.hip:
+            return torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.startswith("gfx125")
+    except Exception:  # noqa: BLE001  (no torch, no device: not gfx1250)
+        pass
+    return False
+
+
+WORD_OVERRIDES: list = []
+if TP == 8 and _gfx1250():
+    # TEP8 on gfx1250: the served word is the default of every switch it names (``tep8_word``); before any module of
+    # the model reads them. An explicit environment still wins.
+    from sgl_amd_mono.muse_spark.tep8_word import apply_word
+
+    WORD_OVERRIDES = apply_word(os.environ)
+# every wait on another CTA or rank (the guard's deadline, written by the host): at most 5 s, whatever SGLang's
+# watchdog allows (its default gives min(60, watchdog / 2)); a cross-node stall then stops every rank within 5 s
+WAIT_DEADLINE_MAX_S = 5.0
 DRAFT_TOKENS = 8  # DFlash2 verifies 8 rows a request; the widths are its multiples

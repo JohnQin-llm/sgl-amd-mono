@@ -2,7 +2,7 @@
 """Fabric collectives (``common/xfab.py``) on P ranks: correctness, graph == eager, the deadline, timing.
 
     torchrun --nproc-per-node P [--nnodes 2 --node-rank R --master-addr A --master-port M] \\
-        test/kernels/xfab_probe.py [check] [graph] [skew] [time] [deadline]
+        test/kernels/xfab_probe.py [check] [graph] [skew] [time] [eager] [deadline]
 
 Every rank builds the communicator on a gloo group (``build_communicator``: peer handshake, compile,
 barrier, self-test), then runs the named phases in order ("deadline" poisons the communicator, so it
@@ -17,6 +17,9 @@ with SGLANG_AMD_MONO_PEER_MEM=ipc). Refuses to run without HIP_VISIBLE_DEVICES (
 - skew: rank 0 enters 0.3 s late (host sleep); every rank must still pass.
 - time: per op and size (XF_SIZES_KB or the default sweep up to 128 MB), a graph of XF_N calls
   replayed XF_R times; us a call, p50 / min over replays, max over ranks. XF_RCCL=1 adds RCCL rows.
+- eager: an EAGER all-gather's wall time a call, host dispatch included (XF_EAGER_KB gathered sizes, default
+  8,64; XF_N calls then one sync, XF_R rounds); XF_RCCL=1 adds RCCL's. A served step's between-launch gathers
+  are eager, so this, not "time" (graph replay), is their cost.
 - deadline (needs SGLANG_AMD_MONO_XFAB_STOP=0 and a short SGLANG_AMD_MONO_XFAB_DEADLINE_S): every
   rank but 0 runs a one-shot all-reduce that rank 0 skips; they must set their deadline word within
   the deadline + 2 s, and flag rank 0.
@@ -385,6 +388,39 @@ class Probe:
                 del g
         ok = self.agree(not any(self.comm.error_words()))
         return ok
+
+    def eager(self) -> bool:
+        """Wall time of an EAGER all-gather call (host dispatch included), as a served step's between-launch
+        gathers run: XF_N calls back to back, then one sync; us a call, p50 / max over XF_R rounds, max over
+        ranks. With XF_RCCL=1 also RCCL's all_gather_into_tensor on the same sizes."""
+        W, dev = self.world, self.dev
+        N, R = int(os.environ.get("XF_N", "10")), int(os.environ.get("XF_R", "20"))
+        sizes = [int(k) << 10 for k in os.environ.get("XF_EAGER_KB", "8,64").split(",")]  # the gathered bytes
+        for nb in sizes:
+            xa = gen_i32(nb // 4 // W, 3 + self.rank, dev)
+            ya = torch.empty(nb // 4, dtype=torch.int32, device=dev)
+            rows = [("ag", lambda x=xa, y=ya: self.comm.all_gather(x, y))]
+            if self.nccl is not None:
+                rows.append(("rccl_ag", lambda x=xa, y=ya: dist.all_gather_into_tensor(y, x, group=self.nccl)))
+            for name, fn in rows:
+                for _ in range(3):  # past the size's first-call host barrier and any first-call compile
+                    fn()
+                torch.cuda.synchronize(dev)
+                ts = []
+                for _ in range(R):
+                    dist.barrier(group=self.g)
+                    t0 = time.perf_counter()
+                    for _ in range(N):
+                        fn()
+                    torch.cuda.synchronize(dev)
+                    ts.append((time.perf_counter() - t0) * 1e6 / N)
+                ts.sort()
+                t = torch.tensor([ts[len(ts) // 2], ts[-1]], dtype=torch.float64)
+                dist.all_reduce(t, op=dist.ReduceOp.MAX, group=self.g)
+                if self.rank == 0:
+                    self.say(f"RESULT eager op={name} bytes={nb} us_call_p50={t[0].item():.1f} "
+                             f"us_call_max={t[1].item():.1f} N={N} R={R} W={W}")
+        return self.agree(not any(self.comm.error_words()))
 
     def deadline(self) -> bool:
         if self.comm.stop:

@@ -355,7 +355,9 @@ class DraftRunner:
     def set_deadline(self, seconds: float) -> None:
         from sgl_amd_mono.common import guard
 
-        ticks = guard.deadline_ticks(float(seconds))
+        from sgl_amd_mono.muse_spark import WAIT_DEADLINE_MAX_S
+
+        ticks = guard.deadline_ticks(min(float(seconds), WAIT_DEADLINE_MAX_S))
         lo = ticks & 0xFFFFFFFF
         lo_i32 = lo - (1 << 32) if lo >= 1 << 31 else lo
         hi_i32 = ticks >> 32

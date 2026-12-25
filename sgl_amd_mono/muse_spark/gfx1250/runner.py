@@ -628,8 +628,10 @@ class MuseMonoRunner:
 
     def set_deadline(self, seconds: float) -> None:
         """Every wait's deadline, as the guard block's clock ticks."""
-        self.deadline_s = float(seconds)
-        ticks = guard.deadline_ticks(seconds)
+        from sgl_amd_mono.muse_spark import WAIT_DEADLINE_MAX_S
+
+        self.deadline_s = min(float(seconds), WAIT_DEADLINE_MAX_S)
+        ticks = guard.deadline_ticks(self.deadline_s)
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32

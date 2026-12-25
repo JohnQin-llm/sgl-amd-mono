@@ -103,6 +103,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     ATTN_COLS,
     FLAG_STRIDE,
     PF_LINE,
+    PIPE2,
     PUSH_SET,
     acquire_loads,
     async_copy4,
@@ -193,7 +194,10 @@ PF_UNP = UNP_FULL and os.environ.get("SGLANG_AMD_MONO_PF_UNP", "0") == "1"
 # put by every fin task once its token's y rows are in) job 1's into registers and job 2's by async copies into
 # the wave's ring (free after the dn; a live job only: a CTA-uniform branch, no address past the unpooler). After
 # the flags: the rows' staging, then the jobs' WMMAs and own-row stores. Bitwise (the same products and sums).
-K3_UP3 = TP == 4 and UNP_FULL and os.environ.get("SGLANG_AMD_MONO_K3_UP3", "1") == "1"
+# (MONO-A S4, FIN1) SGLANG_AMD_MONO_K3_UP3_TP8 (default 0): v3 at TP 8 too (the TP-4 job geometry: at 8 rows both TPs
+# run 4 fin tasks a token, 32 fin CTAs, the jobs on the 224 others)
+K3_UP3_TP8 = TP == 8 and os.environ.get("SGLANG_AMD_MONO_K3_UP3_TP8", "0") == "1"
+K3_UP3 = (TP == 4 or K3_UP3_TP8) and UNP_FULL and os.environ.get("SGLANG_AMD_MONO_K3_UP3", "1") == "1"
 UP3_PITCH = MOE_HIDDEN // WAVES * 2 + 16  # LDS bytes a staged unpooler row's wave slice (16 B skew)
 # SGLANG_AMD_MONO_K3_UP3_GUARD (diagnostic, with K3_UP3; default 0): every UP3 copy's global range and every UP3
 # put's index is checked against its buffer first; a lane out of range skips it and writes (1, address, gtask,
@@ -322,6 +326,25 @@ assert not (K3_UP3 and (K3_FSYM or K3_FINV or K3_UROT or K3_FREP > 1 or PF_UNP))
 # first npes-8 runs gate it). Default 1 with UNP_FULL (VXKT V1 tree: no unp_s with UNP_FULL), else 3, at every TP size.
 K3_SENT = int(os.environ.get("SGLANG_AMD_MONO_K3_SENT", "1" if UNP_FULL else "3"))
 assert K3_SENT in (0, 1, 2, 3), K3_SENT
+# SGLANG_AMD_MONO_K3_FIN_LATE (K3_SENT bit 1; default 0; JOIN B2, any TP size: nothing in it reads the TP size): a fin
+# thread re-arms its ``ffn_s`` words after the fin flag, then releases them, instead of right after its poll: the
+# re-arm stores (SYS scope) no longer sit in the fbuf release that gates the fin flag (the unpool CTAs' wait).
+# Bitwise (store order only).
+K3_FIN_LATE = os.environ.get("SGLANG_AMD_MONO_K3_FIN_LATE", "0") == "1"
+assert not K3_FIN_LATE or K3_SENT & 1, K3_SENT
+# SGLANG_AMD_MONO_K3_BND_LATE (lane HOP2's 197b00b form, carried with K3_BNDJ; K3_SENT bit 2; default 0; any TP size):
+# the bnd thread re-arms its ``unp_s`` words after its x pushes and attn_out stores, right before the stream stores and
+# the release that already ends the task, instead of right after its poll: the re-arm stores (SYS scope, 16 B pieces)
+# no longer sit ahead of x in the wave's store queue. The same release orders them ahead of every rank's next push to
+# the words. Bitwise (store order only).
+K3_BND_LATE = os.environ.get("SGLANG_AMD_MONO_K3_BND_LATE", "0") == "1"
+assert not K3_BND_LATE or K3_SENT & 2, K3_SENT
+# (MONO-A M1b) SGLANG_AMD_MONO_K3_BND_NOREL (K1_XDAF, without BND_LATE; default 0): in a merged launch whose layer ends
+# with the launch (``c["ends_launch"]``, set by ``layer.build_layer``), the bnd does not wait for its stream (``res``)
+# stores: their only reader is the next launch's K2 boundary, which stream order already puts after them, and the next
+# K1 reads x from the pairs (data as flag), not from ``res``. Saves the wait on the bnd CTAs, which run K1 head tasks
+# next. Bitwise (the same stores). Never in a layer loop (its next layer reads ``res`` in the same launch).
+K3_BND_NOREL = os.environ.get("SGLANG_AMD_MONO_K3_BND_NOREL", "0") == "1"
 # SGLANG_AMD_MONO_MUSE_FOLD (TP4; default "": off; the runner's fold kinds): the peer buffer carries the K2 fold's
 # partial regions (``k2p_s`` / ``k2s_s``, K2Build.fold), after the guard flags that follow the TP4 layout's other
 # regions. Off: the T3 layout. On or off: the same guard flag offset (a build constant), so a non-fold launch's ISA
@@ -721,6 +744,7 @@ def k3_lds_floats(bf16_exp: bool = False, buddy: bool = False, tokens: int = 0) 
     if K3W_RING_UG > 2:
         assert 0 < tokens <= 8, f"K3W_RING_UG={K3W_RING_UG}: a deeper ring fits LDS at <= 8 rows ({tokens})"
         unp_rows = unp_tokens(tokens)
+    assert not K3_BNDJ or unp_rows * UNP_PITCH >= WAVES * BNDJ_WAVE_FLOATS, "K3_BNDJ: the bnd waves' LDS in xcol"
     return {
         # (the LDS ring build reduces nothing across waves: fin / unpool use one slot)
         "red": (1 if use_ring else RED_SLOTS) * RED_SLOT_FLOATS,
@@ -1159,12 +1183,14 @@ def unp_prefetch(c, slot, n_slots: int):
     into GL2, in row order, a line a thread and instruction."""
     total = HIDDEN * MOE_HIDDEN * 2 // PF_LINE
     per = -(-total // (n_slots * THREADS)) * THREADS
-    assert n_slots * per == total, (
-        n_slots,
-        per,
-        total,
-    )  # the shares tile the unpooler exactly
-    base = uniform64(fx.Int64(c["args"]["w_unpool"]) + fx.Int64(slot * per) * PF_LINE)
+    start = slot * per
+    if n_slots * per != total:
+        # (TP8X R1) the shares overrun the unpooler at this slot count (TEP8, 8 rows: BLOCKS - S AP = 224 slots of
+        # 2560 lines over 524288): a share past the end slides back to end there ([total - per, total), lines a
+        # lower slot prefetches too: GL2 hits), so the run keeps the exact path's SGPR-base form below.
+        assert total >= per, (total, per)
+        start = fx.min(fx.Int32(start), fx.Int32(total - per))
+    base = uniform64(fx.Int64(c["args"]["w_unpool"]) + fx.Int64(start) * PF_LINE)
     for i in range(per // THREADS):
         l2_prefetch_gvs(base, c["tid"] * PF_LINE, i * THREADS * PF_LINE)
 
@@ -1700,7 +1726,10 @@ def stage_mid_q(c, e, col0, n, first=None, issue_only=False):
     elif const_expr(K3_DNJ):
         mb, ns = c["mb"], len(all_specs)
         w0 = mb.poll_issue_masked(all_specs, plain=(K3_DNJ & 2) != 0, limit=ns)
-        got = mb.poll_wait_masked(all_specs, w0, limit=ns)
+        if const_expr(PIPE2 & 4):
+            got = mb.poll_masked_pipe(all_specs, limit=ns, first=w0)  # (PIPE2 bit 4) two rounds in flight
+        else:
+            got = mb.poll_wait_masked(all_specs, w0, limit=ns)
     else:
         got = poll(all_specs, batch=5 * XR)
     for i in range_constexpr(XR):
@@ -3042,6 +3071,14 @@ def l3_bnd_role(c):
 def drf_die(c):
     """(K3_DRF) this CTA's die (its copy of the fin flags and result)."""
     return xcd_of(c["bid"], c["drf_rot"]) >> 2
+# SGLANG_AMD_MONO_K3_BNDJ (K1_XDAF; default 0): the bnd task's stores, lane-contiguous. A thread holds 16 contiguous
+# columns, so its 16 B stores sit 64 B (fp32) / 32 B (bf16 words) apart and a wave's store touches 16 / 8 lines; each
+# wave writes its own 256 x words (1024 B of the stream) to wave-private LDS (``xcol``, no barrier: one wave's LDS ops
+# run in order) and stores them back 16 B a lane, contiguous: 4 lines a store. Bits: 1 the x pairs and attn_out;
+# 2 the fp32 stream (``store_res``) too. The same words in the same places (bitwise).
+K3_BNDJ = int(os.environ.get("SGLANG_AMD_MONO_K3_BNDJ", "0"))
+assert K3_BNDJ in range(4), K3_BNDJ
+BNDJ_WAVE_FLOATS = 256 + BND_ELEMS * WAVE  # a wave's LDS: its x words, then its stream columns
 
 
 def site_mb(c, gap: int, dev: bool = False):
@@ -5213,6 +5250,9 @@ def stage_fin(c, t, part):
         else:
             fin_push_first(c, t + r * c["S"], col, vals, act, owner, rs)
     stamp(c, 16)  # this rank's partial pushed (fin CTAs)
+    fin_late = K3_FIN_LATE and not rs
+    if const_expr(fin_late):
+        fsp = [(c["own_ffn_s"], ((src * MAX_TOKENS + t) * MOE_HIDDEN + col) // 2, PPT) for src in range(W)]
     if act:
         # the ranks' partials of the same columns, summed in rank order, one rounding
         words = []
@@ -5237,7 +5277,10 @@ def stage_fin(c, t, part):
                 words.append(bf16_pair(lo, hi).bitcast(fx.Int32))
         else:
             # poll all PPT pairs per peer in one round-trip (16 B CM_SYS load when PPT == 2)
-            if const_expr(K3_SENT & 1):
+            if const_expr(K3_SENT & 1 and fin_late):
+                # (K3_FIN_LATE) re-armed after the fin flag, with a release of their own
+                ws = site_mb(c, K3_FIN_GAP).poll_sent_words(fsp, rearm=False)
+            elif const_expr(K3_SENT & 1):
                 # (re-armed here; the release before the fin flag below orders the re-arms ahead of it)
                 ws = site_mb(c, K3_FIN_GAP).poll_sent_words([(c["own_ffn_s"], ((src * MAX_TOKENS + t) * MOE_HIDDEN + col) // 2, PPT) for src in range(W)])  # fmt: skip
             else:
@@ -5281,6 +5324,13 @@ def stage_fin(c, t, part):
     lds_barrier()
     if tid == 0:
         put(c["fflag"], t * AP + part, fx.Int32(1))
+    if const_expr(fin_late):
+        # (K3_FIN_LATE) the sentinel words' re-arms (SYS scope) behind the flag, not ahead of the fbuf stores in the
+        # release above; their own release orders them ahead of every rank's next push (this CTA's next stage waits
+        # for nothing in this layer's chain meanwhile)
+        if act:
+            c["mb"].rearm_sent_words(fsp)
+        release_stores()
 
 
 @flyc.jit
@@ -6097,7 +6147,14 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
     be = [fx.Vector(bo.buffer_load(rsrc(a["beta"]), e0 + 4 * i, vec_width=4, dtype=T.f32)) for i in range(4)]  # fmt: skip
     st = [fx.Vector(bo.buffer_load(rsrc(a["res"]), t * HIDDEN + e0 + 4 * i, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV)) for i in range(4)]  # fmt: skip
     nw_w = [ld4(rsrc(a["npw"]), e0 // 2 + 4 * i) for i in range(2)]
-    if const_expr(K3_SENT & 2):
+    # (K3_BND_LATE: the re-arms after x's stores, before the task's last release; the K1_XDAF form only)
+    late = K3_BND_LATE and K1_XDAF > 0 and x_flag is not None
+    if const_expr(K3_SENT & 2 and late):
+        sp = [(c["own_unp_s"], (t * HIDDEN + e0) // 2 + 4 * j, 4) for j in range(2)]
+        got = site_mb(c, K3_BND_GAP).poll_sent_words(sp, rearm=False)
+        stamp(c, 13)  # every rank's unpooled rows arrived (thread 0's columns)
+        u = [bf2_f32(got[j][q])[h] for j in range(2) for q in range(4) for h in range(2)]
+    elif const_expr(K3_SENT & 2):
         # (re-armed here: the x flag's release or the launch's end orders the re-arms ahead of the next pushes)
         got = site_mb(c, K3_BND_GAP).poll_sent_words([(c["own_unp_s"], (t * HIDDEN + e0) // 2 + 4 * j, 4) for j in range(2)])  # fmt: skip
         stamp(c, 13)  # every rank's unpooled rows arrived (thread 0's columns)
@@ -6151,12 +6208,27 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
         ]
         # pair p of ``k1_xmb`` = x's word p (attn_out's), two pairs a 16 B store; no release: K1 polls the words
         xmb = Addr("k1_xmb", x_flag.space, x_flag.value + fx.Int64(K1_XMB_DELTA))
-        for i in range_constexpr(2):
-            for h in range_constexpr(2):
-                for rep in range_constexpr(K1_XREP):  # (K1_XREP copies: ``pre_attn.x_poll``)
-                    x_put.__self__.put_words(xmb, rep * K1_XMB_PAIRS + (t * HIDDEN + e0) // 2 + 4 * i + 2 * h, xw[i][2 * h : 2 * h + 2])  # fmt: skip
-        for i in range_constexpr(2):
-            bo.buffer_store(fx.Vector.from_elements(xw[i], fx.Int32), rsrc(a["attn_out"]), (t * HIDDEN + e0) // 2 + 4 * i, cache_modifier=CM_DEV)  # fmt: skip
+        if const_expr(K3_BNDJ & 1):
+            # (K3_BNDJ 1) the wave's 256 x words through its LDS, then stored 16 B a lane, contiguous
+            wl, w0 = bndj_wave(c, t)
+            lane = c["lane"]
+            for i in range_constexpr(2):
+                fx.ptr_store(fx.Vector.from_elements([w.bitcast(fx.Float32) for w in xw[i]], fx.Float32), wl + (lane * 8 + 4 * i))  # fmt: skip
+            rocdl.s_wait_dscnt(0)
+            for r in range_constexpr(4):
+                v = fx.Vector(fx.ptr_load(wl + (r * 64 + lane * 2), result_type=_v(2)))
+                for rep in range_constexpr(K1_XREP):
+                    x_put.__self__.put_words(xmb, rep * K1_XMB_PAIRS + w0 + r * 64 + lane * 2, [v[q].bitcast(fx.Int32) for q in range(2)])  # fmt: skip
+            for r in range_constexpr(2):
+                v = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
+                bo.buffer_store(v.bitcast(fx.Int32), rsrc(a["attn_out"]), w0 + r * 128 + lane * 4, cache_modifier=CM_DEV)  # fmt: skip
+        else:
+            for i in range_constexpr(2):
+                for h in range_constexpr(2):
+                    for rep in range_constexpr(K1_XREP):  # (K1_XREP copies: ``pre_attn.x_poll``)
+                        x_put.__self__.put_words(xmb, rep * K1_XMB_PAIRS + (t * HIDDEN + e0) // 2 + 4 * i + 2 * h, xw[i][2 * h : 2 * h + 2])  # fmt: skip
+            for i in range_constexpr(2):
+                bo.buffer_store(fx.Vector.from_elements(xw[i], fx.Int32), rsrc(a["attn_out"]), (t * HIDDEN + e0) // 2 + 4 * i, cache_modifier=CM_DEV)  # fmt: skip
     else:
         for i in range_constexpr(2):
             words = [
@@ -6170,8 +6242,14 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
     if const_expr(xdaf):
         # (K1 reads the pairs, not attn_out, and no x flag: the stream's next reader is a later launch or, in a
         # layer loop, behind this CTA's next release, as BND_DRES's)
-        store_res(a, t, e0, new)
-        release_stores()
+        if const_expr(late):
+            c["mb"].rearm_sent_words(sp)
+        if const_expr(K3_BNDJ & 2):
+            store_res_co(c, a, t, new)
+        else:
+            store_res(a, t, e0, new)
+        if const_expr(not (K3_BND_NOREL and c.get("ends_launch", False) and not late)):
+            release_stores()
         stamp(c, 31)  # (trace builds) the stores acknowledged
     elif const_expr(x_flag is not None):
         release_stores()
@@ -6207,6 +6285,27 @@ def store_res(a, t, e0, new):
     """bnd: the token's updated fp32 stream (this thread's BND_ELEMS columns) to ``res``."""
     for i in range_constexpr(4):
         bo.buffer_store(fx.Vector.from_elements(new[4 * i : 4 * i + 4], fx.Float32), rsrc(a["res"]), t * HIDDEN + e0 + 4 * i, cache_modifier=CM_DEV)  # fmt: skip
+
+
+def bndj_wave(c, t):
+    """(K3_BNDJ) this wave's LDS (``xcol`` + BNDJ_WAVE_FLOATS a wave: its 256 x words, then its 512 stream columns)
+    and its first x word of token ``t`` (the wave's threads hold columns 512 wave .. + 512)."""
+    wave = c["wave"]
+    return c["xcol"] + wave * BNDJ_WAVE_FLOATS, (t * HIDDEN + wave * (WAVE * BND_ELEMS)) // 2
+
+
+def store_res_co(c, a, t, new):
+    """(K3_BNDJ 2) ``store_res`` through the wave's LDS: the wave's 512 columns stored 16 B a lane, contiguous."""
+    wl, _ = bndj_wave(c, t)
+    wl = wl + 256
+    lane, wave = c["lane"], c["wave"]
+    for i in range_constexpr(4):
+        fx.ptr_store(fx.Vector.from_elements(new[4 * i : 4 * i + 4], fx.Float32), wl + (lane * BND_ELEMS + 4 * i))
+    rocdl.s_wait_dscnt(0)
+    c0 = t * HIDDEN + wave * (WAVE * BND_ELEMS)
+    for r in range_constexpr(4):
+        v = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
+        bo.buffer_store(v, rsrc(a["res"]), c0 + r * 128 + lane * 4, cache_modifier=CM_DEV)
 
 
 # ---------------------------------------------------------------- the launch's order

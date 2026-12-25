@@ -186,6 +186,7 @@ class FabricCommunicator:
         self.deadline_s = min(float(os.environ.get(DEADLINE_ENV, str(DEADLINE_DEFAULT_S))), DEADLINE_CAP_S)
         self.armed = True  # the self-test runs armed; ``armed`` applies after it
         self._seen: set = set()  # (op, bytes) whose first eager call had its host barrier
+        self._compiled: dict = {}  # id(launch) -> (launch, its CompiledFunction); filled by the self-test's calls
         self.stop = os.environ.get(STOP_ENV, "1") != "0"
         self.grid_cap = max(1, int(os.environ.get(GRID_CAP_ENV, "1000000")))
         self.max_bytes = int(os.environ.get(MAX_KB_ENV, str(AR_LIMIT >> 10))) << 10
@@ -292,6 +293,22 @@ class FabricCommunicator:
             self.ctl.data_ptr(), grid,
         )  # fmt: skip
 
+    def _go(self, launch, *args, stream) -> None:
+        """Run a launch. FlyDSL 0.5 traces a ``@flyc.jit`` launcher on every call before its cache lookup
+        (milliseconds a call on the host, on every eager all-gather of a step), so the first call compiles the
+        launch's ``CompiledFunction`` (``flyc.compile``, which also runs that call) and later calls take its
+        positional fast path (runner._go's form; every launch argument is a runtime value). The self-test makes
+        the first call of all six, eagerly at build, so a capture only records the fast path's launch."""
+        hit = self._compiled.get(id(launch))
+        if hit is not None:
+            hit[1](*args, stream)
+            return
+        import flydsl.compiler as flyc
+
+        compiled = flyc.compile(launch, *args, stream)
+        if compiled is not None:  # None: FlyDSL's COMPILE_ONLY mode (nothing ran)
+            self._compiled[id(launch)] = (launch, compiled)
+
     def all_reduce_into(self, x: torch.Tensor, y: torch.Tensor, force: str | None = None) -> None:
         """y := the sum over ranks of x (bf16, contiguous). ``force`` ("os" / "ts"): tests only."""
         nb = x.numel() * x.element_size()
@@ -299,9 +316,9 @@ class FabricCommunicator:
         stream = torch.cuda.current_stream()
         if (force or ("os" if nb <= self.oneshot_max else "ts")) == "os":
             assert nb <= ONESHOT_LIMIT
-            self._os(*self._args(x, y, nb // 16, oneshot_grid(nb)), stream=stream)
+            self._go(self._os, *self._args(x, y, nb // 16, oneshot_grid(nb)), stream=stream)
         else:
-            self._ts(*self._args(x, y, nb // 16, min(self.grid_cap, twoshot_grid(nb, self.W))), stream=stream)
+            self._go(self._ts, *self._args(x, y, nb // 16, min(self.grid_cap, twoshot_grid(nb, self.W))), stream=stream)
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
         y = torch.empty_like(x)
@@ -315,9 +332,9 @@ class FabricCommunicator:
         self._enter("ag", nb)
         stream = torch.cuda.current_stream()
         if (force or ("ag" if nb <= AG_LIMIT and nb % 8 == 0 else "bg")) == "ag":
-            self._ag(*self._args(inp, out, nb // 8, gather_grid(nb)), stream=stream)
+            self._go(self._ag, *self._args(inp, out, nb // 8, gather_grid(nb)), stream=stream)
         else:
-            self._bg(*self._args(inp, out, nb // 16, min(self.grid_cap, blocked_grid(nb))), stream=stream)
+            self._go(self._bg, *self._args(inp, out, nb // 16, min(self.grid_cap, blocked_grid(nb))), stream=stream)
 
     def should_all_to_all(self, inp: torch.Tensor, out: torch.Tensor) -> bool:
         """Equal-split all_to_all_single on contiguous tensors of any dtype."""
@@ -339,14 +356,14 @@ class FabricCommunicator:
         """out block q := rank q's inp block ``rank`` (W equal blocks; torch's all_to_all_single)."""
         nb = inp.numel() * inp.element_size() // self.W
         self._enter("a2a", nb)
-        self._a2a(*self._args(inp, out, nb // 16, min(self.grid_cap, blocked_grid(nb))), stream=torch.cuda.current_stream())
+        self._go(self._a2a, *self._args(inp, out, nb // 16, min(self.grid_cap, blocked_grid(nb))), stream=torch.cuda.current_stream())
 
     def reduce_scatter(self, inp: torch.Tensor, out: torch.Tensor) -> None:
         """out := the sum over ranks of their inp's block ``rank`` (inp = W blocks of out's size), bf16, the
         all-reduce's numerics."""
         nb = out.numel() * out.element_size()
         self._enter("rs", nb)
-        self._rs(*self._args(inp, out, nb // 16, min(self.grid_cap, blocked_grid(nb))), stream=torch.cuda.current_stream())
+        self._go(self._rs, *self._args(inp, out, nb // 16, min(self.grid_cap, blocked_grid(nb))), stream=torch.cuda.current_stream())
 
     def error_words(self) -> list[int]:
         """The guard's error words (deadline site + 1, peer, fault): all 0 while healthy."""

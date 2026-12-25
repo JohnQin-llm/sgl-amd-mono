@@ -166,6 +166,12 @@ PART_K2 = os.environ.get("MUSE_PART_K2", "0") == "1"  # merged sliding builds: K
 SO_L = {**({"og_tag": True} if OG_TAG else {}), **({"msplit": MSPLIT} if MSPLIT != 1 else {}),
         **({"part_k2": True} if PART_K2 else {})}  # fmt: skip
 TRACE = os.environ.get("MUSE_TRACE", "0") == "1"  # (bench) the trace builds: every stage's stamps of a middle layer
+# (R3 arm 2, B1: LayerBuild.cut) the "layer" chain as cut launches: K1 of layer 0, head (layer 0's attention and o
+# stages), mid li = 0 .. LAYERS - 2 (layer li's K2 rest, K3, layer li + 1's K1, attention and o stages), tail (the last
+# layer's K2 rest, K3, the next K1). Bitwise the merged chain's ("chain" checks it, b1_*)
+# MUSE_B1=2: the mid launches with LayerBuild.b1_hoist (the next attention's prologue before the K1 wait; sliding)
+B1 = os.environ.get("MUSE_B1", "0") in ("1", "2")
+B1H = os.environ.get("MUSE_B1", "0") == "2"
 # (bench, SGLANG_AMD_MONO_MUSE_ROT=w builds) the layer chain's us a layer under each CTA role rotation (_rot_sweep)
 ROTSWEEP = os.environ.get("MUSE_ROTSWEEP", "0") == "1"
 # MUSE_PICKS_HOT=<picks.npz>[:step] (any check): chain layer li's router bias lifts (+1, above any sigmoid score) the
@@ -422,6 +428,16 @@ def _kernels(S, ql, pshard, form="layer"):
                 kind="sliding" if KIND == "sliding" else "", trace=TRACE, **SO, **SO_L,
             )  # fmt: skip
         ),
+        **({
+            f"b1{c[0]}": build_layer(
+                LayerBuild(
+                    tokens=S, q_len=ql, npes=NP, next_k1=c != "head", pshard=pshard, ug_dyn=UG_DYN,
+                    kind="sliding" if KIND == "sliding" else "", trace=TRACE, cut=c, b1_hoist=B1H and c == "mid",
+                    **SO, **SO_L,
+                )  # fmt: skip
+            )
+            for c in ("head", "mid", "tail")
+        } if B1 else {}),
     }
 
 
@@ -502,6 +518,21 @@ def _merged(K, C, li, epoch, stream, pshard, split=False):
     )  # fmt: skip
 
 
+def _b1(K, C, li, epoch, stream, pshard, cut):
+    """(B1) Chain layer ``li``'s cut launch (``LayerBuild.cut``): "head" (layer li's attention and o stages), "mid"
+    (layer li's K2 rest and K3, layer li + 1's K1, attention and o stages: the attention slots and w_o are layer
+    li + 1's), "tail" (layer li's K2 rest and K3, layer li + 1's K1)."""
+    Lw, Ln = C.layers[li], C.layers[li + 1]
+    a_att = _attn_args(C, Ln, li + 1) if cut == "mid" else _attn_args(C, Lw, li)
+    a_k2 = list(_k2_args(C, Lw, pshard))
+    if cut == "mid":
+        a_k2[2] = Ln.w_o.data_ptr()  # (g, res, w_o, ...) the o stages' weights: layer li + 1's
+    K[f"b1{cut[0]}"](
+        *a_att, *a_k2, *_k3_args(C, Lw), *_k1_next_args(C, Ln, li + 1),
+        C.peers.local, C.peers.addresses.data_ptr(), C.rank, epoch.data_ptr(), LAYER0 + li, 0, stream=stream,
+    )  # fmt: skip
+
+
 def _desc(C, pshard):
     """The loop's descriptor table: layer LAYER0 + li's pointers at row LAYER0 + li (rows before: unused)."""
     if getattr(C, "desc", None) is None:
@@ -566,7 +597,10 @@ def _loop_seg(K, C, epoch, stream, pshard, a, b, k1=True, build="loop"):
 def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
     """One step of the chain (``reps`` times over the layers: the stress graph's length): the stream from
     res0, (``layer``) K1 of layer 0 on x0, then each layer's launches; the epoch bumped once a pass (a
-    pass's layers have their own tags)."""
+    pass's layers have their own tags). Under MUSE_B1 the merged "layer" chain is the cut one ("b1"; "layerref":
+    the merged chain whatever B1)."""
+    if form == "layer" and B1 and merged:
+        form = "b1"
     for _ in range(reps):
         C.res.copy_(C.res0)
         if form == "moe":
@@ -596,6 +630,12 @@ def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
             _loop_seg(K, C, epoch, stream, pshard, 2, LAYERS - 2, k1=False)
             for li in range(LAYERS - 2, LAYERS):
                 _merged(K, C, li, epoch, stream, pshard, split=True)
+        elif form == "b1":
+            _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+            _b1(K, C, 0, epoch, stream, pshard, "head")
+            for li in range(LAYERS - 1):
+                _b1(K, C, li, epoch, stream, pshard, "mid")
+            _b1(K, C, LAYERS - 1, epoch, stream, pshard, "tail")
         else:
             if form in ("loopref", "split") and PLAN_IN:  # the loop's reference (split: the split builds): the
                 _plan(K, C, stream)  # plan, then a merged launch a layer
@@ -703,6 +743,17 @@ def _digest(t):
 
 
 DIGESTS: dict = {}
+
+# (attention lv bit 39, HC: R3 form H) the merged layers' K1 writes no q / o_gate rows: the attention and its merges
+# build them on chip from the K1 partials, so the q and g scratch buffers are not outputs of those launches. They are
+# left out of the reference checks; every other buffer, the layer digests and graph == eager stay bit for bit.
+HC_NO_QG = bool(int(os.environ.get("SGLANG_AMD_MONO_ATTN_LV", "0") or "0") & (1 << 39))
+
+
+def _unchecked(form):
+    """The ``_outs`` buffers a form does not produce (the MoE form runs no K1; HC no q / o_gate rows)."""
+    out = ("ids", "q", "k", "v", "g") if form == "moe" else ("ids",)
+    return out + (("q", "g") if HC_NO_QG and form != "moe" else ())
 
 
 def _same_on_every_rank(outs):
@@ -1085,7 +1136,7 @@ def _knob_echo(rank):
     print(
         f"KNOBS npes={NP} kind={KINDS or KIND} picks_hot={PICKS_HOT or '-'} k3_yd={int(getattr(ffn, 'K3_YD', False))} "
         f"k3_ydbm={int(getattr(ffn, 'K3_YDBM', False))} k3_ydiw={int(getattr(ffn, 'K3_YDIW', False))} "
-        f"yd_local={int(_yd_local_routing())} trace={int(TRACE)}",
+        f"yd_local={int(_yd_local_routing())} trace={int(TRACE)} b1={int(B1) + int(B1H)}",
         flush=True,
     )
 
@@ -1107,8 +1158,10 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
     K = _kernels(S, ql, pshard, form)
     from sgl_amd_mono.muse_spark.gfx1250.device import PEER_GAP
 
-    res = {"rank": rank, "form": form, "kind": KINDS or KIND, "plan_in": PLAN_IN, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "fold": FOLD, "og_tag": OG_TAG, "msplit": MSPLIT, "deadline_s": deadline,
+    res = {"rank": rank, "form": form, "kind": KINDS or KIND, "plan_in": PLAN_IN, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "fold": FOLD, "og_tag": OG_TAG, "msplit": MSPLIT, "b1": int(B1) + int(B1H), "deadline_s": deadline,
            "setup_s": round(time.time() - t0, 1)}  # fmt: skip
+    if HC_NO_QG:
+        res["hc_unchecked"] = ["q", "g"]  # (HC) declared: not outputs of the merged layers
     stream = torch.cuda.current_stream()
     epoch = _epoch(dev, deadline)
     try:
@@ -1147,9 +1200,9 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
             res["errs"] = _errs(epoch)
             a, b = outs["loopref"], outs["loop"]
             res["routing_equal"] = all(bool((a["ids"] == outs[f]["ids"]).all()) for f in forms[1:])
-            res["checks"] = {n: _diff(b[n], a[n], 0.0) for n in a if n != "ids"}
+            res["checks"] = {n: _diff(b[n], a[n], 0.0) for n in a if n not in _unchecked(form)}
             for f in forms[2:]:
-                res["checks"].update({f"{f}_{n}": _diff(outs[f][n], a[n], 0.0) for n in a if n != "ids"})
+                res["checks"].update({f"{f}_{n}": _diff(outs[f][n], a[n], 0.0) for n in a if n not in _unchecked(form)})
             res["same_on_ranks"] = _same_on_every_rank(b)
         elif which == "chain":
             outs = {}
@@ -1163,8 +1216,19 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
             res["errs"] = _errs(epoch)
             a, b = outs[False], outs[True]
             res["routing_equal"] = bool((a["ids"] == b["ids"]).all())
-            res["checks"] = {n: _diff(b[n], a[n], 1 / 128) for n in a if n != "ids"}
+            res["checks"] = {n: _diff(b[n], a[n], 1 / 128) for n in a if n not in _unchecked(form)}
             res["same_on_ranks"] = _same_on_every_rank(b)
+            if B1:
+                # (b = the cut chain) against the merged one, bit for bit (the same arithmetic in other launches)
+                for _ in range(2):
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    _chain(K, C, epoch, stream, True, pshard, form="layerref")
+                torch.cuda.synchronize()
+                c = _outs(C)
+                res["errs"] = _errs(epoch)
+                res["routing_equal"] = res["routing_equal"] and bool((c["ids"] == b["ids"]).all())
+                res["checks"].update({f"b1_{n}": _diff(b[n], c[n], 0.0) for n in b if n != "ids"})
         elif which == "bench":
             res.update(_bench(K, C, epoch, form, pshard))
             try:
@@ -1223,7 +1287,7 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
                     torch.cuda.synchronize()
                     ref_k = _outs(C)
                     for n in ref_k:
-                        if n not in (("ids", "q", "k", "v", "g") if form == "moe" else ("ids",)):
+                        if n not in _unchecked(form):
                             rounds_bad[f"round{k}_{n}"] = _diff(got_k[n], ref_k[n], 0.0)
                     if not torch.equal(got_k["ids"], ref_k["ids"]):
                         rounds_bad[f"round{k}_ids"] = (1.0, 0.0, False)
@@ -1268,7 +1332,7 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
             torch.cuda.synchronize()
             ref = _outs(C)
             res["errs"] = _errs(epoch)
-            unused = ("ids", "q", "k", "v", "g") if form == "moe" else ("ids",)  # (the MoE form runs no K1)
+            unused = _unchecked(form)  # (the MoE form runs no K1; HC writes no q / o_gate rows)
             res["checks"] = {n: _diff(got[n], ref[n], 0.0) for n in ref if n not in unused}
             res["checks"].update(rounds_bad)
             try:

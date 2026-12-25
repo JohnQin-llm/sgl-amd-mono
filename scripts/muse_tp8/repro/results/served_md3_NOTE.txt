@@ -1,0 +1,99 @@
+MONO-A md3 SERVED overlay for Train-3, v2 (MONO-A4, 12-24 23:0xZ real UTC; v1 with drhxag_1811fb9's old xfab.py moved to
+old/, SUPERSEDED). Rides Train-3 ONLY if md3's CONFIRM holds (MD3C_2245: 16-layer strict chain + graph == b, lr8 ABBA
+beyond noise; MB8_c8md3_2300: mix D <= -1.0 us/layer beyond 2 A-A, sl AND fu strict digests == b) AND ROBmd3 passes.
+
+1. WHAT: one tree. monoa_md3srv2_46c4ed3.tgz md5 ea9034086831eb186a0fcaf392905b78 (subdir monoa_md3srv2_46c4ed3 ->
+   forge/s5trees/monoa_md3srv2_46c4ed3) =
+   git yyq/mono-a 46c4ed3f020b exactly (== monoa_md3_kit_46c4ed3.tgz 1a279cec0f55 trees/md3; diff -rq clean)
+   + scripts/muse_spark_tp4/env/mono_tep8.env REPLACED by md3's served word (77c524bde43a = mono_tep8_md3.env here)
+   + DRH's 5 xfab files from drhxag2_54476c8 (lanes/DRH/stage_t3; the eager re-trace fix): xfab.py 8e2a4fa19079,
+     xfab_kernels.py 40e4409dc790, xfab_layout.py 645cef059ad8, test/kernels/xfab_cpuc.py b58fb4c95bb6,
+     test/kernels/xfab_probe.py d7d42198124f (each cmp-identical to the staged drhxag2 tree)
+   + sgl_amd_mono-0.1.0.dev0.dist-info (entry_points == drhxag2's) + TREE_ID 9866316ff56f. No .rev (served form).
+   Unchanged vs served: env/sglang.env 802fce18352e, launch_tep8.sh c637ae533765.
+   v1 -> v2: only xfab.py, xfab_probe.py, TREE_ID. Kernel objects identical [M] (workstation cpuc, served md3 word, all
+   13 served objects incl. ddraft8/16, dfc8/16, kattn, k1: v1 == v2 13/13, objects.tsv e641162c3784 both). No kernel module
+   imports xfab.py (grep: only the xfab files themselves).
+   Pin for the manifest: md3_word59.txt (84f725eda2fa) = `launch_tep8.sh DRY_RUN | grep ^SGLANG_AMD_MONO_ | sort` from this
+   tree, 59 lines; the session writes the same DRY output to launch_dry_n<node>.txt: compare its sorted SGLANG_AMD_MONO_
+   lines' md5 with 84f725eda2fa on both nodes.
+
+2. WHY THE WORDS LIVE IN THE TREE'S env/mono_tep8.env: launch_tep8.sh sources it (set -a) after the session env, and the
+   served file pins K1_HGAP 0 / K1_HPIPE 0, so no S5_MONO_ENV / S5_SGLENV overlay can carry md3. [M] launch DRY_RUN with a
+   hostile session env (K1_HGAP=0, O_SENT=1) resolves to exactly the np8-screened md3 word (== c8md3 == lr8 md3 after
+   apply_word). Train env files bstack_th1(_noh1) / th2a(_noh1) / b_mono_d5 set no colliding SGLANG_AMD_MONO_ switch
+   (only FDR_C1, XFAB*). Do NOT pair this tree with the old MENVs tep8_s5_mono_base / _t1 (K1_HGAP 0, ATTN_LV
+   4676415325247, FOLD_*).
+
+3. WORD TRAP: all 11 tep8_word switches explicit at md3's values: O_SENT 0, OG_HINT 1, FEW_GAP 2, K1_HPFN 1, PSHARD 1,
+   K2_RLOCAL 0, K2_BFREE 1, K2_RT 0, K3_BNDJ 3, K3_FIN_LATE 1, K3_BND_LATE 0. md3 vs served base: 15 switches change
+   (PFEN 1, IPF_KB 16,8, SS1W 1, PIPE2 7, K1_HPFN 1, K1_HSPLIT 4, K1_HGAP 2, K1_HPIPE 1, K3_BNDJ 3, K3_FIN_LATE 1,
+   K3_BND_NOREL 1, FEW_GAP 2, K3_FIN_GAP 2, K3_BND_GAP 2, K3_FFL_GAP 8); 12 more explicit at base values.
+
+4. DEADLINE: in code, WAIT_DEADLINE_MAX_S = 5.0 (muse_spark/__init__.py:64) clamps runner.set_deadline (runner.py:633) and
+   DraftRunner.set_deadline (draft.py:360); the served SGLang kits clamp too (binding.py MUSE_DEADLINE_CAP_S 5.0). Keep
+   MENV tep8_s5_b_mono_d5.env (MUSE_DEADLINE_S=5 for SGLang's DFlash inboxes).
+
+5. HOST DIFF vs the Train-2 / Train-3 served tree (merge-base of 46c4ed3 with drhxag_1811fb9 AND drhxag2_54476c8 =
+   rel1 6a6409946b1f; 46c4ed3 = rel1 + 27 TP8L commits (-> f5bb9a9) + 16 MONO-A commits). One line a file:
+   HOST (runs on the CPU at serve time):
+   - muse_spark/__init__.py +29: tep8_word.apply_word at import (TP 8 / gfx1250; neutralized by 3) + WAIT_DEADLINE_MAX_S 5.0
+   - muse_spark/tep8_word.py +66 (new): the word dict + apply_word (setdefault only)
+   - muse_spark/spec.py +20: first-launch host barrier (dist.barrier on the TP group's cpu_group; logs once a rank)
+   - muse_spark/weights.py +10 -2: expert-layout refusal reasons added to the gfx1250 expert check (once a process)
+   - muse_spark/gfx1250/expert_layout.py +85 (new): aiter live-shuffle probe vs the layout K3 reads (CPU tensors)
+   - muse_spark/gfx1250/runner.py +4 -2, muse_spark/draft.py +3 -1: deadline clamp at 5 s
+   - muse_spark/gfx1250/taskgraph.py +259 (new): CPU model / trace reader; not imported on the served path
+   KERNEL (knob-gated; knob-off objects == served base: 13/13 workstation, 7/7 c8 TP8A2 node-c):
+   - common/sync.py +76 -9 (I$ guard / windows, poll pipe, first= rounds), gfx1250/device.py +34 -2 (PFEN, PIPE2, gaps),
+     gfx1250/layer.py +312 -185 (B1 / HC / IPF / NOREL), stages/attention.py +210 -42 (HC / QH / A5), stages/ffn.py
+     +117 -18 (BNDJ / FIN_LATE / NOREL / UP3 / mids pipe), stages/post_attn.py +240 -43 (K2_RT / BLITE / PFT / SS1W / B1),
+     stages/pre_attn.py +135 -4 (K1 HPFN / HSPLIT / KVR / x pipe), gfx1250/build_k2.py +8 -2, gfx1250/die.py +11 (og copy)
+   TEST / SCRIPT only: test/kernels/test_muse_spark_tpn_layer_gfx1250.py, test/kernels/tg_crit.py,
+     test/unit/test_muse_spark_taskgraph.py, scripts/muse_spark_tp4/env/mono_tep8_monoa.env (never sourced).
+
+6. HARD PRE / SMOKE GATE "mono attached on every rank" = md3gate.py (c482f7468c21; objinfo.py 3ac8aedc17b0), host-side,
+   python3 -I, stdlib, read-only, fail-closed:
+     md3gate.py --mode md3 --step <logs/<hold>/<md3 step>> --control <logs/<hold>/<control step>> --expect-cache <canon list>
+   The chain must collect per node, besides the session's usual files: launch_dry_n<k>.txt ($W copy) and objinfo_n<k>.tsv
+   (in the container after the step: PYTHONPATH=/k/pylib python3 objinfo.py <the step's FLYDSL_RUNTIME_CACHE_DIR>); the
+   canon list = `cd <canon md3 cache>; find . -type f ! -name '*.lock' | sort | xargs md5sum` right after the pre build.
+   G1a word: the 59 lines of md3_word59.txt present with equal values in launch_dry (extras == control's).
+   G1b rank /proc environ vs the pin: WARN only (Train-2-era ranks show 10 / 59 launch switches: not os.environ proof).
+   G2 8 / 8 "monokernel muse_spark_hip on gfx1250 ... wait deadline 5 s", 8 / 8 draft attach, 8 / 8 "monokernel first
+      launch: waited" (46c4ed3 only), 0 "the normal forward", 0 "experts layout:".
+   G3a no cache growth AND start list == the canon md3 list (a rank on any other word asks for other keys and compiles).
+   G3b every layer symbol carries _ipf16_8_ + _pe1_, 0 vspill / scratch. G3 is the arm pin: FATAL.
+   Output: "MD3GATE <gate> PASS|FAIL|WARN|INFO ..." then "MD3GATE RESULT PASS" / "MD3GATE RESULT FAIL (<gates>)", exit 0 / 1.
+   Replayed [M] on the Train-2-era th1q / th1sq logs: control mode PASS; md3 mode FAILs closed (no barrier lines,
+   no launch_dry / objinfo, no canon list) as it must; G3a with a perturbed canon list FAILs.
+
+   v2 (23:3xZ): md3gate.py d042df758b5d adds --allow-layer-growth (G3a: additions are WARN only if every added file is
+   a muse_tp8/launch pkl whose objinfo symbol is an md3 layer object; a changed / removed start entry or any other
+   addition stays FAIL). cpuc_tg_srv.py 3acddaca8cd5 = cpuc_tg.py dffb007bf35d + layer_l0_bf16_general /
+   layer_l61_bf16_general: the 9 served layer keys (workstation [M]: the 2 new targets give exactly the served kind-less
+   symbols of node-a0 srv8th1s_B, 73a253a4951b / 10271e3b36c4). The serving plugin caches under <dir>/muse_tp8/.
+   FLAG closed (23:3xZ): served symbols carry the launch word (_nvd1_ _mg1_ _ogt1_ _ms2_ _bfr1_ on a tree without
+   tep8_word); 6 / 7 base layer objects + k1 + kattn + dfc == canon; sliding ax differs in bytes only (same size /
+   resources: start-compile nondeterminism). A rank without the set -a lines on 46c4ed3 builds _ps0_ _rl32_ objects
+   with no md3 bits [M workstation]: G3a / G3b FAIL.
+
+7. TRAIN-3 SHAPE (main 23:0xZ): control step on the Train-2 tree (th1s-equivalent, same session env); md3-only step = this
+   tree with an SGLENV without XFAB lines (xfab.py inert without SGLANG_AMD_MONO_XFAB=1); md3 + xfab step = this tree +
+   DRH2's XFAB SGLENV (T-H1 v2). Separate steps, so an xfab slowdown cannot hide md3's delta.
+   KEEP bar [E]: green, REF / SREF / GSM8K-200 == control (bitwise claim), cycle median <= control - 0.060 ms
+   (mix -1.0..-1.4 us/layer x 60 = -60..-85 us/cycle), zero give-ups / deadline lines (one = revert).
+   node-b0/12: stage only before 02:30Z (no GPU).
+
+8. CPU GATES (all PASS):
+   [M] TP8A2 node-c c8md3 (22:5xZ): knob-off c8b == S4 c8 base 7/7 (bdf5d45cc13d859f); md3 7 layer objects <= 256 VGPR,
+   0 vspill, LDO PASS, guard-aware ipfgate PASS. node-a0/08 build B_c8md3_2300: c8md3 7/ed206cb405fac9d8 (== node-c).
+   [M] TP8A2 node-c SERVED v2 gate (23:1xZ): the 13 served launches from this tree's env/mono_tep8.env (59 switches):
+   sliding 0f6d3b00ecb3 / sliding bf1 1b665b21c2e2 / full 770dd471f118 / n0 full bf1 92f2477e9888 / sliding ax
+   a4f37be59dbe / full ax a631304874a4 / k1 18cf10225221 == c8md3 (and the lr8 md3 sliding object == c8md3's);
+   L0 / L61 kind-less layer 0a6690d92021 (256 / 0 vspill / 0 scratch; base form 0d6350c4ced2) has NO np8 run: only
+   Train-3's REF / SREF == control checks it; dfc8 / dfc16 / ddraft8 / ddraft16 / kattn == served base (md5, strict).
+   ddraft16's 3 vspill / 12 B scratch is the unchanged base object. v1 == v2 13/13. xfab_cpuc PASS 12 kernels, == drhxag2
+   12/12. ipfgate_g on the served cache PASS (13 kernels, 7 with ipf), LDO PASS, PFCHECK OK. 5 s deadline static check
+   PASS (no guarded=False site, xfab files included).
+   Workstation [M]: v1 == v2 13/13; served md3 layer objects == the md3s build; draft objects == served base.

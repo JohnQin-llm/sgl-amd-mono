@@ -72,6 +72,17 @@ def die_rank():
     return rank_down(fx.block_idx.x, hw_rotation)
 
 
+def og_copy(nrep: int):
+    """(``device.K2_OGR``) this block's copy of nrep (a power of 2 <= 2 XCDS) under the plain dispatch: XCD group
+    x / (XCDS / nrep), so a copy's readers share an L2 (die, XCD pair, XCD); past XCDS, a copy for each of the XCD's
+    nrep / XCDS block classes (b / XCDS)."""
+    b, c = fx.block_idx.x, hw_rotation()
+    x = xcd_of(b, c)
+    if nrep <= XCDS:
+        return x // (XCDS // nrep)
+    return x * (nrep // XCDS) + (b // XCDS) % (nrep // XCDS)
+
+
 def die_pos(down=False):
     """(die, rank) of this block from one HW_ID2 read; the rank counted up (``rank_up``) or down."""
     b, c = fx.block_idx.x, hw_rotation()

@@ -34,9 +34,24 @@ CHECK_POLLS = 64  # a pending wait checks its deadline and the failure flags thi
 # adbd20c42). A build's body sets IPF_KB[0] while it traces; 0 (default): nothing is emitted. Every prefetched byte
 # must stay inside the loaded code image (a window past its end faults): check the built ISA.
 IPF_KB = [0]
+# IPF_GUARD[0] (with IPF_KB): each 4 KB request is issued only once a compare with ``.Lfunc_end0`` (the kernel's end:
+# one kernel a module) proves the window lies inside the code image, so a wait near the kernel's end cannot fault
+IPF_GUARD = [False]
 
 
 def _ipf():
+    if IPF_GUARD[0] and IPF_KB[0] > 0:
+        uid = "${:uid}"
+        asm = [f".Lsipf_base{uid}:", f"s_mov_b32 $0, .Lfunc_end0-.Lsipf_base{uid}"]
+        for off in range(0, IPF_KB[0] * 1024, 4096):
+            asm += [
+                f"s_cmp_lt_i32 $0, {off + 4096 + 512}",
+                f"s_cbranch_scc1 .Lsipf_done{uid}",
+                f"s_prefetch_inst_pc_rel {off}, null, 31",
+            ]
+        asm.append(f".Lsipf_done{uid}:")
+        llvm.inline_asm(T.i32, [], "\n".join(asm), "=s,~{scc}", has_side_effects=True)
+        return
     for off in range(0, IPF_KB[0] * 1024, 4096):
         llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, 31", "", has_side_effects=True)
 
@@ -153,22 +168,24 @@ def _spin_masked(load, pending, gap, first=None):
 
 
 @flyc.jit
-def _spin_masked_pipe(issue, merge, pending, gap):
+def _spin_masked_pipe(issue, merge, pending, gap, first=None):
     """``_spin_masked`` with two rounds in flight: round i + 2 goes out (masked by what rounds <= i returned) before
     round i + 1 is read, so a round goes out about every half round trip instead of every round trip and a sleep.
     ``issue(k)``: a round's raw words, loads of the specs not current in state ``k`` (``None``: every spec), nothing
     read; ``merge(k, f)``: state ``k`` with raw round ``f``'s current specs taken in (``k`` None: round ``f`` alone).
-    The last round may still be in flight at exit (its registers are dead; the waitcnt pass orders any reuse).
-    Guarded as ``_spin_masked``'s stopping branch; a fault-injection site, an unguarded wait or a non-stopping guard
-    re-poll every spec through ``_spin`` (as ``_spin_masked`` does)."""
+    ``first``: round 1's raw words, issued already by the caller (e.g. plain loads ahead of a prologue), else
+    ``issue(None)`` here. The last round may still be in flight at exit (its registers are dead; the waitcnt pass
+    orders any reuse). Guarded as ``_spin_masked``'s stopping branch; a fault-injection site, an unguarded wait or a
+    non-stopping guard re-poll every spec through ``_spin`` (as ``_spin_masked`` does)."""
     g = guard.current()
     if const_expr(g is None or not g.stop or g.fault_site == g._sites + 1):
-        return _spin(lambda: merge(None, issue(None)), pending, gap=gap)
+        k0 = None if first is None else merge(None, first)
+        return _spin(lambda: merge(None, issue(None)), pending, gap=gap, first=k0)
     _ipf()
     site = g.next_site()
     scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
     stopped, fail, note_peer = g.stopped, g.fail, g.note_peer
-    k = merge(None, issue(None))
+    k = merge(None, issue(None) if first is None else first)
     # round 2, masked by round 1 (every load out of bounds, no traffic, when round 1 found every spec current), in
     # flight while round 1 is checked
     f = issue(k)
@@ -217,6 +234,27 @@ def preg(base, offset, region):
 def shift(a, delta):
     """``a`` moved by ``delta`` bytes (a traced or Python integer), same region."""
     return Addr(a.region, a.space, a.value + delta)
+
+
+# (MONO-A task graph, Step 0) the host-side observer of every hand-off site a build traces: ``SITE_HOOK[0](op, addrs,
+# what)`` with op "put" / "poll" / "rearm", the regions' Addr objects and the method's name. Called at trace time only and
+# emits no IR, so a build's code is the same with or without it (``gfx1250.taskgraph.SiteRecorder`` checks every site
+# against the task graph's edges). None (default): nothing.
+SITE_HOOK = [None]
+
+
+def _addrs(x):
+    if isinstance(x, Addr):
+        return [x]
+    if isinstance(x, (list, tuple)):
+        return [a for y in x for a in _addrs(y)]
+    return []
+
+
+def _site(op, x, what):
+    h = SITE_HOOK[0]
+    if h is not None:
+        h(op, _addrs(x), what)
 
 
 # the store / load cache policy of a hand-off in each space
@@ -273,6 +311,7 @@ class Mailbox:
         return max(gap, self.peer_gap if specs[0][0].space == Space.PEER else self.dev_gap)
 
     def put(self, a, i, v):
+        _site("put", a, "put")
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
         bo.buffer_store(
             fx.Vector.from_elements([bits, self.tag], fx.Int32),
@@ -284,6 +323,7 @@ class Mailbox:
     def put_live(self, a, i, v, live):
         """``put`` where ``live`` (a traced flag) holds; elsewhere the store's offset is past the buffer
         (``MASK_OOB``, the masked polls' size), which the hardware drops: no traffic, no branch."""
+        _site("put", a, "put_live")
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
         bo.buffer_store(
             fx.Vector.from_elements([bits, self.tag], fx.Int32),
@@ -294,6 +334,7 @@ class Mailbox:
 
     def put_bf(self, a, i, vs):
         """Store elements i .. i + len(vs) as packed bf16 pairs in one store."""
+        _site("put", a, "put_bf")
         words = []
         for j in range_constexpr(len(vs) // 2):
             words += [bf16_pair(vs[2 * j], vs[2 * j + 1]).bitcast(fx.Int32), self.tag]
@@ -306,6 +347,7 @@ class Mailbox:
 
     def put_words(self, a, i, words):
         """Store raw 32-bit words at pairs i..; integer payloads must use this path."""
+        _site("put", a, "put_words")
         vals = []
         for w in words:
             vals += [fx.Int32(w), self.tag]
@@ -316,8 +358,21 @@ class Mailbox:
             cache_modifier=_SCOPE_CM[a.space],
         )
 
+    def put_words_rep(self, a, i, words, nrep, stride):
+        """``put_words`` into nrep copies of the region ``stride`` bytes apart (muse_spark K2_OGR): one buffer
+        resource, copy r at the store's scalar offset r stride (no descriptor a copy)."""
+        _site("put", a, "put_words_rep")
+        vals = []
+        for w in words:
+            vals += [fx.Int32(w), self.tag]
+        v = fx.Vector.from_elements(vals, fx.Int32)
+        rs = rsrc(a.value)
+        for r in range_constexpr(nrep):
+            bo.buffer_store(v, rs, i * 2, cache_modifier=_SCOPE_CM[a.space], soffset_bytes=r * stride)
+
     def poll(self, specs, batch=POLL_MAX):
         """Poll the pairs in ``specs`` (one space) until every tag is current; return the value words."""
+        _site("poll", specs, "poll")
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
@@ -339,6 +394,7 @@ class Mailbox:
         read), the stale pairs then re-polled at the space's scope: exact by the tag (a stale copy fails it).
         ``first``: the first round's words (every spec's 2 n words in order, e.g. copied to LDS by the caller),
         checked by the tag as a plain round's."""
+        _site("poll", specs, "poll_masked")
         assert 0 < len(specs) <= limit, len(specs)
         spaces = {a.space for a, _, _ in specs}
         assert len(spaces) == 1, f"one poll batch spans {spaces}"
@@ -395,10 +451,12 @@ class Mailbox:
             first = load(None, cm0)
         return unpack(_spin_masked(load, pending, self._gap(specs, gap), first=first))
 
-    def poll_masked_pipe(self, specs, gap=1, limit=POLL_MAX):
+    def poll_masked_pipe(self, specs, gap=1, limit=POLL_MAX, first=None):
         """``poll_masked(specs)`` with two rounds in flight (``_spin_masked_pipe``). The state between rounds is the
         specs' value words and a current-spec bit mask (one word), not the tagged pairs: three rounds' registers
-        would not fit beside the rest of a stage."""
+        would not fit beside the rest of a stage. ``first``: round 1's words as ``poll_issue_masked(specs)``
+        returned them (plain or scoped loads, checked by the tag like any round)."""
+        _site("poll", specs, "poll_masked_pipe")
         assert 0 < len(specs) <= min(limit, 31), len(specs)
         spaces = {a.space for a, _, _ in specs}
         assert len(spaces) == 1, f"one poll batch spans {spaces}"
@@ -441,7 +499,7 @@ class Mailbox:
         def pending(k):
             return k[nv] != full
 
-        k = _spin_masked_pipe(issue, merge, pending, self._gap(specs, gap))
+        k = _spin_masked_pipe(issue, merge, pending, self._gap(specs, gap), first=first)
         outs, v = [], 0
         for _, _, n in specs:
             outs.append([k[v + q] for q in range(n)])
@@ -452,6 +510,7 @@ class Mailbox:
         """Issue the first loads of ``poll(specs)`` (at most ``POLL_MAX``) now, ahead of
         loads that would otherwise hold their results back (loads return in issue
         order); ``poll_wait`` checks them."""
+        _site("poll", specs, "poll_issue")
         assert 0 < len(specs) <= POLL_MAX, len(specs)
         return self._batch(specs)[0]()
 
@@ -465,6 +524,7 @@ class Mailbox:
         loads and async copies that would otherwise hold its results back; ``poll_wait_masked`` checks it.
         ``plain``: plain loads (no device-scope serialization on lines many CTAs read; a stale copy fails
         the tag and is re-polled at the space's scope)."""
+        _site("poll", specs, "poll_issue_masked")
         assert 0 < len(specs) <= limit, len(specs)
         spaces = {a.space for a, _, _ in specs}
         assert len(spaces) == 1, f"one poll batch spans {spaces}"
@@ -496,6 +556,7 @@ class Mailbox:
     def put_sent_words(self, a, i, words):
         """Words i .. i + len(words) (1, 2 or 4 Int32 / Float32 words: one store, 16 B at most) of sentinel
         region ``a`` := ``words``, each through ``sent_word``."""
+        _site("put", a, "put_sent_words")
         assert len(words) in (1, 2, 4), len(words)
         ws = [sent_word(w) for w in words]
         bo.buffer_store(
@@ -514,6 +575,7 @@ class Mailbox:
         specs) once none is SENT: a list of n words a spec. Re-polls load only the specs still pending (as
         ``poll_masked``); the guard bounds the wait as ``poll``'s. Each spec is re-armed after unless ``rearm`` is
         off (``rearm_sent_words`` then, before this thread's next release)."""
+        _site("poll", specs, "poll_sent_words")
         assert 0 < len(specs) <= limit, len(specs)
         spaces = {a.space for a, _, _ in specs}
         assert len(spaces) == 1, f"one poll batch spans {spaces}"
@@ -570,6 +632,7 @@ class Mailbox:
 
     def rearm_sent_words(self, specs):
         """SENT back into sentinel specs [(region, word index, n words)] this thread read."""
+        _site("rearm", specs, "rearm_sent_words")
         for a, i, n in specs:
             s = [fx.Int32(SENT) for _ in range(n)]
             bo.buffer_store(
@@ -654,6 +717,7 @@ def sent_word(w):
 
 def put_sent(a, i, word):
     """Word ``i`` of sentinel region ``a`` := ``word`` (from ``sent_word``)."""
+    _site("put", a, "put_sent")
     bo.buffer_store(fx.Int32(word), rsrc(a.value), i, cache_modifier=_SCOPE_CM[a.space])
 
 
@@ -662,6 +726,7 @@ def poll_sent(a, idxs, lives=None, rearm=True):
     re-armed unless ``rearm`` is off (the caller's ``rearm_sent`` then). A dead
     index (``lives``) is neither waited for nor re-armed. A read consumes the
     word: one thread a word."""
+    _site("poll", a, "poll_sent")
     cm = _SCOPE_CM[a.space]
     base = a.value
 
@@ -700,6 +765,7 @@ def poll_sent(a, idxs, lives=None, rearm=True):
 def rearm_sent(a, idxs, lives=None):
     """Words ``idxs`` of this rank's sentinel region ``a`` := SENT (a dead index
     skipped), after this thread read them."""
+    _site("rearm", a, "rearm_sent")
     cm = _SCOPE_CM[a.space]
     for e in range_constexpr(len(idxs)):
         if const_expr(lives is None):
@@ -733,6 +799,7 @@ def sent_item(idx, s):
 def sent_sum(own, col, t, s, width, tp, rearm=True):
     """The ``tp`` ranks' words of (col pair, t) in sentinel region ``own``,
     summed in fp32 in rank order (as ``ops.sum_partials``)."""
+    _site("poll", own, "sent_sum")
     ws = poll_sent(
         own, [sent_ix(src, col, t, s, width) for src in range(tp)], rearm=rearm
     )

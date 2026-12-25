@@ -67,10 +67,13 @@ from sgl_amd_mono.common.ops import (
     popcount,
     rsrc,
     uniform,
+    uniform64,
     wmma_bf16,
     wmma_row_sum,
+    xred,
     xshfl,
 )
+from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     PAIR_BYTES,
@@ -98,18 +101,23 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     TOP_K,
     TP,
 )
+from sgl_amd_mono.muse_spark.gfx1250.die import og_copy
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     ATTN_CM,
     ATTN_SLOTS,
     FANOUT,
     FLAG_STRIDE,
+    K2_OGR,
+    OG_COPY_BYTES,
     OG_HINT,
     OG_ONCE,
+    PF_LINE,
     PUSH_SET,
     acquire_loads,
     async_copy16,
     iprefetch,
     l2_prefetch,
+    l2_prefetch_gvs,
     lds_addr,
     lds_dma_16,
     lds_load16,
@@ -485,25 +493,28 @@ def a_parts(s: int) -> int:
 
 def pool_split(
     j: int, p_tiles: int = P_TILES, tokens: int = MAX_TOKENS, rl: int = 0, skip: frozenset = frozenset(),
-    pf: bool = False,
+    pf: bool = False, heavy: frozenset = frozenset(), hw: int = 0,
 ) -> tuple:
     """K part CTA j's (router jobs, first pooler tile, pooler tiles) of a pooler of
     ``p_tiles`` row tiles: a router job is worth about two row tiles (with ``rl``, one
     a slice), the pooler tiles spread so every CTA of the part works about as many row tiles.
     ``skip`` (K2Build.bfree: the boundary CTAs' j): no router job, no pooler tile. ``pf`` (K2Build.pfirst: the
     router job after the pooler groups): a router job counts as one 2-tile group whatever its slices, so the
-    router CTAs take one group fewer and the pooler's longest job stays at the plain build's."""
+    router CTAs take one group fewer and the pooler's longest job stays at the plain build's. ``heavy`` / ``hw``
+    (K2_BLITE: the boundary CTAs' j): each of those j already carries ``hw`` row tiles' worth of load."""
     js = router_js(tokens, rl)
     assert not skip & set(js), (skip, js)
+    assert not (skip and heavy), (skip, heavy)
     nr = [(1 if i in js else 0) for i in range(NJ)]
+    hv = [(hw if i in heavy else 0) for i in range(NJ)]
     rw = 2 if (rl and pf) else (EXPERTS // (rl * R32_Q) if rl else 2)  # row tiles a router job is worth
     if not skip:
-        total = p_tiles + rw * sum(nr)
+        total = p_tiles + sum(rw * nr[k] + hv[k] for k in range(NJ))
         cnt = [0] * NJ
         left = p_tiles
         for i in range(NJ):
-            share = -(-(total - sum(rw * nr[k] + cnt[k] for k in range(i))) // (NJ - i))
-            cnt[i] = max(0, min(left, share - rw * nr[i]))
+            share = -(-(total - sum(rw * nr[k] + hv[k] + cnt[k] for k in range(i))) // (NJ - i))
+            cnt[i] = max(0, min(left, share - rw * nr[i] - hv[i]))
             left -= cnt[i]
         cnt[NJ - 1] += left
     else:
@@ -533,6 +544,35 @@ def pool_skip(c) -> frozenset:
     return bnd_js(c["S"]) if c.get("bfree", False) else frozenset()
 
 
+# SGLANG_AMD_MONO_MUSE_K2_BLITE (TP8X R1; default 0; read at import, not in a key: a cache dir an arm): in
+# ``pool_split`` the boundary CTAs' j (``bnd_js``) carry this many row tiles' worth of extra load, so their pooler jobs
+# shrink and the other CTAs' jobs grow. A boundary CTA polls the o exchange first and issues its pooler copies only
+# after its part (poll first), so its whole job streams after the round, while the other CTAs' jobs stream during it
+# (their ring tiles; with K2_PFT also their later tiles into GL2). The CTA that computes a row tile moves; each
+# tile's sums and its ``pool`` words do not, so this is bitwise. Not with bfree (those j have no job) or the fold.
+K2_BLITE = int(os.environ.get("SGLANG_AMD_MONO_MUSE_K2_BLITE", "0"))
+assert 0 <= K2_BLITE <= 16, K2_BLITE
+# SGLANG_AMD_MONO_MUSE_K2_PFT (TP8X R1; default 0; read at import): a CTA that is not a boundary CTA prefetches its
+# pooler job's tiles past the ring (``pass_descs`` RING ..) into GL2 right before the norm sums' wait (after the
+# ring's copies and the router weights' loads). That wait is a poll, and prefetches hold back a CU's later polls by
+# about bytes / ~100 GB/s. These CTAs' wait spans the o exchange (>= 3.4 us at TEP8), so the tail streams under it,
+# and after the wait the ring's refills read GL2. Only issue times move, so this is bitwise.
+K2_PFT = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_PFT", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_SS1W (MONO-A M-dev D3; default 0; read at import, not in a key: a cache dir an arm): the
+# boundary parts' sums of squares are polled by one wave a CTA, not by every thread: in ``stage_a_part_res`` (S >= 4)
+# wave 0 polls the token's A_PARTS sums and puts rstd in ``misc`` (the S == 1 slot) for the CTA; in ``wait_x``
+# (NP == 2 WAVE) each lane of wave 0 polls two (token, part)s. The same words, sums and order: bitwise. Today every
+# thread of the 8 CTAs of a token polls the same 128 B line at device scope (64 x 16 waves on 8 lines).
+SS1W = os.environ.get("SGLANG_AMD_MONO_MUSE_SS1W", "0") == "1"
+
+
+def pool_heavy(c) -> tuple:
+    """(K2_BLITE) ``pool_split``'s (heavy, hw): the boundary CTAs' j and K2_BLITE, or none."""
+    if not K2_BLITE or c.get("bfree", False) or c.get("fold", False) or a_split(c["S"]):
+        return frozenset(), 0
+    return bnd_js(c["S"]), K2_BLITE
+
+
 def k2_scratch_layout() -> dict:
     """K2's scratch regions, name -> (byte offset, bytes), sized for MAX_TOKENS: the
     boundary parts' norm sums (the flags of their x halves), the router parts'
@@ -543,7 +583,7 @@ def k2_scratch_layout() -> dict:
     its stream columns are out, and the merged launch's hand-off flags."""
     return pair_layout(
         [
-            ("k2_og", MAX_TOKENS * Q_K // 2),
+            ("k2_og", MAX_TOKENS * Q_K // 2 * K2_OGR),  # (device.K2_OGR: nrep copies)
             ("k2_xflag", MAX_TOKENS),
             ("k2_ss", 4 * MAX_TOKENS * A_PARTS_MAX),
             (
@@ -771,7 +811,7 @@ def top8_sorted(keys):
             ]  # (the lower lane's, the upper lane's)
             lo, hi = [p[0] for p in pairs], [p[1] for p in pairs]
         else:
-            lo, hi = top, [xshfl(v, off) for v in top]
+            lo, hi = top, [_xshfl_rt(v, off) for v in top]
         top = _sort8_bitonic([fx.max(lo[i], hi[7 - i]) for i in range(8)])
     return top
 
@@ -779,6 +819,36 @@ def top8_sorted(keys):
 # SGLANG_AMD_MONO_TOP8X (default 1; 0: ``top8_sorted``): the picks by ``top8_extract`` (about half the
 # instructions, on the one wave the routing waits for; the same keys in the same order).
 TOP8X = os.environ.get("SGLANG_AMD_MONO_TOP8X", "1") == "1"
+# SGLANG_AMD_MONO_MUSE_K2_RT (opt-in bits, default 0 = today's IR; read at import, not in a key: a cache dir an arm): the
+# route task's critical path, bitwise (same keys, same picks, same order). Bit 1: the route wave prefetches RT_IPF_KB
+# of code into the I$ before its logits poll (only the S route CTAs run this code, so it is cold on their CUs; the
+# common path also jumps over route_tie_ids). Bit 2: the wave max / shuffles of the top 8 take xor 4 / 8 as one DPP16
+# row_xmask move (every lane valid) instead of two row shifts. Bit 4: each pick lane's id by a 3-level select tree.
+K2_RT = int(os.environ.get("SGLANG_AMD_MONO_MUSE_K2_RT", "0"))
+assert 0 <= K2_RT < 8, K2_RT
+RT_IPF_KB = 12  # the route math, the tie path and the scores / flag tail (~1.1 K instructions at TP 8, ~7 KB)
+
+
+_RT_DPP = {1: 0xB1, 2: 0x4E, 4: 0x164, 8: 0x168}  # quad_perm [1,0,3,2] / [2,3,0,1], row_xmask 4 / 8: lane l ^ off
+
+
+def _xshfl_rt(v, off):
+    """``xshfl`` with (K2_RT bit 2) xor 1 / 2 / 4 / 8 as one DPP16 move, every row and bank enabled and bound_ctrl set
+    (each lane reads a lane of its own row, so no lane is out of bounds and the values are xshfl's): the DPP combine
+    can then fold the move into its consumer (a v_max_i32_dpp), with no copy of the old operand."""
+    if not (K2_RT & 2) or off not in _RT_DPP:
+        return xshfl(v, off)
+    is_f = isinstance(v, fx.Float32)
+    x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
+    y = fx.Int32(update_dpp_i32(x, x, _RT_DPP[off], 0xF, 0xF, True))
+    return y.bitcast(fx.Float32) if is_f else y
+
+
+def _wave_max_rt(v):
+    """``butterfly(v, WAVE_OFFSETS, fx.max)`` with ``_xshfl_rt``'s shuffles (an integer max: any order, same value)."""
+    for off in WAVE_OFFSETS:
+        v = xred(v, off, fx.max) if off >= 16 else fx.max(v, _xshfl_rt(v, off))
+    return v
 
 
 def top8_extract(keys):
@@ -791,7 +861,7 @@ def top8_extract(keys):
     s = _sort8_bitonic(lo4 + hi4[::-1])
     top = []
     for p in range(8):
-        m = butterfly(s[0], WAVE_OFFSETS, fx.max)
+        m = _wave_max_rt(s[0]) if K2_RT & 2 else butterfly(s[0], WAVE_OFFSETS, fx.max)
         top.append(m)
         hit = s[0] == m
         s = [hit.select(s[i + 1], s[i]) for i in range(7 - p)]
@@ -1040,8 +1110,47 @@ def o_descs(c):
     return tasks, descs
 
 
+# SGLANG_AMD_MONO_K2_OGJ (K2Build.og_tag, the ``xs`` path; default 0): the og pairs' join, bits: 1 no hint flags
+# first (the pairs polled from the start, exact by the tag: ``device.OG_HINT`` 0's path, its barrier after the polls
+# included); 2 the pairs' first round with plain loads (no device-scope serialization of the o CTAs' reads of the
+# same lines; the stale pairs re-polled at device scope); 4 (with 1) that first round issued before the ring's first
+# copies (``stage_o_all``: a CTA's loads return behind its own earlier copies). Not the fold forms' (OGREG's
+# fragments, FOLD_PSE's per-CTA hint / plain): their own joins, OGJ inert there. Read at import and not in a build
+# key: an A/B takes a cache directory an arm. (JOIN B1 8b85d42, ported onto T4max b9600ba: r16o)
+OGJ = int(os.environ.get("SGLANG_AMD_MONO_K2_OGJ", "0"))
+assert OGJ in range(8) and (not OGJ & 4 or OGJ & 1), OGJ
+
+
+def og_base(c):
+    """This block's copy of ``k2_og``: its XCD group's (``device.K2_OGR``, ``die.og_copy``), else the one."""
+    if K2_OGR > 1:
+        return shift(c["og"], fx.Int64(og_copy(K2_OGR)) * OG_COPY_BYTES)
+    return c["og"]
+
+
+def og_specs(c):
+    """(K2Build.og_tag) this thread's og pair specs (``k2_og``: og dword d's pair at pair d; 16 B a lane a token,
+    WPT waves a token, TPC tokens a round) and each spec pair's ``xs`` word offset."""
+    S, lane, wave = c["S"], c["lane"], c["wave"]
+    WPT = Q_K * 2 // (WAVE * 16)
+    TPC = WAVES // WPT
+    og = og_base(c)
+    specs, dsts = [], []
+    for i in range_constexpr(cdiv(S, TPC)):
+        tok = fx.min(TPC * i + wave // WPT, S - 1)
+        d = tok * (Q_K // 2) + ((wave % WPT) * WAVE + lane) * 4
+        specs += [(og, d, 2), (og, d + 2, 2)]
+        dsts.append(tok * og_pitch(c) + ((wave % WPT) * WAVE + lane) * 4)
+    return specs, dsts
+
+
+def og_issue(c, specs):
+    """(OGJ 2 / 4) the og pairs' first round, issued now (plain loads with OGJ 2), at the og poll's gap."""
+    return c["poll_og_issue"](specs, plain=bool(OGJ & 2), limit=len(specs))
+
+
 @flyc.jit
-def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False):
+def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False, og_first=None):
     """Every token's normed gated o into LDS, computed here from o and the gate (16
     heads of 64: per-head RMSNorm without weight x sigmoid(gate), one bf16 rounding;
     thread tid holds head (tid % 256) / 16, dims 4 (tid % 16) .. of token 2 round +
@@ -1050,8 +1159,9 @@ def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False):
     whether this CTA waits for the hint flags before its tagged pairs (FOLD_PSE_NOHINT: not the stream-term CTAs,
     whose late polls of the few flag lines serialize behind each other: fxr5tr 5.6 us p50 vs 0.5 for the pairs).
     ``plain`` (FOLD_PSE_PLAIN, with ``hint``): the hint 0 CTAs take their first round of the pairs from a cache,
-    re-polling only the stale pairs at device scope (``poll_masked`` first_cm). Returns None, or (OGREG, a fold
-    build) the o tasks' B operands (``og_frags``), with nothing in ``xs``."""
+    re-polling only the stale pairs at device scope (``poll_masked`` first_cm). ``og_first`` (OGJ 4): the og pairs'
+    first round, issued already. Returns None, or (OGREG, a fold build) the o tasks' B operands (``og_frags``), with
+    nothing in ``xs``."""
     S, tid, xs = c["S"], c["tid"], c["xs"]
     a = c["args"]
     # (OGREG: the og rows of a merged launch, or K2Build.og_in; a K2 launch of its own stages them in ``xs``)
@@ -1064,7 +1174,10 @@ def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False):
         WPT = Q_K * 2 // (WAVE * 16)
         TPC = WAVES // WPT
         RT = (QL * GQA + 15) // 16
-        if const_expr(o_flag is not None and (OG_HINT or not c["og_tag"])):
+        # (OGJ: the ``xs`` path without FOLD_PSE's per-CTA hint only)
+        ogj = OGJ if const_expr(c["og_tag"] and not ogreg and hint is None) else 0
+        hint_on = OG_HINT and not ogj & 1
+        if const_expr(o_flag is not None and (hint_on or not c["og_tag"])):
             # (with og_tag the flags are a hint only: ``device.OG_HINT`` 0 skips them)
             if const_expr(hint is None or not c["og_tag"]):
                 poll_flags(c, [(o_flag, 0, (S // QL) * LOCAL_KV_HEADS * RT * c["msplit"], FLAG_STRIDE)])
@@ -1098,18 +1211,18 @@ def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False):
             # (K2Build.og_tag) the flags were a hint (no release before them): the og words from the merge's
             # tagged pairs (``k2_og``: og dword d's pair at pair d), the same 16 B a lane a token as the copies
             # below, re-polling only the pairs still stale, into ``xs`` where the copies would land
-            specs, dsts = [], []
-            for i in range_constexpr(cdiv(S, TPC)):
-                tok = fx.min(TPC * i + wave // WPT, S - 1)
-                d = tok * (Q_K // 2) + ((wave % WPT) * WAVE + lane) * 4
-                specs += [(c["og"], d, 2), (c["og"], d + 2, 2)]
-                dsts.append(tok * og_pitch(c) + ((wave % WPT) * WAVE + lane) * 4)
+            specs, dsts = og_specs(c)
             poll = c.get("poll_og", c["poll_masked"])  # (device.OG_GAP)
 
             def take(first_cm):
-                got = poll(specs, limit=len(specs), first_cm=first_cm)
+                if const_expr(ogj & 6):
+                    # (OGJ 2 / 4) the first round split from its wait: plain loads (2), issued before the ring (4)
+                    first = og_first if const_expr(og_first is not None) else og_issue(c, specs)
+                    got = c["poll_og_wait"](specs, first, limit=len(specs))
+                else:
+                    got = poll(specs, limit=len(specs), first_cm=first_cm)
                 stamp(c, 41)  # (trace) the og pairs read (thread 0's)
-                if const_expr(o_flag is not None and (not OG_HINT or hint is not None)):
+                if const_expr(o_flag is not None and (not hint_on or hint is not None)):
                     # the hint wait's barrier also kept this CTA's earlier stage off ``xs``: one here, after the polls
                     lds_barrier()
                 for i in range_constexpr(len(dsts)):
@@ -1356,8 +1469,14 @@ def stage_o_all(c, o_flag=None, QL=8):
     rows staged meanwhile, then the tasks in rounds of ``o_chunk``."""
     S = c["S"]
     tasks, descs = o_descs(c)
-    ring_start(c, descs)
-    stage_og_rows(c, o_flag, QL)
+    if const_expr(OGJ & 4 and OG_ONCE and o_flag is not None and c["og_tag"] and not (OGREG and c["fold"])):
+        # (OGJ 4) the og pairs' first round ahead of the ring's copies
+        og_first = og_issue(c, og_specs(c)[0])
+        ring_start(c, descs)
+        stage_og_rows(c, o_flag, QL, None, False, og_first)
+    else:
+        ring_start(c, descs)
+        stage_og_rows(c, o_flag, QL)
     stamp(c, 1)  # the og rows staged (the attention's o of every head arrived)
     ch = o_chunk(S)
     for k0 in range_constexpr(0, O_PER_CTA, ch):
@@ -1672,6 +1791,22 @@ def stage_a_part_res(c, t, part, v):
         rstd = fx.ptr_load(c["misc"] + (SCAL0 + 2 * t))
         if const_expr(A_PARTS > 1):
             stamp(c, 9)  # the parts' norm sums arrived
+    elif const_expr(A_PARTS > 1 and SS1W):
+        # (SS1W) wave 0 polls the parts' sums and puts this token's rstd in ``misc`` (the S == 1 slot: wait_x, where
+        # it runs on this CTA, stores the same bits there); the other waves read it after the barrier
+        if tid < WAVE:
+            got = poll(
+                [(ss_mb, (t * A_PARTS_MAX + q) * 4, 2) for q in range(A_PARTS)],
+                batch=A_PARTS,
+            )
+            tot = fx.Float32(0.0)
+            for q in range_constexpr(A_PARTS):
+                tot = tot + got[q][0].bitcast(fx.Float32)
+            if tid == 0:
+                fx.ptr_store(hw_rsq(tot / float(HIDDEN) + POST_EPS), c["misc"] + (SCAL0 + 2 * t))
+        lds_barrier()
+        stamp(c, 9)  # the parts' norm sums arrived
+        rstd = fx.ptr_load(c["misc"] + (SCAL0 + 2 * t))
     elif const_expr(A_PARTS > 1):
         got = poll(
             [(ss_mb, (t * A_PARTS_MAX + q) * 4, 2) for q in range(A_PARTS)],
@@ -1796,11 +1931,26 @@ def wait_x(c):
         lds_barrier()
         acquire_loads()
         return
-    if tid < 2 * NP:
-        tq = tid // 2
-        got = poll([(ss_mb, ((tq // A_PARTS) * A_PARTS_MAX + tq % A_PARTS) * 4 + 2 * (tid % 2), 2)])  # fmt: skip
-        fx.ptr_store(got[0][0].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid))
-        fx.ptr_store(got[0][1].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid + 1))
+    if const_expr(SS1W and NP == 2 * WAVE):
+        # (SS1W) wave 0 alone: lane l polls (token, part)s l and l + WAVE, both halves (the same words and slots)
+        if tid < WAVE:
+            specs = []
+            for h in range_constexpr(2):
+                b_idx = (((tid + h * WAVE) // A_PARTS) * A_PARTS_MAX + (tid + h * WAVE) % A_PARTS) * 4
+                specs += [(ss_mb, b_idx, 2), (ss_mb, b_idx + 2, 2)]
+            got = poll(specs, batch=4)
+            for h in range_constexpr(2):
+                b = misc + (SUMS0 + 4 * (tid + h * WAVE))
+                fx.ptr_store(got[2 * h][0].bitcast(fx.Float32), b)
+                fx.ptr_store(got[2 * h][1].bitcast(fx.Float32), b + 1)
+                fx.ptr_store(got[2 * h + 1][0].bitcast(fx.Float32), b + 2)
+                fx.ptr_store(got[2 * h + 1][1].bitcast(fx.Float32), b + 3)
+    else:
+        if tid < 2 * NP:
+            tq = tid // 2
+            got = poll([(ss_mb, ((tq // A_PARTS) * A_PARTS_MAX + tq % A_PARTS) * 4 + 2 * (tid % 2), 2)])  # fmt: skip
+            fx.ptr_store(got[0][0].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid))
+            fx.ptr_store(got[0][1].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid + 1))
     lds_barrier()
     acquire_loads()
     if tid < S:
@@ -1832,7 +1982,8 @@ def pool_tiles(c) -> int:
 
 def pool_max(c) -> int:
     """The most pooler tiles a CTA's job holds (``pool_split``), rounded to groups of G."""
-    n = max(pool_split(j, pool_tiles(c), c["S"], c["rl"], pool_skip(c), c["pfirst"])[2] for j in range(NJ))
+    hv = pool_heavy(c)
+    n = max(pool_split(j, pool_tiles(c), c["S"], c["rl"], pool_skip(c), c["pfirst"], *hv)[2] for j in range(NJ))
     return cdiv(n, G) * G
 
 
@@ -1843,8 +1994,9 @@ def pool_job(c):
     part = bid % P_PARTS
     j = bid // P_PARTS
     p0, cnt = fx.Int32(0), fx.Int32(0)
+    hv = pool_heavy(c)
     for jj in range(NJ):
-        _, s0, n0 = pool_split(jj, pool_tiles(c), c["S"], c["rl"], pool_skip(c), c["pfirst"])
+        _, s0, n0 = pool_split(jj, pool_tiles(c), c["S"], c["rl"], pool_skip(c), c["pfirst"], *hv)
         p0 = (j == jj).select(fx.Int32(s0), p0)
         cnt = (j == jj).select(fx.Int32(n0), cnt)
     return part, j, p0, cnt
@@ -2496,11 +2648,12 @@ def og_frag_specs(c):
     """(OGREG) this lane's og tagged-pair specs [token tile][piece][step], four a fragment (two pairs, 16 B, a spec)
     in its dword order: the 8 og dwords ``fold_xbs`` reads from ``xs`` (og dword d is pair d of ``k2_og``)."""
     specs = []
+    og = og_base(c)  # (device.K2_OGR)
     for t in range(token_tiles(c["S"])):
         for kh in range(O_KH):
             for s in range(O_STEPS):
                 d = frag_tok(c, t) * (Q_K // 2) + frag_k(c, kh, s) // 2
-                specs += [(c["og"], d + 2 * q, 2) for q in range(4)]
+                specs += [(og, d + 2 * q, 2) for q in range(4)]
     return specs
 
 
@@ -2574,7 +2727,8 @@ def ra_ogs(c):
     cache), or without og_tag from ``o`` at device scope."""
     S, tid = c["S"], c["tid"]
     if const_expr(c["og_tag"]):
-        specs = [(c["og"], t * (Q_K // 2) + 2 * tid, 2) for t in range(S)]
+        og = og_base(c)  # (device.K2_OGR)
+        specs = [(og, t * (Q_K // 2) + 2 * tid, 2) for t in range(S)]
         ws = c.get("poll_og", c["poll_masked"])(specs, limit=len(specs), first_cm=0)
     else:
         ws = []
@@ -3027,6 +3181,8 @@ def stage_route(c, t, route_flag=None):
                     lg += [fx.Float32(pv[e]) for e in range(4)]
         else:
             bias = ld_f32(a["bias"], e0, 8)
+            if const_expr(K2_RT & 1):
+                iprefetch(RT_IPF_KB)  # (K2_RT bit 1) the route code after the wait, warm when the logits land
             got = poll(
                 [(logits, (p * MAX_TOKENS + t) * EXPERTS + e0 + 2 * q, 2) for p in range(R_PARTS) for q in range(4)],
                 batch=4 * R_PARTS,  # one round trip for the parts' logits
@@ -3050,9 +3206,16 @@ def stage_route(c, t, route_flag=None):
             bits.append(route_bits(sc + bias[h]))
             keys.append(route_key(bits[h], e0 + h))
         top = route_top8(keys)
-        pid = fx.Int32(0)
-        for p in range_constexpr(TOP_K):
-            pid = (lane == p).select(255 - (top[p] & 255), pid)
+        if const_expr(K2_RT & 4):
+            # (K2_RT bit 4) lane p < TOP_K takes pick p by its lane bits (lanes past TOP_K store nothing)
+            ids8 = [255 - (top[p] & 255) for p in range(TOP_K)]
+            b0, b1, b2 = (lane & 1) != 0, (lane & 2) != 0, (lane & 4) != 0
+            q = [b0.select(ids8[2 * j + 1], ids8[2 * j]) for j in range(4)]
+            pid = b2.select(b1.select(q[3], q[2]), b1.select(q[1], q[0]))
+        else:
+            pid = fx.Int32(0)
+            for p in range_constexpr(TOP_K):
+                pid = (lane == p).select(255 - (top[p] & 255), pid)
         # the picks through LDS (``misc``, free on a route CTA by now): an expert past the 8th whose key is in the
         # 8th's tie group (the same top 24 score bits) may beat a pick of that group on the low 8 bits. Then, and
         # only then, the group's places are taken again on every bit (``route_tie_ids``): fp32's own order.
@@ -3310,6 +3473,29 @@ def stage_xn(c, t, xin_flag=None):
 
 
 # ---------------------------------------------------------------- the CTAs' roles
+@flyc.jit
+def pool_tail_pf(c, job, descs):
+    """(K2_PFT) A CTA that is not a boundary CTA prefetches its pooler tiles RING .. cnt - 1 into GL2, two tiles an
+    instruction: the CTA's first half of threads tile i, the second half tile i + 1; thread t of a half the PF_LINE
+    of row t % 16 in the tile's 128 B slice t / 16 (a tile: 16 rows of WAVES slices). A half's tile address is
+    wave-uniform, so these are the served SGPR-base prefetches (``l2_prefetch_gvs``: the lane offset computed once,
+    no per-lane 64-bit address). A half past the job prefetches nothing."""
+    S, bid, tid = c["S"], c["bid"], c["tid"]
+    AP, NB = ap0(S), a_parts(S) * S
+    cnt = job[3]
+    rn = c.get("ring_n", RING)
+    H = THREADS // 2
+    assert SLICE_BYTES == PF_LINE and H == 16 * WAVES, (SLICE_BYTES, PF_LINE, H)
+    lo = (bid < AP) | (bid >= AP + NB)
+    hh = uniform(tid // H)  # this wave's half: 0 or 1 (wave-uniform)
+    t = tid % H
+    loff = (t % 16) * (HIDDEN * 2) + (t // 16) * SLICE_BYTES
+    for i in range_constexpr(rn, len(descs), 2):
+        d1 = descs[min(i + 1, len(descs) - 1)][0]
+        if lo & (hh + i < cnt):
+            l2_prefetch_gvs(uniform64((hh == 0).select(fx.Int64(descs[i][0]), fx.Int64(d1))), loff)
+
+
 def run_passes(c):
     """The CTA's router / pooler job (``run_k2``): its weights issued before the norm sums' wait, which streams
     them, the wait, then the passes."""
@@ -3318,6 +3504,8 @@ def run_passes(c):
         # K2Build.rw_early: the router weights' register loads stream during the wait; the x stage's loads,
         # which return in order behind them, no longer queue behind them
         ws_early = router_ws(c, first[0])
+    if const_expr(K2_PFT and not c.get("fold", False) and not _pool_fast2(c)):
+        pool_tail_pf(c, first[0], first[1])
     wait_x(c)
     stamp(c, 4)  # every token's x arrived
     if const_expr(c["rw_early"]):
@@ -3657,7 +3845,13 @@ def run_k2(c, route_flag=None, xin_flag=None, o_flag=None, QL=8):
     AP = ap0(S)
     OC = o_ctas(S)
     R0 = route0(S)
-    stamp(c, 0)
+    # (B1: LayerBuild.cut) "pre": the o stages only (og join, o GEMV, push), the launch's last stage; "post": the rest
+    # (from the o all-reduce's receive on), the next launch's first. "all": both in order
+    part = c.get("k2_part", "all")
+    assert part in ("all", "pre", "post"), part
+    assert part == "all" or not (c["fold"] or O_TILE), "B1's K2 split: the unfolded boundary, stage_o_all"
+    if const_expr(part != "post"):
+        stamp(c, 0)
     if const_expr(c["fold"]):
         # (O_SENT with the fold: FOLD_FRONT only. The front parts are the o words' only readers (``o_poll``: re-armed
         # as read); their release before the xcf flag orders the re-arm ahead of everything a peer's next push to
@@ -3666,15 +3860,18 @@ def run_k2(c, route_flag=None, xin_flag=None, o_flag=None, QL=8):
         assert not O_SENT or FOLD_FRONT, "O_SENT with the fold: FOLD_FRONT only (the unfolded boundary's tagged polls)"
         run_k2_fold(c, route_flag, xin_flag, o_flag, QL)
         return
-    if const_expr(O_TILE):
-        assert not a_split(S)
-        stage_o_tile(c, o_flag, QL)
-    elif const_expr(a_split(S)):
-        if bid < OC:
+    if const_expr(part != "post"):
+        if const_expr(O_TILE):
+            assert not a_split(S)
+            stage_o_tile(c, o_flag, QL)
+        elif const_expr(a_split(S)):
+            if bid < OC:
+                stage_o_all(c, o_flag, QL)
+        else:
             stage_o_all(c, o_flag, QL)
-    else:
-        stage_o_all(c, o_flag, QL)
-    stamp(c, 2)  # the o tasks done
+        stamp(c, 2)  # the o tasks done
+    if const_expr(part == "pre"):
+        return
     boundary = (bid >= AP) & (bid < AP + A_PARTS * S)
     NC = 2 * (A_PAIRS_MAX // A_PARTS)
     split = bsplit(c)  # (FANOUT "split") the boundary on waves WAVES / 2 .., two threads' columns a thread

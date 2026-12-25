@@ -18,7 +18,7 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS, TP
-from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, FEW_GAP, OG_GAP, PEER_GAP, role_bid, step_tag
+from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, FEW_GAP, OG_GAP, PEER_GAP, PIPE2, role_bid, step_tag
 from sgl_amd_mono.muse_spark.gfx1250.stages import post_attn
 from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import (
     k2_scratch_layout,
@@ -166,7 +166,13 @@ def k2_context(
         "poll_few": mb.poll if FEW_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=FEW_GAP).poll,
         "poll_masked": mb.poll_masked,
         # (device.OG_GAP) the og tagged pairs' poll (post_attn.stage_og_rows)
-        "poll_og": mb.poll_masked if OG_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=OG_GAP).poll_masked,
+        # (PIPE2 bit 1) two rounds in flight; every round at the space's scope (the pipe's fallback re-issues round 1)
+        "poll_og": (lambda specs, limit, first_cm=None, _p=(mb if OG_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=OG_GAP)).poll_masked_pipe: _p(specs, limit=limit))  # fmt: skip
+        if PIPE2 & 1
+        else (mb.poll_masked if OG_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=OG_GAP).poll_masked),
+        # (post_attn.OGJ 2 / 4) the og poll split: its first round issued, then its wait (device.OG_GAP)
+        "poll_og_issue": (mb if OG_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=OG_GAP)).poll_issue_masked,
+        "poll_og_wait": (mb if OG_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=OG_GAP)).poll_wait_masked,
         # (post_attn.O_SELF) the own rank's o rows from L2: device scope, re-polled at the peer polls' gap
         "mb_self": Mailbox(tag, peer_gap=PEER_GAP, dev_gap=PEER_GAP),
         # (post_attn.O_TILE) the head-pair partials' poll: one reader a line, re-polled at gap 2
