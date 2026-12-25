@@ -104,11 +104,13 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
 from sgl_amd_mono.muse_spark.gfx1250.die import og_copy
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     ATTN_CM,
+    CRFIX_OGR,
     ATTN_SLOTS,
     FANOUT,
     FLAG_STRIDE,
     K2_OGR,
     OG_COPY_BYTES,
+    OG_GAP,
     OG_HINT,
     OG_ONCE,
     PF_LINE,
@@ -267,6 +269,7 @@ def idx_copy(c, d: int):
 # 64 KB at S = 16); the ring keeps the LDS form's tile count. Same words, same WMMAs, same sums: bitwise.
 OGREG = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_OGREG", "0") == "1"
 assert not OGREG or OG_ONCE, "OGREG: OG_ONCE builds"
+assert not CRFIX_OGR or OG_ONCE, "CRFIX_OGR: OG_ONCE builds"
 # SGLANG_AMD_MONO_MUSE_K2_REDW=1 (opt-in, default 0; read at import; B1w-p's reduction in a consumed W_o slot): the
 # o tasks' and the fold tiles' reduction sets wave-major in ``red``, [wave][set][lane][ACC] (wave w's set j at
 # (w RED_SETS + j) WAVE ACC floats), not [set][wave][lane][ACC]: each wave's accumulators in a place of its own, read
@@ -1118,6 +1121,7 @@ def o_descs(c):
 # fragments, FOLD_PSE's per-CTA hint / plain): their own joins, OGJ inert there. Read at import and not in a build
 # key: an A/B takes a cache directory an arm. (JOIN B1 8b85d42, ported onto T4max b9600ba: r16o)
 OGJ = int(os.environ.get("SGLANG_AMD_MONO_K2_OGJ", "0"))
+assert not (CRFIX_OGR and OGJ & 4), "CRFIX_OGR: not with OGJ 4 (its first round goes into the xs path)"
 assert OGJ in range(8) and (not OGJ & 4 or OGJ & 1), OGJ
 
 
@@ -1149,8 +1153,14 @@ def og_issue(c, specs):
     return c["poll_og_issue"](specs, plain=bool(OGJ & 2), limit=len(specs))
 
 
+def _poll_og_sent(c, specs):
+    """(ATTNX_OGS) the og sentinel words of ``specs`` once none is SENT (device scope every round, ``device.OG_GAP``,
+    no re-arm: the region has 256 readers a word). Plain Python, outside the traced body."""
+    return c["put"].__self__.poll_sent_words(specs, rearm=False, gap=OG_GAP, limit=len(specs))
+
+
 @flyc.jit
-def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False, og_first=None):
+def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False, og_first=None, ogr=False):
     """Every token's normed gated o into LDS, computed here from o and the gate (16
     heads of 64: per-head RMSNorm without weight x sigmoid(gate), one bf16 rounding;
     thread tid holds head (tid % 256) / 16, dims 4 (tid % 16) .. of token 2 round +
@@ -1165,7 +1175,11 @@ def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False, og_first=None):
     S, tid, xs = c["S"], c["tid"], c["xs"]
     a = c["args"]
     # (OGREG: the og rows of a merged launch, or K2Build.og_in; a K2 launch of its own stages them in ``xs``)
-    ogreg = OGREG and c["fold"] and OG_ONCE and (o_flag is not None or c.get("og_in", False))
+    ogreg = (
+        ((OGREG and c["fold"]) or (ogr and not c["fold"] and c["og_tag"]))
+        and OG_ONCE
+        and (o_flag is not None or c.get("og_in", False))
+    )  # (ogr: device.CRFIX_OGR, ``stage_o_all``'s call only)
     if const_expr(OG_ONCE and (o_flag is not None or c.get("og_in", False))):
         # the attention's merge wrote the og rows where o goes (``attention.merge_l2``): a token's row is Q_K
         # bf16 (2 KB at TP8, 4 KB at TP4), WPT waves' lanes of 16 B; WAVES / WPT tokens a copy. (K2Build.og_in, a
@@ -1177,7 +1191,10 @@ def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False, og_first=None):
         # (OGJ: the ``xs`` path without FOLD_PSE's per-CTA hint only)
         ogj = OGJ if const_expr(c["og_tag"] and not ogreg and hint is None) else 0
         hint_on = OG_HINT and not ogj & 1
-        if const_expr(o_flag is not None and (hint_on or not c["og_tag"])):
+        ogs = c.get("ogs")  # (ATTNX_OGS) the rte attention's og words in a sentinel region: no hint flags
+        # (ATTNX_OGS) the og_tag paths: the xs staging, or (CRFIX_OGR) each lane's fragments straight into VGPRs
+        assert ogs is None or (c["og_tag"] and not c["fold"] and hint is None and not ogj), "ATTNX_OGS: the og_tag paths"
+        if const_expr(o_flag is not None and (hint_on or not c["og_tag"]) and ogs is None):
             # (with og_tag the flags are a hint only: ``device.OG_HINT`` 0 skips them)
             if const_expr(hint is None or not c["og_tag"]):
                 poll_flags(c, [(o_flag, 0, (S // QL) * LOCAL_KV_HEADS * RT * c["msplit"], FLAG_STRIDE)])
@@ -1185,6 +1202,13 @@ def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False, og_first=None):
                 if hint != 0:
                     poll_flags(c, [(o_flag, 0, (S // QL) * LOCAL_KV_HEADS * RT * c["msplit"], FLAG_STRIDE)])
             stamp(c, 40)  # (trace) the og hint flags seen
+        if const_expr(ogreg and c["og_tag"] and ogs is not None):
+            # (CRFIX_OGR with ATTNX_OGS) each lane polls its own fragments' og words in this layer's parity of the
+            # sentinel region (two 16 B a fragment, device scope every round, no re-arm), the same 8 dwords in the same
+            # order as og_frag_specs' pairs; no ``xs``, so no barrier
+            got = _poll_og_sent(c, og_frag_specs_s(c, ogs))
+            stamp(c, 41)  # (trace) the og words read (thread 0's)
+            return og_frags(c, [w for g in got for w in g])
         if const_expr(ogreg and c["og_tag"]):
             # (OGREG) each lane polls its own fragments' pairs; no ``xs``, so no barrier
             specs = og_frag_specs(c)
@@ -1207,6 +1231,19 @@ def stage_og_rows(c, o_flag=None, QL=8, hint=None, plain=False, og_first=None):
         if const_expr(ogreg):
             # (OGREG, no og_tag) the fragments from ``o`` at device scope, as the copies below read it
             return og_frags_ld(c)
+        if const_expr(c["og_tag"] and ogs is not None):
+            # (ATTNX_OGS) the og words from this layer's parity of the sentinel region (the rte joiners' plain bf16x2
+            # words, never SENT), the same 16 B a lane a token as og_specs' pairs: half the polled bytes, device scope
+            # every round, no re-arm here (many readers a word: the K1 of layer + 2 re-arms this parity, layout.ATTNX_OGS)
+            specs_o, dsts = og_specs(c)
+            specs = [(ogs[0], ogs[1] + d, 4) for _, d, _ in specs_o[0::2]]
+            got = _poll_og_sent(c, specs)
+            stamp(c, 41)  # (trace) the og words read (thread 0's)
+            lds_barrier()  # (no hint wait: this CTA's earlier stage is off ``xs`` from here)
+            for i in range_constexpr(len(dsts)):
+                fx.ptr_store(fx.Vector.from_elements([w.bitcast(fx.Float32) for w in got[i]], fx.Float32), xs + dsts[i])  # fmt: skip
+            lds_barrier()
+            return
         if const_expr(c["og_tag"]):
             # (K2Build.og_tag) the flags were a hint (no release before them): the og words from the merge's
             # tagged pairs (``k2_og``: og dword d's pair at pair d), the same 16 B a lane a token as the copies
@@ -1474,13 +1511,20 @@ def stage_o_all(c, o_flag=None, QL=8):
         og_first = og_issue(c, og_specs(c)[0])
         ring_start(c, descs)
         stage_og_rows(c, o_flag, QL, None, False, og_first)
+    elif const_expr(CRFIX_OGR and not c["fold"] and c["og_tag"] and OG_ONCE and o_flag is not None):
+        # (device.CRFIX_OGR) the o tasks' B operands from the og pairs straight into VGPRs, nothing in ``xs``
+        ring_start(c, descs)
+        xbs = stage_og_rows(c, o_flag, QL, ogr=True)
     else:
         ring_start(c, descs)
         stage_og_rows(c, o_flag, QL)
     stamp(c, 1)  # the og rows staged (the attention's o of every head arrived)
     ch = o_chunk(S)
     for k0 in range_constexpr(0, O_PER_CTA, ch):
-        stage_o(c, tasks, descs, k0, min(ch, O_PER_CTA - k0), k0 // ch)
+        if const_expr(CRFIX_OGR and not c["fold"] and c["og_tag"] and OG_ONCE and o_flag is not None):
+            stage_o(c, tasks, descs, k0, min(ch, O_PER_CTA - k0), k0 // ch, xbs=xbs)
+        else:
+            stage_o(c, tasks, descs, k0, min(ch, O_PER_CTA - k0), k0 // ch)
         if const_expr(k0 // ch < 2):
             stamp(c, 16 + k0 // ch)  # o round k0 / ch done
 
@@ -2654,6 +2698,19 @@ def og_frag_specs(c):
             for s in range(O_STEPS):
                 d = frag_tok(c, t) * (Q_K // 2) + frag_k(c, kh, s) // 2
                 specs += [(og, d + 2 * q, 2) for q in range(4)]
+    return specs
+
+
+def og_frag_specs_s(c, ogs):
+    """(OGREG with ATTNX_OGS) ``og_frag_specs``' fragments in the og sentinel region ``ogs`` = (region, this layer's
+    parity base): og dword d is word d there, so a fragment's 8 dwords are two 4-word specs, in the same order."""
+    reg, base = ogs
+    specs = []
+    for t in range(token_tiles(c["S"])):
+        for kh in range(O_KH):
+            for s in range(O_STEPS):
+                d = frag_tok(c, t) * (Q_K // 2) + frag_k(c, kh, s) // 2
+                specs += [(reg, base + d + 4 * q, 4) for q in range(2)]
     return specs
 
 

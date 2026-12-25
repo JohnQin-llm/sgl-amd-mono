@@ -14,6 +14,15 @@ row reads zeros).
 A step then runs one launch, ``build_k1t``: each token's table rows through ``pre_attn.stage_head``'s RoPE and
 stores (the same arithmetic on the same values) and its embedding row as the fp32 stream. Every output is bitwise
 the two launches'.
+
+With SGLANG_AMD_MONO_MUSE_NEXTL_FD (``K1TBuild.nextl``) the launch is also what the standalone K1 of layer 0 is
+under F-d: the layer's merged launch may start before it ends and waits for ``k1_done``. Its head / gate task CTAs
+store at device scope, write the stream rows themselves (no stream CTAs), then release and flag ``k1_done`` (index =
+task = bid, the step tag of the layer) as ``pre_attn.run_k1`` does. With SGLANG_AMD_MONO_MUSE_NEXTL_XS
+(``K1TBuild.xsn``) they first re-arm the sentinel x copy layer 0's merged launch's K1 polls (``layer.k1_xs_rearm``).
+With SGLANG_AMD_MONO_MUSE_ATTNX_OGS (``K1TBuild.axo``) each task CTA runs ``pre_attn.run_k1``'s task_pre hook before
+its task: the og sentinel parity of the layer (``layer.k1_ogs_task_rearm``), as a standalone K1 does. Any of these
+knobs adds the K1 scratch, the epoch and the layer to the launch's arguments.
 """
 
 import flydsl.compiler as flyc
@@ -26,8 +35,9 @@ from flydsl.expr.typing import Int32, Int64, T
 from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.epoch import kernel_symbol
 from sgl_amd_mono.common.mx import clamp_fp8
-from sgl_amd_mono.common.ops import bf16_round, bf_hi, bf_lo, fp8_pack4, rsrc, uniform, uniform64
+from sgl_amd_mono.common.ops import CM_DEV, bf16_round, bf_hi, bf_lo, fp8_pack4, rsrc, uniform, uniform64
 from sgl_amd_mono.common.plan import THREADS, kernel_sources, key_tuple
+from sgl_amd_mono.common.sync import Mailbox, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     HEAD_DIM,
@@ -39,15 +49,29 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     Q_K,
     TP,
 )
-from sgl_amd_mono.muse_spark.gfx1250.device import gstore_raw
+from sgl_amd_mono.muse_spark.gfx1250.device import (
+    DEV_GAP,
+    FLAG_STRIDE,
+    PEER_GAP,
+    gstore_dev,
+    gstore_raw,
+    release_stores,
+    step_tag,
+)
+from sgl_amd_mono.muse_spark.gfx1250.layer import NEXTL, k1_ogs_task_rearm, k1_xs_rearm
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
+    ATTNX_OGS,
     ELEMS,
     GATE_TASKS,
     HEAD_TASKS,
+    K1_XSN,
+    OGS_WORDS,
     TOKEN_LANES,
     TOKENS_PER_PASS,
+    k1_scratch_layout,
     token_passes,
 )
+from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import lds_barrier
 from sgl_amd_mono.muse_spark.gfx1250.stages.pre_attn import KV5_HEAD_BYTES, KV5_PAGE
 
 BRIDGE = compat.install()
@@ -67,6 +91,15 @@ class K1TBuild(msgspec.Struct, frozen=True):
     swa_rows: int = 0  # the sliding layers' SWA pool rows when head-major (0: NHD)
     kv5d: bool = False  # bf16 KV in SGLang's vectorized_5d layout, 64-key pages (else fp8 NHD)
     tp: int = TP
+    nextl: bool = bool(NEXTL)  # (NEXTL F-d) device-scope outputs, the stream on the task CTAs, k1_done flags
+    xsn: bool = K1_XSN  # (NEXTL BND-XS) the step-start re-arm of the sentinel x copy (layer.k1_xs_rearm)
+    axo: bool = ATTNX_OGS  # (ATTNX_OGS) the first layer's og sentinel parity re-armed (layer.k1_ogs_task_rearm)
+
+
+def k1t_takes_k1_state() -> bool:
+    """Whether this process's table-front launch takes the K1 scratch, the epoch and the layer (NEXTL_FD / NEXTL_XS /
+    ATTNX_OGS)."""
+    return bool(NEXTL) or K1_XSN or ATTNX_OGS
 
 
 def table_rows(vocab: int) -> int:
@@ -110,6 +143,9 @@ def _head_task(c, h):
     width = is_q.select(fx.Int32(Q_K), fx.Int32(KV_K))
     col = is_q.select(h * HEAD_DIM, kv_head * HEAD_DIM) + d0
     KV_ROWS, SWA_ROWS, KV5 = c["kv_rows"], c["swa_rows"], c["kv5d"]
+    DEV = c.get("dev", False)  # (NEXTL F-d) device-scope stores, as stage_head's dev_store
+    cmk = {"cache_modifier": CM_DEV} if DEV else {}
+    gstore = gstore_dev if DEV else gstore_raw
     for p in range_constexpr(token_passes(S)):
         tk = tid // TOKEN_LANES + p * TOKENS_PER_PASS
         if tk < S:
@@ -164,7 +200,7 @@ def _head_task(c, h):
             out = [roped.select(bf16_round(rot[j]), n[j]) for j in range(ELEMS)]
             vec = fx.Vector.from_elements(out, fx.Float32).to(fx.BFloat16)
             if is_q:
-                bo.buffer_store(vec, rsrc(a["q_out"]), tk * Q_K + h * HEAD_DIM + d0)
+                bo.buffer_store(vec, rsrc(a["q_out"]), tk * Q_K + h * HEAD_DIM + d0, **cmk)
             else:
                 if is_k:
                     bo.buffer_store(vec, rsrc(a["k_out"]), tk * KV_K + kv_head * HEAD_DIM + d0)
@@ -175,14 +211,14 @@ def _head_task(c, h):
                         kp = slot & (KV5_PAGE - 1)
                         hb = fx.Int64(((slot >> 6) * LOCAL_KV_HEADS + kv_head)) * KV5_HEAD_BYTES
                         if is_k:
-                            gstore_raw(
+                            gstore(
                                 fx.Int64(a["k_cache"]) + hb + fx.Int64(((d0 // 8) * KV5_PAGE + kp) * 16 + (d0 % 8) * 2),
                                 vec,
                                 8,
                             )
                         else:
                             for j in range_constexpr(ELEMS):
-                                gstore_raw(
+                                gstore(
                                     fx.Int64(a["v_cache"]) + hb + fx.Int64(((kp // 8) * HEAD_DIM + d0 + j) * 16 + (kp % 8) * 2),
                                     vec[j],
                                     2,
@@ -199,9 +235,9 @@ def _head_task(c, h):
                     if const_expr(KV_ROWS > 0 or SWA_ROWS > 0):
                         idx = (use_swa != 0).select(idx_swa, idx_full)
                     if is_k:
-                        bo.buffer_store(packed, rsrc(a["k_cache"]), idx)
+                        bo.buffer_store(packed, rsrc(a["k_cache"]), idx, **cmk)
                     else:
-                        bo.buffer_store(packed, rsrc(a["v_cache"]), idx)
+                        bo.buffer_store(packed, rsrc(a["v_cache"]), idx, **cmk)
 
 
 @flyc.jit
@@ -211,6 +247,7 @@ def _gate_task(c, g):
     a = c["args"]
     d0 = (lane % 16) * ELEMS
     r_t = rsrc(a["tg"])
+    cmk = {"cache_modifier": CM_DEV} if c.get("dev", False) else {}  # (NEXTL F-d)
     for p in range_constexpr(token_passes(S)):
         tk = tid // TOKEN_LANES + p * TOKENS_PER_PASS
         if tk < S:
@@ -218,7 +255,7 @@ def _gate_task(c, g):
             wv = fx.Vector(
                 bo.buffer_load(r_t, (row * Q_K + g * HEAD_DIM + d0) // 2, vec_width=2, dtype=T.i32)
             )
-            bo.buffer_store(wv, rsrc(a["g_out"]), (tk * Q_K + g * HEAD_DIM + d0) // 2)
+            bo.buffer_store(wv, rsrc(a["g_out"]), (tk * Q_K + g * HEAD_DIM + d0) // 2, **cmk)
 
 
 @flyc.jit
@@ -232,6 +269,7 @@ def _stream_task(c, tk):
     idu = uniform(ok.select(row, fx.Int32(0)))
     r_e = rsrc(uniform64(fx.Int64(a["embed"]) + fx.Int64(idu) * (HIDDEN * 2)))
     r_s = rsrc(a["stream"])
+    cmk = {"cache_modifier": CM_DEV} if c.get("dev", False) else {}  # (NEXTL F-d: the merged launch reads it at CM_DEV)
     e0 = tid * STREAM_EPT
     for q in range_constexpr(STREAM_EPT // 8):
         w = fx.Vector(bo.buffer_load(r_e, (e0 + 8 * q) // 2, vec_width=4, dtype=T.i32))
@@ -242,26 +280,43 @@ def _stream_task(c, tk):
             vals.append((okw != 0).select(bf_hi(wj), fx.Float32(0.0)))
         for hlf in range_constexpr(2):
             v4 = fx.Vector.from_elements(vals[4 * hlf : 4 * hlf + 4], fx.Float32)
-            bo.buffer_store(v4, r_s, tk * HIDDEN + e0 + 8 * q + 4 * hlf)
+            bo.buffer_store(v4, r_s, tk * HIDDEN + e0 + 8 * q + 4 * hlf, **cmk)
 
 
 @flyc.jit
 def _run_k1t(c, bid):
     """This CTA's task: head tasks 0 .. HEAD_TASKS - 1 (``pre_attn.HT0`` 0), then the gate tasks, then a CTA a
-    token's stream row."""
+    token's stream row. (NEXTL F-d, ``c["dev"]``) no stream CTAs: task CTA b also writes the stream rows of tokens
+    b, b + NTASK, ..., then releases its stores and flags k1_done[b], so every output is behind the 36 flags."""
+    pre = c.get("task_pre")  # (ATTNX_OGS) pre_attn.run_k1's task_pre hook: task index = bid here, before the task
     if bid < HEAD_TASKS:
+        if const_expr(pre is not None):
+            pre(bid)
         _head_task(c, bid)
     if (bid >= HEAD_TASKS) & (bid < HEAD_TASKS + GATE_TASKS):
+        if const_expr(pre is not None):
+            pre(bid)
         _gate_task(c, bid - HEAD_TASKS)
-    if bid >= HEAD_TASKS + GATE_TASKS:
-        _stream_task(c, bid - (HEAD_TASKS + GATE_TASKS))
+    if const_expr(c.get("dev", False)):
+        for k in range_constexpr(-(-c["S"] // (HEAD_TASKS + GATE_TASKS))):
+            if bid + k * (HEAD_TASKS + GATE_TASKS) < c["S"]:
+                _stream_task(c, bid + k * (HEAD_TASKS + GATE_TASKS))
+        release_stores()
+        lds_barrier()
+        if c["tid"] == 0:
+            c["put"](c["done"], bid * FLAG_STRIDE, fx.Int32(1))
+    else:
+        if bid >= HEAD_TASKS + GATE_TASKS:
+            _stream_task(c, bid - (HEAD_TASKS + GATE_TASKS))
 
 
 def build_k1t(key: K1TBuild):
     """``@flyc.jit`` launcher of the table front for a step of ``key.tokens`` rows: CTAs 0 .. HEAD_TASKS - 1 the
-    head tasks, then GATE_TASKS gate tasks, then a CTA a token's stream row."""
+    head tasks, then GATE_TASKS gate tasks, then a CTA a token's stream row (``key.nextl``: no stream CTAs). With
+    ``key.nextl`` or ``key.xsn`` the launch takes three more arguments: the K1 scratch, the epoch and the layer."""
     tokens = key.tokens
     assert 1 <= tokens <= MAX_TOKENS and key.tp == TP, key
+    assert key.nextl == bool(NEXTL) and key.xsn == K1_XSN and key.axo == ATTNX_OGS, (key, NEXTL, K1_XSN, ATTNX_OGS)
     name = kernel_symbol(
         "muse_spark_k1t",
         **({"tp": key.tp} if key.tp != 8 else {}),
@@ -269,9 +324,84 @@ def build_k1t(key: K1TBuild):
         **({"hm": key.kv_rows} if key.kv_rows else {}),
         **({"hs": key.swa_rows} if key.swa_rows else {}),
         **({"kv": 5} if key.kv5d else {}),
+        **({"nx": 1} if key.nextl else {}),
+        **({"xs": 1} if key.xsn else {}),
+        **({"axo": 1} if key.axo else {}),
     )
     keyed = key_tuple(key, SOURCES)
-    grid = HEAD_TASKS + GATE_TASKS + tokens
+    ntask = HEAD_TASKS + GATE_TASKS
+    grid = ntask if key.nextl else ntask + tokens
+    k1s = key.nextl or key.xsn or key.axo  # (NEXTL / ATTNX_OGS) the K1 state arguments
+    layout = k1_scratch_layout()
+
+    def body(args, scratch=None, epoch=None, layer=None):
+        tid = fx.thread_idx.x
+        bid = fx.block_idx.x
+        c = {
+            "S": tokens,
+            "tid": tid,
+            "lane": tid % WAVE,
+            "args": args,
+            "kv_rows": key.kv_rows,
+            "swa_rows": key.swa_rows,
+            "kv5d": key.kv5d,
+        }
+        if k1s:
+            # (NEXTL) layer ``layer``'s step tag, as its merged launch's; the task CTAs' k1_done flags (F-d) and the
+            # x re-arm (XS), both before any head / gate store is released
+            mb = Mailbox(step_tag(epoch, layer), peer_gap=PEER_GAP, dev_gap=DEV_GAP)
+            c["bid"] = fx.Int32(bid)
+            c["put"] = mb.put
+            c["done"] = sreg(scratch, layout["k1_done"][0], "k1_done")
+            c["dev"] = key.nextl
+            if const_expr(key.xsn):
+                k1_xs_rearm(c, scratch, layout, layer, tokens)
+            if const_expr(key.axo):
+                # (ATTNX_OGS) as build_k1: layer ``layer``'s og sentinel parity, re-armed by the task CTAs before their
+                # tasks (and, under F-d, before their release and k1_done)
+                ogs_k = sreg(scratch, layout["k1_ogs_s"][0], "k1_ogs_s")
+                c["task_pre"] = lambda j: k1_ogs_task_rearm(c, ogs_k, (layer & 1) * OGS_WORDS, j, tokens)
+        _run_k1t(c, fx.Int32(bid))
+
+    def args_of(ids, tq, tk, tv, tg, embed, stream_out, cos_sin, positions, slots, swa_map, k_cache, v_cache, q_out,
+                k_out, v_out, g_out, vocab, use_rope, use_swa, slot64, swa64, ids64):  # fmt: skip
+        return {
+            "ids": ids, "tq": tq, "tk": tk, "tv": tv, "tg": tg, "embed": embed, "stream": stream_out,
+            "cos_sin": cos_sin, "positions": positions, "slots": slots, "swa_map": swa_map,
+            "k_cache": k_cache, "v_cache": v_cache, "q_out": q_out, "k_out": k_out, "v_out": v_out,
+            "g_out": g_out, "vocab": vocab, "use_rope": use_rope, "use_swa": use_swa, "slot64": slot64,
+            "swa64": swa64, "ids64": ids64,
+        }  # fmt: skip
+
+    if k1s:
+
+        @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+        def k1t(
+            ids: Int64, tq: Int64, tk: Int64, tv: Int64, tg: Int64, embed: Int64, stream_out: Int64, cos_sin: Int64,
+            positions: Int64, slots: Int64, swa_map: Int64, k_cache: Int64, v_cache: Int64, q_out: Int64,
+            k_out: Int64, v_out: Int64, g_out: Int64, vocab: Int32, use_rope: Int32, use_swa: Int32, slot64: Int32,
+            swa64: Int32, ids64: Int32, scratch: Int64, epoch: Int64, layer: Int32,
+        ):  # fmt: skip
+            body(
+                args_of(ids, tq, tk, tv, tg, embed, stream_out, cos_sin, positions, slots, swa_map, k_cache, v_cache,
+                        q_out, k_out, v_out, g_out, vocab, use_rope, use_swa, slot64, swa64, ids64),
+                scratch, epoch, layer,
+            )  # fmt: skip
+
+        @flyc.jit
+        def launch(
+            ids: Int64, tq: Int64, tk: Int64, tv: Int64, tg: Int64, embed: Int64, stream_out: Int64, cos_sin: Int64,
+            positions: Int64, slots: Int64, swa_map: Int64, k_cache: Int64, v_cache: Int64, q_out: Int64,
+            k_out: Int64, v_out: Int64, g_out: Int64, vocab: Int32, use_rope: Int32, use_swa: Int32, slot64: Int32,
+            swa64: Int32, ids64: Int32, scratch: Int64, epoch: Int64, layer: Int32, stream: fx.Stream = _STREAM,
+        ):  # fmt: skip
+            _ = keyed
+            k1t(
+                ids, tq, tk, tv, tg, embed, stream_out, cos_sin, positions, slots, swa_map, k_cache, v_cache,
+                q_out, k_out, v_out, g_out, vocab, use_rope, use_swa, slot64, swa64, ids64, scratch, epoch, layer,
+            ).launch(grid=(grid,), block=(THREADS,), stream=stream)  # fmt: skip
+
+        return launch
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k1t(
@@ -299,25 +429,10 @@ def build_k1t(key: K1TBuild):
         swa64: Int32,
         ids64: Int32,
     ):
-        tid = fx.thread_idx.x
-        bid = fx.block_idx.x
-        args = {
-            "ids": ids, "tq": tq, "tk": tk, "tv": tv, "tg": tg, "embed": embed, "stream": stream_out,
-            "cos_sin": cos_sin, "positions": positions, "slots": slots, "swa_map": swa_map,
-            "k_cache": k_cache, "v_cache": v_cache, "q_out": q_out, "k_out": k_out, "v_out": v_out,
-            "g_out": g_out, "vocab": vocab, "use_rope": use_rope, "use_swa": use_swa, "slot64": slot64,
-            "swa64": swa64, "ids64": ids64,
-        }  # fmt: skip
-        c = {
-            "S": tokens,
-            "tid": tid,
-            "lane": tid % WAVE,
-            "args": args,
-            "kv_rows": key.kv_rows,
-            "swa_rows": key.swa_rows,
-            "kv5d": key.kv5d,
-        }
-        _run_k1t(c, fx.Int32(bid))
+        body(
+            args_of(ids, tq, tk, tv, tg, embed, stream_out, cos_sin, positions, slots, swa_map, k_cache, v_cache,
+                    q_out, k_out, v_out, g_out, vocab, use_rope, use_swa, slot64, swa64, ids64)
+        )  # fmt: skip
 
     @flyc.jit
     def launch(

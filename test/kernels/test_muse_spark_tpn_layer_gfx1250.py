@@ -64,6 +64,12 @@ LAYER0 = 3  # the chain's first layer index (mailbox tags: step * LAYER_SLOTS + 
 # sliding layers' own build), as the runner builds them
 KIND = os.environ.get("MUSE_KIND", "full")
 assert KIND in ("full", "sliding"), KIND
+# MUSE_L0T=1 (the layer form): the step's first K1 is the table-front launch (k1_table.build_k1t, the runner's
+# SGLANG_AMD_MONO_L0_TABLE) instead of the standalone K1. Each pass builds the tables of a vocabulary of S ids (token t
+# = id t) the runner's way (the standalone K1 on x0 with use_rope 0 and no cache slot, in its own scratch and epoch;
+# the embedding rows = res0 as bf16), then runs the table front on them. Its stream rows (res0 rounded to bf16) replace
+# res0: L0T digests compare with L0T digests only. For F-d / BND-XS with the table front (k1_done, the x re-arm).
+L0T = os.environ.get("MUSE_L0T", "0") == "1"
 WINDOW_ = 2047 if KIND == "sliding" else 0
 ROPE, USE_SWA = (1, 1) if KIND == "sliding" else (0, 0)
 # MUSE_KINDS (the loop form's bench): the chain's layers of both kinds, as the model interleaves them: "model" = model
@@ -366,6 +372,23 @@ class Chain:
         self.attn_in = torch.full((MAX_TOKENS, HIDDEN), nan, device=dev, dtype=bf)
         self.res = torch.zeros(S, HIDDEN, device=dev)
         self.scratch_k1 = torch.zeros(scratch_bytes(k1_scratch_layout()), dtype=torch.uint8, device=dev)
+        from sgl_amd_mono.common.sync import arm_sent_regions
+
+        arm_sent_regions(self.scratch_k1, k1_scratch_layout())  # (NEXTL_XS: the sentinel x words; else no region)
+        if L0T:
+            # (MUSE_L0T) the table build's own K1 state and outputs, the tables (V = S ids + the zero rows), the ids
+            self.l0t_scratch = torch.zeros(scratch_bytes(k1_scratch_layout()), dtype=torch.uint8, device=dev)
+            arm_sent_regions(self.l0t_scratch, k1_scratch_layout())
+            self.l0t_epoch = _epoch(dev, float(os.environ.get("MUSE_DEADLINE_S", "5")))
+            self.l0t_noslot = torch.full((S,), -1, dtype=torch.int64, device=dev)
+            self.l0t_q, self.l0t_k = torch.zeros_like(self.q), torch.zeros_like(self.k)
+            self.l0t_v, self.l0t_g = torch.zeros_like(self.v), torch.zeros_like(self.g)
+            self.l0t_tq = torch.zeros(S + 8, Q_K, device=dev, dtype=bf)
+            self.l0t_tk = torch.zeros(S + 8, KV_K, device=dev, dtype=bf)
+            self.l0t_tv = torch.zeros(S + 8, KV_K, device=dev, dtype=bf)
+            self.l0t_tg = torch.zeros(S + 8, Q_K, device=dev, dtype=bf)
+            self.l0t_embed = torch.zeros(S + 8, HIDDEN, device=dev, dtype=bf)
+            self.l0t_ids = torch.arange(S, dtype=torch.int32, device=dev)
         self.scratch_a = torch.zeros(scratch_bytes(kattn_scratch_layout(S, ql)), dtype=torch.uint8, device=dev)
         self.scratch_k2 = torch.zeros(scratch_bytes(k2_scratch_layout()), dtype=torch.uint8, device=dev)
         self.scratch_k3 = torch.zeros(scratch_bytes(k3_scratch_layout()), dtype=torch.uint8, device=dev)
@@ -446,6 +469,7 @@ def _kernels(S, ql, pshard, form="layer"):
             )
             for c in ("head", "mid", "tail")
         } if B1 else {}),
+        **({"k1t": _k1t_build(S)} if L0T else {}),
     }
 
 
@@ -478,6 +502,44 @@ def _load_buddy(C):
         tab[row : row + 4] = torch.tensor([x.data_ptr() for x in w], dtype=torch.int64)
     C.scratch_k3[off : off + tab.numel() * 8].copy_(tab.view(torch.uint8).to(C.dev))
     torch.cuda.synchronize()
+
+
+def _k1t_build(S):
+    from sgl_amd_mono.muse_spark.gfx1250.k1_table import K1TBuild, build_k1t
+
+    assert not B1, "MUSE_L0T: the merged layer form"
+    return build_k1t(K1TBuild(tokens=S))  # (NHD pools: not with MUSE_HM)
+
+
+def _l0t(K, C, epoch, stream):
+    """(MUSE_L0T) The tables of this pass's x0 / res0 (the runner's table build: the standalone K1 with use_rope 0 and
+    no cache slot, its own scratch and epoch), then the table front of layer 0 (the step's first K1)."""
+    from sgl_amd_mono.muse_spark.gfx1250.k1_table import k1t_takes_k1_state
+
+    S, Lw = C.S, C.layers[0]
+    K["k1"](
+        C.x0.data_ptr(), Lw.w_qkvg.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.l0t_noslot.data_ptr(),
+        C.swa_map.data_ptr(), Lw.k_cache.data_ptr(), Lw.v_cache.data_ptr(), C.l0t_q.data_ptr(), C.l0t_k.data_ptr(),
+        C.l0t_v.data_ptr(), C.l0t_g.data_ptr(), C.l0t_scratch.data_ptr(), C.l0t_epoch.data_ptr(), LAYER0, 0, 0, 1, 1,
+        stream=stream,
+    )  # fmt: skip
+    # the table build's own step: a new tag every pass, as the runner's build_l0_table bumps its epoch after each K1
+    # (with one tag, a pass's head tasks can take the previous pass's split-K partials: graph replays on new inputs)
+    C.l0t_epoch[0] += 1
+    C.l0t_tq[:S].copy_(C.l0t_q[:S])
+    C.l0t_tk[:S].copy_(C.l0t_k[:S])
+    C.l0t_tv[:S].copy_(C.l0t_v[:S])
+    C.l0t_tg[:S].copy_(C.l0t_g[:S])
+    C.l0t_embed[:S].copy_(C.res0.to(C.l0t_embed.dtype))
+    K["k1t"](
+        C.l0t_ids.data_ptr(), C.l0t_tq.data_ptr(), C.l0t_tk.data_ptr(), C.l0t_tv.data_ptr(), C.l0t_tg.data_ptr(),
+        C.l0t_embed.data_ptr(), C.res.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
+        C.swa_map.data_ptr(), Lw.k_cache.data_ptr(), Lw.v_cache.data_ptr(), C.q.data_ptr(), C.k.data_ptr(),
+        C.v.data_ptr(), C.g.data_ptr(), S, *lrope(0), 1, 1, 0,
+        *((C.scratch_k1.data_ptr(), epoch.data_ptr(), LAYER0) if k1t_takes_k1_state() else ()),
+        stream=stream,
+    )  # fmt: skip
+
 
 def _k1(K, C, x, Lw, epoch, layer, stream):
     K["k1"](
@@ -677,7 +739,10 @@ def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
         else:
             if form in ("loopref", "split") and PLAN_IN:  # the loop's reference (split: the split builds): the
                 _plan(K, C, stream)  # plan, then a merged launch a layer
-            _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+            if L0T and form == "layer":
+                _l0t(K, C, epoch, stream)  # (MUSE_L0T) the table front as layer 0's K1
+            else:
+                _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
             for li in range(LAYERS):
                 if merged:
                     _merged(K, C, li, epoch, stream, pshard, split=form == "split")
@@ -719,6 +784,69 @@ def _new_inputs(C, seed):
     for Lw in C.layers:
         Lw.o_in.copy_(torch.randn(Lw.o_in.shape, device=C.dev, generator=g).to(Lw.o_in.dtype))
         Lw.g_in.copy_(torch.randn(Lw.g_in.shape, device=C.dev, generator=g).to(Lw.g_in.dtype))
+
+
+JUDGE_SEEDS = [int(s) for s in os.environ.get("MUSE_JUDGE_SEEDS", "1,2,3,4").split(",") if s]
+
+
+def _judge(K, C, epoch, stream, pshard):
+    """(``judge``: an arm not bit for bit the reference chain) each seed: new inputs and new KV caches (K at scale 2
+    for odd seeds, 4 for even: a flatter and a sharper softmax), one merged chain, and every layer's og rows (``C.o``
+    after its launch) against the fp64 reference of the q / g rows its attention read (``C.q`` / ``C.g`` before its
+    launch) and its caches (``muse_fp64_judge``). Run the reference arm and the candidate the same way: the candidate
+    passes when its error is no larger. ``in_digest``: layer 0's q / g and caches, the same in both arms.
+    Routing (main 00:5xZ): each layer's picks (``C.ids`` after its launch) against the routing K2's math gives for the
+    correctly rounded fp64 og (``route_ref`` on the stream the layer read): mismatched picks, the flips' reference margins
+    (near-tie: below ``TIE_TOL``), and (diagnostic) the picks against the same math on the arm's own og."""
+    import torch.distributed as dist
+
+    from muse_fp64_judge import TIE_TOL, og_err, og_err_sum, og_ref64, og_vr_emul, route_cmp, route_ref
+
+    S, cells, per = C.S, [], []
+    vcells, v1cells = [], []  # (ATTNX) VR's served form emulated (two roundings) and VR's geometry with md3's one
+    dig = hashlib.sha256()
+    for si, seed in enumerate(JUDGE_SEEDS):
+        _new_inputs(C, seed)
+        for li, Lw in enumerate(C.layers):
+            gk = torch.Generator(device=C.dev).manual_seed(seed * 7919 + 31 * li + C.rank)
+            ks = 2.0 if seed % 2 else 4.0
+            Lw.k_cache.copy_((torch.randn(Lw.k_cache.shape, device=C.dev, generator=gk) * ks).to(Lw.k_cache.dtype))
+            Lw.v_cache.copy_(torch.randn(Lw.v_cache.shape, device=C.dev, generator=gk).to(Lw.v_cache.dtype))
+        torch.cuda.synchronize()
+        dist.barrier()
+        C.res.copy_(C.res0)
+        _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+        snaps, ogs, idss = [], [], []
+        for li in range(LAYERS):
+            snaps.append((C.q[:S].clone(), C.g[:S].clone(), C.res.clone()))
+            _merged(K, C, li, epoch, stream, pshard)
+            ogs.append(C.o[:S].clone())
+            idss.append(C.ids[:S].clone())
+        epoch[0] += 1
+        torch.cuda.synchronize()
+        q0, g0, _ = snaps[0]
+        for t in (q0, g0, C.layers[0].k_cache, C.layers[0].v_cache):
+            dig.update(t.contiguous().view(torch.uint8).cpu().numpy().tobytes())
+        for li in range(LAYERS):
+            Lw = C.layers[li]
+            q, g, res = snaps[li]
+            ref = og_ref64(q, g, Lw.k_cache, Lw.v_cache, C.table, C.lens, C.ql, lwin(li))
+            e = og_err(ogs[li], ref)
+            if lwin(li):  # (ATTNX) the VR-form envelope on the same inputs: sliding layers
+                vcells.append(og_err(og_vr_emul(q, g, Lw.k_cache, Lw.v_cache, C.table, C.lens, C.ql, lwin(li)), ref))
+                v1cells.append(og_err(og_vr_emul(q, g, Lw.k_cache, Lw.v_cache, C.table, C.lens, C.ql, lwin(li), False), ref))
+            w = {"w_o": Lw.w_o, "alpha": Lw.alpha, "beta": Lw.beta, "pre_w": Lw.pre_w, "router": Lw.router, "bias": Lw.bias}
+            rid, rb = route_ref(ref.to(torch.bfloat16), res, w)
+            nm, mg = route_cmp(idss[li], rid, rb)
+            sid, sb = route_ref(ogs[li], res, w)
+            ns, _ = route_cmp(idss[li], sid, sb)
+            e.update(route_mism=nm, route_margin_max=max(mg) if mg else None, route_flips_tie=sum(m < TIE_TOL for m in mg),
+                     route_mism_selfref=ns)  # fmt: skip
+            cells.append(e)
+            per.append({"seed": seed, "layer": li, **e})
+    return {"errs": _errs(epoch), "routing_equal": True, "checks": {}, "same_on_ranks": {}, "finite": all(
+        c["finite"] for c in cells), "judge": og_err_sum(cells), "judge_cells": per, "in_digest": dig.hexdigest()[:16],
+        **({"judge_vr": og_err_sum(vcells), "judge_vr1": og_err_sum(v1cells)} if vcells else {})}  # fmt: skip
 
 
 def _leaf_check(C, rank):
@@ -1275,6 +1403,8 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
                 res["errs"] = _errs(epoch)
                 res["routing_equal"] = res["routing_equal"] and bool((c["ids"] == b["ids"]).all())
                 res["checks"].update({f"b1_{n}": _diff(b[n], c[n], 0.0) for n in b if n != "ids"})
+        elif which == "judge":
+            res.update(_judge(K, C, epoch, stream, pshard))
         elif which == "bench":
             res.update(_bench(K, C, epoch, form, pshard))
             try:
@@ -1496,8 +1626,17 @@ def report(res):
         cells = " ".join(
             f"{n}:{'ok' if ok else 'BAD'}({ex:.0%},{err:.2g})" for n, (err, ex, ok) in d.get("checks", {}).items()
         )
-        extra = {k: v for k, v in d.items() if k not in ("checks", "rank", "error", "trace")}
+        extra = {k: v for k, v in d.items() if k not in ("checks", "rank", "error", "trace", "judge_cells", "judge_vr", "judge_vr1")}
         print(f"rank {d['rank']}: {extra} | {cells}")
+        if "judge" in d:  # one line a rank for the arms' comparison, then every (seed, layer) cell
+            import json
+
+            print(f"JUDGE rank {d['rank']} {d['in_digest']} {json.dumps(d['judge'])}")
+            for k in ("judge_vr", "judge_vr1"):
+                if k in d:
+                    print(f"{k.upper()} rank {d['rank']} {d['in_digest']} {json.dumps(d[k])}")
+            for c in d["judge_cells"]:
+                print(f"   JCELL {json.dumps(c)}")
         for name, st in d.get("trace", {}).items():
             print(f"   {name}: " + " ".join(f"s{i}={p}/{m}({n})" for i, (p, m, n) in st.items()))
 

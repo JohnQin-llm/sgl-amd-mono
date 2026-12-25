@@ -61,6 +61,8 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     HEAD_DIM,
     HIDDEN,
     K_OFF,
+    PAGE,
+    WINDOW,
     KV_K,
     LOCAL_KV_HEADS,
     LOCAL_Q_HEADS,
@@ -82,6 +84,8 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     gstore_raw,
     hw_rotation,
     l2_prefetch_gvs,
+    l2_prefetch_plain_gvs,
+    KVT0,
     lds_addr,
     lds_load16,
     poll_flags,
@@ -89,8 +93,10 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     stamp,
     wait_lds_dma,
 )
+QD_ROT = int(ROT) if ROT in tuple("01234567") else 0  # (QDIE) the role rotation the attention's DM placement uses
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
     ACC,
+    ATTN_CHUNK,
     ELEMS,
     G_ROWS,
     G_TILES,
@@ -102,6 +108,8 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     K1_XDAF,
     K1_XMB_PAIRS,
     K1_XREP,
+    K1_XSN,
+    K1_XSN_WORDS,
     K_PART,
     K_PARTS,
     K_PER_WAVE,
@@ -225,11 +233,42 @@ def ld32(r, word, cm=0):
     )
 
 
+def x_poll_sent(c, kpart, toks):
+    """(NEXTL_XS) ``x_poll``'s words from the sentinel region ``k1_xsn_s``: this CTA's die's copy of parity
+    ``layer & 1`` (K1's layer: the x's), two 4-word specs (16 B loads) a (token, step) instead of four 2-pair ones;
+    every round at device scope (a plain round could read a line cached before the re-arm). Not re-armed here:
+    the next launch re-arms the whole copy at its K3 entry, after every K1 CTA's reads."""
+    lane, wave = c["lane"], c["wave"]
+    mb = c["put"].__self__
+    xsn = c["xsn_s"]
+    die = ((fx.Int32(fx.block_idx.x) + hw_rotation()) & 7) >> 2  # the CTA's die (device.hw_rotation's XCD map)
+    base = (c["layer"] & 1) * (2 * K1_XSN_WORDS) + die * K1_XSN_WORDS
+    specs = []
+    for tok in toks:
+        for kc in range(K_STEPS):
+            w = (tok * HIDDEN + gemv_k(lane, wave, kpart, kc)) // 2
+            specs += [(xsn, base + w, 4), (xsn, base + w + 8, 4)]
+    got = []
+    for b0 in range(0, len(specs), POLL_MAX):
+        got += mb.poll_sent_words(specs[b0 : b0 + POLL_MAX], rearm=False)
+    xb, e = [], 0
+    for _ in toks:
+        row = []
+        for kc in range(K_STEPS):
+            row.append(fx.Vector.from_elements(got[e] + got[e + 1], fx.Int32))
+            e += 2
+        xb.append(row)
+    return xb
+
+
 def x_poll(c, kpart, toks):
     """K1_XDAF: ``ld32``'s x words of every token tile (``toks``: this lane's token a tile) and step, polled
     as the boundary's tagged pairs (``k1_xmb``, pair p = x's word p; a spec 2 pairs, one 16 B load). Mode 1
     waits on the lane's last spec alone first (a few bytes a lane re-polled while x is far off), mode 2 polls
     every spec from the start (no second round once x lands)."""
+    if const_expr(K1_XSN):
+        assert c.get("xa") is None and K1_XDAF == 2, "NEXTL_XS: the K1_XDAF 2 poll, without K1_XA"
+        return x_poll_sent(c, kpart, toks)
     lane, wave = c["lane"], c["wave"]
     mb = c["put"].__self__
     if const_expr(K1_XGAP > 0):
@@ -742,6 +781,24 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
     frs = None
     if const_expr(fpl):
         frs = [[ring_frag(c, mine + it * TILE_BYTES, kc) for kc in range(K_STEPS)] for it in range(n)]
+    # (device.CRFIX_K1F) the ring form at one K step a wave, every tile's copies issued before the wait: the wave waits
+    # for its own copies and reads its A fragments into VGPRs before the x poll (K1_FPL's form without the RES slots)
+    k1f = (
+        c.get("crfix_k1f", False)
+        and not res
+        and frs_in is None
+        and xb_in is None
+        and c.get("x_daf", False)
+        and K_STEPS == 1
+        and issued == n
+        and n <= RING_
+        and c.get("xv") is None
+        and c.get("gp", 0) == 0
+    )
+    if const_expr(k1f):
+        wait_lds_dma(0)
+        fpl = True
+        frs = [[ring_frag(c, mine + (it % RING_) * TILE_BYTES, kc) for kc in range(K_STEPS)] for it in range(n)]
     if const_expr(frs_in is not None):
         fpl = True
         frs = [frs_in[it] if it < nv else [ring_frag(c, mine + (it - nv) * TILE_BYTES, kc) for kc in range(K_STEPS)]
@@ -784,7 +841,7 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
         [fx.Vector.filled(ACC, 0.0, fx.Float32) for _ in range(tiles)] for _ in range(n)
     ]
     for it in range_constexpr(n):
-        if const_expr(not res):
+        if const_expr(not res and not k1f):
             wait_lds_dma((min(n, RING_ + it) - it - 1) * COPIES)
         buf = mine + (it % RING_) * TILE_BYTES
         for kc in range_constexpr(K_STEPS):
@@ -1182,6 +1239,65 @@ def dom_spread(bid, rot):
     kpart = xl * 2 + in_a.select(fx.Int32(1), fx.Int32(0))
     task = (m <= 8).select(d * DOM_TASKS + xl * 9 + m, fx.Int32(HEAD_TASKS + GATE_TASKS))
     return lo, cnt, kpart, task
+
+
+DOMH_TILES = 72  # (CRFIX_DOMH) a die's row tiles: its 18 tasks x 4
+DOMH_MAXT = 11  # (CRFIX_DOMH) the most die tiles a CTA holds (the 7-CTA parts' first two CTAs)
+
+
+def domh_on(S: int, late) -> bool:
+    """(build time, CRFIX_DOMH) the TP8 8-row shape the die split is laid out for: 16 K parts over 256 CTAs, 36 tasks
+    of 4 row tiles (16 q, 2 k, 2 v, 16 gates), the boundary's CTAs 8 .. 15 late, the ring form, roles' XCDs known."""
+    return (
+        ROT != "w"
+        and S == 8
+        and BLOCKS == 256
+        and K_PARTS == 16
+        and list(late) == [(8, 8)]
+        and HT0 == 0
+        and LOCAL_Q_HEADS == 16
+        and LOCAL_KV_HEADS == 2
+        and HEAD_TASKS + GATE_TASKS == 36
+        and 2 * DOMH_TILES == QKVG_ROWS // ROWS
+        and 4 * ROWS == HEAD_DIM
+        and not K1_RES
+    )
+
+
+def domh_spread(bid, rot):
+    """(CRFIX_DOMH) this CTA's (first die tile, tiles, K part, task, die). The CTA runs on XCD u = (bid + rot) & 7,
+    die d = u >> 2; with m = bid >> 3 and xl = u & 3 it takes K part 4 xl + (m & 3): a part's 8 CTAs (m = its class
+    + 4 j) split its 72 die tiles 9 a CTA, and the 4 parts of class 1 lose their m = 1 CTA (the boundary's, late, no
+    tiles) and split them 11, 11, 10 .. over the other 7. Task slot k = 4 m + xl < 18 of die d: q heads 8 d + k (k < 8),
+    k head d (8), v head d (9), gates 8 d + k - 10; past 18 no task (HEAD_TASKS + GATE_TASKS)."""
+    u = (bid + rot) & 7
+    d, xl, m = u >> 2, u & 3, bid >> 3
+    kpart = xl * 4 + (m & 3)
+    j = m >> 2
+    short = (m & 3) == 1  # the parts that lose the boundary CTA m = 1
+    jl = j - 1
+    lo_s = (jl < 2).select(jl * 11, 22 + (jl - 2) * 10)
+    cnt_s = (jl < 2).select(fx.Int32(11), fx.Int32(10))
+    lo = short.select(lo_s, j * 9)
+    cnt = (m == 1).select(fx.Int32(0), short.select(cnt_s, fx.Int32(9)))
+    k = m * 4 + xl
+    t_q = d * 8 + k
+    t_g = GT0 + d * 8 + (k - 10)
+    task = (k < 8).select(t_q, (k == 8).select(HT0 + LOCAL_Q_HEADS + d, (k == 9).select(HT0 + LOCAL_Q_HEADS + LOCAL_KV_HEADS + d, t_g)))
+    task = (k < 18).select(task, fx.Int32(HEAD_TASKS + GATE_TASKS))
+    return lo, cnt, kpart, task, d
+
+
+def domh_rows(lo, cnt, d):
+    """(CRFIX_DOMH) the row starts of a CTA's DOMH_MAXT tile slots: die tile i = lo + it of die d is global tile 32 d + i
+    (q heads 8 d ..), 64 + 4 d + i - 32 (k head d), 72 + 4 d + i - 36 (v head d), 80 + 32 d + i - 40 (gates 8 d ..);
+    a slot past ``cnt``: row 0 (valid memory that writes nothing)."""
+    out = []
+    for it in range(DOMH_MAXT):
+        i = lo + it
+        g = (i < 32).select(d * 32 + i, (i < 36).select(64 + d * 4 + (i - 32), (i < 40).select(72 + d * 4 + (i - 36), 80 + d * 32 + (i - 40))))
+        out.append((fx.Int32(it) < cnt).select(g * ROWS, fx.Int32(0)))
+    return out
 
 
 @functools.lru_cache(maxsize=None)
@@ -1837,6 +1953,30 @@ def stage_gate(c, g, dev_store: bool = False):
 
 
 @flyc.jit
+def kv_touch(c, bid):
+    """(KVT) After its GEMV, CTA ``bid`` >= KVT0 touches page ``bid - KVT0`` of the next (sliding) layer's window: the
+    whole attention chunks (CHUNK / PAGE pages each) from the first row's window start, the step's request 0, pages
+    wholly before ctx only (the new keys' pages are this K1's writes): page id from the (sliding) page table, then its
+    K and V (PAGE keys x LOCAL_KV_HEADS heads x HEAD_DIM fp8 = 2 KB each, NHD), a PF_LINE line a lane of wave 0 (two
+    instructions, the saddr form)."""
+    kv = c["kvt"]
+    pg_bytes = PAGE * LOCAL_KV_HEADS * HEAD_DIM
+    lines = pg_bytes // PF_LINE  # 16 a page of K, 16 of V
+    if (bid >= KVT0) & (c["tid"] < WAVE) & (kv["use_swa"] != 0):
+        keys = fx.Int32(
+            bo.buffer_load(rsrc(kv["seq_lens"]), fx.Int32(0), vec_width=1, dtype=T.i32)
+        ) + kv["extra"]
+        ctx = keys - kv["ql"]
+        first = fx.max(ctx - WINDOW + 1, fx.Int32(0))
+        p = (first // ATTN_CHUNK) * (ATTN_CHUNK // PAGE) + (fx.Int32(bid) - KVT0)
+        if p < ctx // PAGE:
+            pg = uniform(fx.Int32(bo.buffer_load(rsrc(kv["page_table"], kv["table_bytes"]), p, vec_width=1, dtype=T.i32)))
+            off = fx.min(c["tid"] % WAVE, fx.Int32(lines - 1)) * PF_LINE  # (lanes past the page's lines repeat its last)
+            l2_prefetch_plain_gvs(uniform64(fx.Int64(kv["k_cache"]) + fx.Int64(pg) * pg_bytes), off)
+            l2_prefetch_plain_gvs(uniform64(fx.Int64(kv["v_cache"]) + fx.Int64(pg) * pg_bytes), off)
+
+
+@flyc.jit
 def run_k1(c, bid, x_flag=None, done_flag=None):
     """K1's stages on this CTA: its GEMV task, then its head or gate task. ``x_flag`` (a mailbox region): x was written earlier in this
     launch (the previous layer's boundary), flagged a token each; the first task's
@@ -1850,6 +1990,10 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
     kp = bid % K_PARTS  # this CTA's K part
     task = bid  # this CTA's head / gate task (HT0 .. GT0 + GATE_TASKS)
     dom = x_flag is not None and not defer and dom_on(S, c["late"])
+    domh = x_flag is not None and not defer and not dom and c.get("crfix_domh", False)  # (CRFIX_DOMH)
+    if const_expr(domh):
+        assert domh_on(S, c["late"]), ("CRFIX_DOMH: the TP8 8-row shape only", S, c["late"])
+        assert not c.get("qdie", False) and not c.get("kv_heads_only", False), "CRFIX_DOMH: not with QDIE / HC"
     if const_expr(K1_HGAP > 0):
         # (K1_HGAP) the head / gate tasks' partial polls: masked re-polls at this gap (a pair has one reader)
         mb = c["put"].__self__
@@ -1882,16 +2026,28 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         elif const_expr(dom):
             # (K1_DOM) a die's tiles and tasks on the die's CTAs: the dispatch rotation is the launch's
             lo, cnt, kp, task = dom_spread(bid, dom_rotation())
+        elif const_expr(domh):
+            # (CRFIX_DOMH) a die's 18 tasks and their tiles x 16 K parts on the die's CTAs
+            lo, cnt, kp, task, dh = domh_spread(bid, dom_rotation())
         else:
             lo, cnt = spread_tiles(c, bid)
-        rows = spread_rows(lo, cnt, spread_max_tiles(c["late"]))
+            if const_expr(c.get("qdie", False) and HT0 == 0 and LOCAL_Q_HEADS == 16 and LOCAL_KV_HEADS == 2):
+                # (QDIE) CTA b < 16 runs q head (die b) 8 + (rank of b on its die), die b = ((b - ROT) & 7) >> 2:
+                # KV head h's q heads h 8 .. h 8 + 7 on die h, where the attention's DM places h's tasks
+                qd_b = fx.Int32(bid)
+                qd_x = (qd_b - QD_ROT) & 7
+                task = (qd_b < LOCAL_Q_HEADS).select((qd_x >> 2) * 8 + (qd_b >> 3) * 4 + (qd_x & 3), qd_b)
+        if const_expr(domh):
+            rows = domh_rows(lo, cnt, dh)
+        else:
+            rows = spread_rows(lo, cnt, spread_max_tiles(c["late"]))
         res_on = (
             K1_RES
             and len(rows) <= RES_RING
             and ring_group(S, RES_RING * TILE_BYTES) >= len(rows)
             and not (2 <= S <= 4 and len(rows) == G_TILES + 1)
         )  # (K1_RES where the spread's tiles fit its slots in one pass: 8 and 16 rows)
-        assert res_on == k1_res_on(S, c["late"]) and len(rows) == spread_max_tiles(c["late"])
+        assert res_on == k1_res_on(S, c["late"]) and len(rows) == (DOMH_MAXT if domh else spread_max_tiles(c["late"]))
         # (the code prefetch's words in the RES slots' tail, ``pf_alias``: only with the RES form)
         assert not c.get("pf_alias", False) or res_on
         if const_expr(res_on):
@@ -1970,6 +2126,8 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
             q = BLOCKS + bid - QT0  # the tasks past one a CTA, on idle CTAs
             stage_gemv(c, q // K_PARTS, q % K_PARTS)
     stamp(c, 2)  # the GEMV task(s) done
+    if const_expr(c.get("kvt") is not None):
+        kv_touch(c, bid)
     dev_store = done_flag is not None
     # (attention lv bit 24, a timing-only diagnostic: the next attention builds its q rows from the partials) no
     # head / gate tasks
@@ -1989,7 +2147,12 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
             if (task >= HT0 + LOCAL_Q_HEADS) & (task < HT0 + HEAD_TASKS):
                 stage_head(c, task - HT0)
     elif const_expr(not c.get("no_heads", False)):
+        # (``task_pre``, ATTNX_OGS) work a head / gate task CTA does before its task: called with the task index 0 ..
+        # HEAD_TASKS + GATE_TASKS - 1; its stores go before the k1_done release below
+        pre = c.get("task_pre")
         if (task >= HT0) & (task < HT0 + HEAD_TASKS):
+            if const_expr(pre is not None):
+                pre(task - HT0)
             stage_head(c, task - HT0, dev_store=dev_store)
             if const_expr(dev_store):
                 release_stores()
@@ -1997,6 +2160,8 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                 if c["tid"] == 0:
                     c["put"](done_flag, (task - HT0) * FLAG_STRIDE, fx.Int32(1))
         if (task >= GT0) & (task < GT0 + GATE_TASKS):
+            if const_expr(pre is not None):
+                pre(HEAD_TASKS + (task - GT0))
             stage_gate(c, task - GT0, dev_store=dev_store)
             if const_expr(dev_store):
                 release_stores()

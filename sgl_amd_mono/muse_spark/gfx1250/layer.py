@@ -18,7 +18,7 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from sgl_amd_mono.common import sync as csync
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
-from sgl_amd_mono.muse_spark.gfx1250.config import LAYER_SLOTS, MAX_TOKENS, TP
+from sgl_amd_mono.muse_spark.gfx1250.config import LAYER_SLOTS, MAX_TOKENS, Q_K, TP
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     DEV_GAP,
     FEW_GAP,
@@ -30,7 +30,14 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     NOVOPD,
     PEER_GAP,
     PFEN,
+    KVT,
+    QDIE,
+    CRFIX_OGR,
+    ATTNX_RTE,
+    CRFIX_K1F,
+    CRFIX_DOMH,
     ROT,
+    tail_pad,
     acquire_loads,
     global_atomic,
     ipf_windows,
@@ -45,17 +52,32 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
     GATE_TASKS,
     HEAD_TASKS,
+    K1_XSN,
+    K1_XSN_WORDS,
+    ATTNX_OGS,
+    OGS_WORDS,
     attn_rows,
     k1_scratch_layout,
     kattn_scratch_layout,
     scratch_bytes,
 )
-from sgl_amd_mono.muse_spark.gfx1250.stages import attention, pre_attn
+from sgl_amd_mono.muse_spark.gfx1250.stages import attention, attention_vr, pre_attn
 from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import K3_WAVE
 
 BRIDGE = compat.install()  # FlyDSL 0.3.2: the upstream helpers the image lacks
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
+
+# SGLANG_AMD_MONO_MUSE_NEXTL_FD (NEXTL F-d; default 0): the next layer's attention starts before the launch that ran its K1
+# ends. With 1, every K1 (the standalone one and a merged launch's next K1) publishes its head / gate outputs with
+# device-scope stores and flags ``k1_done`` under the next layer's tag (``run_k1``'s done_flag form, B1 mid's), and a
+# sliding merged launch's attention waits for those flags inside its first task (B1 v1's ``k1_wait`` hook, after its
+# page ids and an old head chunk's copies) and reads Q at device scope (``q_dev``). Such launches are named ``nx3``
+# (others ``nx1``) and are launched with the AQL barrier bit clear (hipExtAnyOrderLaunch, ``nextl_launch.py``; NEXTL_AO=0
+# keeps them ordered), so their CTAs take the CUs the previous launch frees. The same values in the same order
+# (bitwise); the knob changes where the waits sit, not what is computed.
+NEXTL = int(os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_FD", "0"))
+assert NEXTL in (0, 1), NEXTL
 
 
 class K1Build(msgspec.Struct, frozen=True):
@@ -75,6 +97,60 @@ class K1Build(msgspec.Struct, frozen=True):
     kv5d: bool = False  # bf16 KV in SGLang's vectorized_5d layout, 64-key pages (else fp8 NHD, 16-key pages)
     tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
     dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
+    nextl: bool = bool(NEXTL)  # (NEXTL) the head / gate outputs at device scope + the ``k1_done`` flags
+    xsn: bool = K1_XSN  # (NEXTL_XS) a standalone K1 re-arms the sentinel x copy its merged launch's K1 polls
+    axo: bool = ATTNX_OGS  # (ATTNX_OGS) a standalone K1 re-arms the og sentinel copy its run's first merged layer writes
+
+
+@flyc.jit
+def k1_xs_rearm(c, scratch, layout, layer, tokens: int):
+    """(NEXTL_XS) A standalone K1 starts a run of merged launches. It writes SENT into the sentinel x copy that the
+    run's first in-launch K1 (layer + 1) polls: parity (layer + 1) & 1, both die copies, rows < ``tokens``.
+    A merged launch re-arms only its own layer's parity, the copy the previous launch's K1 read. The copy that the
+    last K1-carrying launch of the previous run read therefore stays written. When the run had an odd number of such
+    launches, that copy is this parity (the harness's 3-launch chain; any run that ends in a launch carrying a K1).
+    The head / gate task CTAs write it (a standalone K1's task is its bid: 0 .. HEAD_TASKS + GATE_TASKS - 1), before
+    their head / gate work. Under NEXTL_FD, their release_stores + k1_done put orders these stores before the merged
+    launch's k1_done waits; that launch's boundary writes and K1 polls of this parity both come after the waits.
+    Otherwise the launch boundary orders them. This launch is ordered: every earlier launch, and so every reader of the
+    copy, has ended."""
+    from flydsl.expr import range_constexpr
+
+    from sgl_amd_mono.muse_spark.gfx1250.config import HIDDEN
+
+    ntask = HEAD_TASKS + GATE_TASKS
+    n16 = tokens * HIDDEN // 8  # 16 B units in a die copy's rows < tokens (a row: HIDDEN bf16 = HIDDEN / 2 words)
+    assert tokens * HIDDEN % 8 == 0, tokens
+    per = -(-n16 // (ntask * THREADS))
+    reg = sreg(scratch, layout["k1_xsn_s"][0], "k1_xsn_s")
+    base = ((layer + 1) & 1) * (2 * K1_XSN_WORDS)
+    bid = fx.Int32(c["bid"])
+    tid = fx.Int32(fx.thread_idx.x)
+    if bid < ntask:
+        for k in range_constexpr(per):
+            u = (bid + k * ntask) * THREADS + tid
+            if u < n16:
+                for d in range_constexpr(2):
+                    c["put"].__self__.rearm_sent_words([(reg, base + d * K1_XSN_WORDS + u * 4, 4)])
+
+
+@flyc.jit
+def k1_ogs_task_rearm(c, reg, base, j, tokens: int):
+    """(ATTNX_OGS) The K1 of layer l re-arms the og sentinel copy layer l's rte attention writes (parity l & 1: ``base``),
+    rows < ``tokens``, 16 B a thread, from its head / gate task CTAs (task index ``j``: 0 .. HEAD_TASKS + GATE_TASKS - 1)
+    before their tasks (``pre_attn.run_k1``'s task_pre hook). The copy's last readers (layer l - 2's K2 o tasks) ended
+    before this K1 runs: layer l - 2's o pushes come before layer l - 1's K3, before this K1's x. Its writer (layer l's
+    attention) comes after: the launch boundary, or under NEXTL F-d the k1_done flags these CTAs put after a release."""
+    from flydsl.expr import range_constexpr
+
+    ntask = HEAD_TASKS + GATE_TASKS
+    n16 = tokens * Q_K // 8  # 16 B units in the rows < tokens (a row: Q_K bf16 = Q_K / 2 words)
+    per = -(-n16 // (ntask * THREADS))
+    tid = fx.Int32(fx.thread_idx.x)
+    for k in range_constexpr(per):
+        u = (j + k * ntask) * THREADS + tid
+        if u < n16:
+            c["put"].__self__.rearm_sent_words([(reg, base + u * 4, 4)])
 
 
 def k1_context(
@@ -134,7 +210,12 @@ def build_k1(key: K1Build):
         **({"hm": key.kv_rows} if key.kv_rows else {}),
         **({"hs": key.swa_rows} if key.swa_rows else {}),
         **({"kv": 5} if key.kv5d else {}),
+        **({"nx": 1} if key.nextl else {}),
+        **({"xs": 1} if key.xsn else {}),
+        **({"axo": 1} if key.axo else {}),
     )
+    assert key.xsn == K1_XSN, (key.xsn, K1_XSN)  # (NEXTL_XS: the region exists only with the knob, read at import)
+    assert key.axo == ATTNX_OGS, (key.axo, ATTNX_OGS)  # (ATTNX_OGS: the region exists only with the knob)
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     layout = k1_scratch_layout()
@@ -177,7 +258,18 @@ def build_k1(key: K1Build):
             c = k1_context(
                 key, lds, args, scratch, step_tag(epoch, layer), layout, layer=layer
             )
-            pre_attn.run_k1(c, c["bid"])
+            if const_expr(key.xsn):
+                k1_xs_rearm(c, scratch, layout, layer, tokens)  # (NEXTL_XS) before the head / gate tasks
+            if const_expr(key.axo):
+                # (ATTNX_OGS) this layer's og sentinel parity, re-armed by the head / gate task CTAs before their tasks
+                ogs_k = sreg(scratch, layout["k1_ogs_s"][0], "k1_ogs_s")
+                c["task_pre"] = lambda j: k1_ogs_task_rearm(c, ogs_k, (layer & 1) * OGS_WORDS, j, tokens)
+            if const_expr(key.nextl):
+                # (NEXTL) the step's first K1: its outputs at device scope + k1_done under this layer's tag, which
+                # the layer's merged launch polls (it may start before this launch ends)
+                pre_attn.run_k1(c, c["bid"], done_flag=c["done"])
+            else:
+                pre_attn.run_k1(c, c["bid"])
 
     @flyc.jit
     def launch(
@@ -726,6 +818,12 @@ class LayerBuild(msgspec.Struct, frozen=True):
     ipf: str = IPF  # device.IPF (the waits' I$ prefetch windows, SGLANG_AMD_MONO_MUSE_IPF_KB): read at import, so in the key
     novopd: bool = NOVOPD  # device.NOVOPD (no VOPD pairing): read at import, so in the key
     pfen: bool = PFEN  # device.PFEN (MODE.SCALAR_PREFETCH_EN at entry): read at import, so in the key
+    kvt: bool = KVT  # device.KVT (sliding builds: K1 touches the next layer's window K / V into MALL): read at import, so in the key
+    qdie: bool = QDIE  # device.QDIE (K1's q head tasks on their KV head's die): read at import, so in the key
+    crfix_ogr: bool = CRFIX_OGR  # device.CRFIX_OGR (the o tasks' og B operands straight into VGPRs): read at import, so in the key
+    axr: bool = ATTNX_RTE  # device.ATTNX_RTE (sliding 8-row builds: attention_vr's rte form): read at import, so in the key
+    crfix_k1f: bool = CRFIX_K1F  # device.CRFIX_K1F (K1's A fragments before the x poll): read at import, so in the key
+    crfix_domh: bool = CRFIX_DOMH  # device.CRFIX_DOMH (K1's tasks and their partials by die): read at import, so in the key
     noscal: bool = NOSCAL  # NOSCAL (amdgpu-scalarize-global-loads=False): read at import, so in the key
     mgap: bool = MGAP  # device.MGAP (the sliding merge poll's s_sleep at DEV_GAP): read at import, so in the key
     crec: bool = CREC  # device.CREC (observe-only c record, word ROT_SEEN): read at import, so in the key
@@ -740,6 +838,14 @@ class LayerBuild(msgspec.Struct, frozen=True):
     # (B1 v1, cut "mid") the next attention's prologue before the K1 wait: its plan, its first task's page ids and
     # head chunk copies (an old chunk), then the k1_done wait inside the attention (``attention.run_kattn``'s k1_wait)
     b1_hoist: bool = False
+    # (NEXTL) this launch's next K1 publishes k1_done (device-scope outputs); a sliding build's attention also waits
+    # for its own layer's k1_done (the previous launch's K1) and reads Q at device scope: ``NEXTL`` above
+    nextl: bool = bool(NEXTL)
+    # (NEXTL BND-XS, layout.K1_XSN: read at import, so in the key) x through the sentinel words, re-armed at K3 entry
+    xsn: bool = K1_XSN
+    # (ATTNX_OGS, layout.ATTNX_OGS: read at import, so in the key) the rte og rows through the sentinel words, re-armed by
+    # the next K1's head / gate task CTAs (parity (layer + 1) & 1: ``k1_ogs_task_rearm``)
+    axo: bool = ATTNX_OGS
 
 
 # The code prefetch's table, past K1's scratch: entry (tokens, layer) = the code (address, bytes) of the kernel the
@@ -859,11 +965,12 @@ def build_layer(key: LayerBuild):
     assert key.k3_wave == K3_WAVE and key.peer_gap == PEER_GAP and key.dev_gap == DEV_GAP, (
         key, K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip
     assert (key.rot, key.ipf, key.novopd, key.mgap, key.crec) == (ROT, IPF, NOVOPD, MGAP, CREC), key  # (read by the stages)
-    assert (key.pfen, key.noscal) == (PFEN, NOSCAL), key
+    assert (key.pfen, key.noscal, key.kvt, key.qdie, key.crfix_ogr, key.axr, key.crfix_k1f, key.crfix_domh) == (PFEN, NOSCAL, KVT, QDIE, CRFIX_OGR, ATTNX_RTE, CRFIX_K1F, CRFIX_DOMH), key
+    assert not (key.crfix_domh and key.qdie), "CRFIX_DOMH places the q head tasks by die itself (QDIE's placement)"
     ipf_main, ipf_k1 = ipf_windows(key.ipf)
     name = kernel_symbol(
         "muse_spark_layer",
-        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}), **({"rot": key.rot} if key.rot else {}), **({"ipf": key.ipf.replace(",", "_")} if key.ipf else {}), **({"nvd": 1} if key.novopd else {}), **({"pe": 1} if key.pfen else {}), **({"nsc": 1} if key.noscal else {}), **({"mg": 1} if key.mgap else {}), **({"cr": 1} if key.crec else {}), **({"fd": 1} if key.fold else {}), **({"pk": 1} if key.part_k2 else {}), **({"cut": key.cut} if key.cut else {}), **({"bh": 1} if key.b1_hoist else {}))  # fmt: skip
+        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}), **({"rot": key.rot} if key.rot else {}), **({"ipf": key.ipf.replace(",", "_")} if key.ipf else {}), **({"nvd": 1} if key.novopd else {}), **({"pe": 1} if key.pfen else {}), **({"kvt": 1} if key.kvt and key.kind == "sliding" else {}), **({"qd": 1} if key.qdie else {}), **({"cog": 1} if key.crfix_ogr else {}), **({"axr": 1} if key.axr and key.kind == "sliding" else {}), **({"k1f": 1} if key.crfix_k1f and next_k1 else {}), **({"dmh": 1} if key.crfix_domh and next_k1 else {}), **({"nsc": 1} if key.noscal else {}), **({"mg": 1} if key.mgap else {}), **({"cr": 1} if key.crec else {}), **({"fd": 1} if key.fold else {}), **({"pk": 1} if key.part_k2 else {}), **({"cut": key.cut} if key.cut else {}), **({"bh": 1} if key.b1_hoist else {}), **({"nx": 1 + 2 * int(key.kind == "sliding")} if key.nextl else {}), **({"xs": 1} if key.xsn else {}), **({"axo": 1} if key.axo else {}))  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     cut = key.cut
     assert cut in ("", "head", "mid", "tail"), cut
@@ -873,6 +980,20 @@ def build_layer(key: LayerBuild):
     assert cut != "mid" or next_k1, "a mid launch runs the next K1"
     assert cut != "head" or not next_k1, "a head launch ends at K2's o push"
     assert not key.b1_hoist or (cut == "mid" and key.kind == "sliding"), "b1_hoist: mid launches, the sliding build"
+    # (NEXTL) producer: the next K1 flags k1_done; consumer (sliding builds): the attention waits for them ("nx3")
+    assert key.xsn == K1_XSN and (not key.xsn or not cut), (key.xsn, K1_XSN, cut)  # (NEXTL_XS: merged launches)
+    # (ATTNX_OGS) with rte, merged launches; this build's rte attention hands og through the sentinel words (and its K2
+    # polls them) when attention_vr runs here: a sliding build at one request of 8 rows
+    assert key.axo == ATTNX_OGS and (not key.axo or (key.axr and not cut and not key.defer_k1)), (
+        key.axo, ATTNX_OGS, key.axr, cut, key.defer_k1)  # fmt: skip
+    ogs_on = key.axo and key.kind == "sliding" and S == QL == 8
+    nx_prod = key.nextl and next_k1
+    nx_cons = key.nextl and key.kind == "sliding"
+    if nx_cons:
+        from sgl_amd_mono.muse_spark.gfx1250 import nextl_launch
+
+        nextl_launch.maybe_install()  # (the host side: _nx3 launches with the barrier bit clear; NEXTL_AO=0 keeps them ordered)
+    assert not key.nextl or (cut == "" and not key.defer_k1 and not key.plan_in), "NEXTL: merged launches, no defer / plan"
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
     defer = key.defer_k1 and next_k1
     k1_key = K1Build(
@@ -1031,7 +1152,7 @@ def build_layer(key: LayerBuild):
                         a_ug.scratch3 + fx.Int64(k3_layout["k3_ugq"][0]), 0, xchg=True
                     )
 
-            def stage_attn(a_args, scratch_x, tag_x, layer_x, q_dev, k1w=None):
+            def stage_attn(a_args, scratch_x, tag_x, layer_x, q_dev, k1w=None, rebind=None, nx_own=False):
                 # ---- Stage 1: Attention (loads only scratch2 for o_flag). Cut "" / "head": this layer's, from the
                 # preloaded entry args; "mid": the next layer's (stage-local KernArgs; its q from this launch's K1)
                 aa = ka("scratch2")
@@ -1040,17 +1161,42 @@ def build_layer(key: LayerBuild):
                     ka_key, lds, a_args, scratch_x, tag_x, ka_layout, layer=layer_x, **({"q_dev": True} if q_dev else {})
                 )
                 ca["og"] = sreg(aa.scratch2, k2_layout["k2_og"][0], "k2_og")
-                if const_expr(q_dev):
+                if const_expr(q_dev if rebind is None else rebind):
                     rebind_tid(ca)  # (a mid launch: after K1 and K3) its own lane-derived values, as K2's o stages'
                 if const_expr(k1w is not None):
                     ca["k1_wait"] = k1w  # (b1_hoist) the K1 wait inside the attention, after its prologue
+                if const_expr(nx_own):
+                    ca["nx_own"] = True  # (NEXTL F-d) this launch's own layer: q / g / new keys from the previous K1
                 if const_expr(bool(ka_key.lv & ((1 << 24) | (1 << 39) | (1 << 40)))):
                     # (attention lv bit 24, QH: a timing-only diagnostic; bit 39, HC) the previous launch's K1
                     # partials, positions and RoPE table, for the attention's q rows (HC: and the merges' o_gate rows)
                     a1p = ka("scratch1", "positions", "cos_sin")
                     ca["k1part"] = sreg(a1p.scratch1, k1_layout["k1_part"][0], "k1_part")
                     ca["positions"], ca["cos_sin"] = a1p.positions, a1p.cos_sin
-                attention.run_kattn(ca, o_flag=oflag_a)
+                if const_expr(ogs_on):
+                    # (ATTNX_OGS) this layer's parity of the og sentinel words (attention_vr writes them; ax_on on the whole context)
+                    assert attention_vr.ax_on(ca, oflag_a), "ATTNX_OGS: the rte attention runs on this build"
+                    aog = ka("scratch1")
+                    ca["ogs"] = (sreg(aog.scratch1, k1_layout["k1_ogs_s"][0], "k1_ogs_s"), (fx.Int32(layer_x) & 1) * OGS_WORDS)
+                if const_expr(key.axr):
+                    attention_vr.run_attn(ca, o_flag=oflag_a)  # (ATTNX rte: sliding 8-row builds; else run_kattn)
+                else:
+                    attention.run_kattn(ca, o_flag=oflag_a)
+                ae_n = (ka_key.lv >> 52) & 15
+                if const_expr(ae_n > 0 and key.kind == "sliding" and QL == 8 and not q_dev):
+                    # (attention lv bits 52-55, AE; timing only, bitwise) the roles with no sliding attention task or
+                    # merge job (the sliding-only build's at most (S / QL) H 4 x ((WINDOW + QL) / CHUNK + 2) tasks on the
+                    # low roles, its (S / QL) H 4 MSPLIT merge jobs on the top ones) start K2 (the w_o ring's first
+                    # tiles, 64 KB a CTA) ae_n x s_sleep 16 later, so that burst does not queue the attention's Q / K / V
+                    # copies in flight at launch entry; K2's og arrives several us after it. This layer's attention at
+                    # launch entry only (not a mid launch's next-layer attention)
+                    ae_lo = (S // QL) * attention.LOCAL_KV_HEADS * 4 * ((attention.WINDOW + QL) // attention.CHUNK + 2)
+                    if const_expr(key.axr and attention_vr.ax_on(ca, oflag_a)):
+                        ae_lo = attention_vr.MEMBERS  # (ATTNX rte) its members are blocks 0 .. MEMBERS - 1
+                    ae_hi = BLOCKS - (S // QL) * attention.LOCAL_KV_HEADS * 4 * ka_key.msplit
+                    if (fx.Int32(bid) >= ae_lo) & (fx.Int32(bid) < ae_hi):
+                        for _ in attention.range_constexpr(ae_n):
+                            attention.rocdl.s_sleep(16)
 
             def stage_k2(part, shift):
                 # ---- Stage 2: K2 (stage-local KernArgs issued before the barrier so s_loads hide under it). ``part``:
@@ -1084,6 +1230,10 @@ def build_layer(key: LayerBuild):
                     k2_layout,
                     layer=(a2.layer + 1) if shift else a2.layer,
                 )
+                if const_expr(ogs_on and part != "post" and not shift):
+                    # (ATTNX_OGS) the o tasks poll this layer's parity of the og sentinel words (no hint flags)
+                    aog2 = ka("scratch1")
+                    c2["ogs"] = (sreg(aog2.scratch1, k1_layout["k1_ogs_s"][0], "k1_ogs_s"), (fx.Int32(a2.layer) & 1) * OGS_WORDS)
                 if const_expr(key.part_k2):
                     c2["part"] = sreg(apk.scratch_a, ka_layout["attn_part"][0], "attn_part")
                     c2["QL"] = QL
@@ -1144,6 +1294,25 @@ def build_layer(key: LayerBuild):
                 resflag3 = sreg(a3.scratch2, k2_layout["k2_resflag"][0], "k2_resflag")
                 idx3 = sreg(a3.scratch2, k2_layout["k2_idx"][0], "k2_idx")
                 ffn.lds_barrier()
+                if const_expr(key.xsn):
+                    # (NEXTL_XS) re-arm the sentinel x copy of this launch's own layer (parity layer & 1: the x K1(layer)
+                    # read in the previous launch; every CTA is past those reads here, under NEXTL_FD too: its attention
+                    # waited for k1_done). CTA b: die copy b >> 7, its 1/128 of the S rows, 16 B a thread, SENT at device
+                    # scope; this wave's next release performs the stores long before launch layer + 1's boundary writes
+                    # this parity again (x of layer + 2)
+                    axs = ka("scratch1", "layer")
+                    xs_reg = sreg(axs.scratch1, k1_layout["k1_xsn_s"][0], "k1_xsn_s")
+                    xs_n16 = S * 1024 // (BLOCKS // 2)  # 16 B units a CTA: S x HIDDEN / 2 words a copy / 4 / 128 CTAs
+                    assert S * 1024 % (BLOCKS // 2) == 0, S
+                    xs_tid = fx.thread_idx.x
+                    # S > 32: more units a CTA than threads, so a thread re-arms xs_n16 / THREADS of them (one pass
+                    # at S <= 32, the same code as before)
+                    for xs_k in attention.range_constexpr(-(-xs_n16 // THREADS)):
+                        xs_u = xs_tid if xs_k == 0 else xs_tid + xs_k * THREADS
+                        if xs_u < xs_n16:
+                            xs_b = fx.Int32(fx.block_idx.x)
+                            xs_w = (axs.layer & 1) * (2 * K1_XSN_WORDS) + (xs_b >> 7) * K1_XSN_WORDS + ((xs_b & 127) * xs_n16 + xs_u) * 4
+                            Mailbox(tag, peer_gap=PEER_GAP, dev_gap=DEV_GAP).rearm_sent_words([(xs_reg, xs_w, 4)])
                 if const_expr(MUSE_TB & 2):
                     rebind_tid(c3)
                 if const_expr(next_k1):
@@ -1187,7 +1356,24 @@ def build_layer(key: LayerBuild):
                         layer=a1.layer + 1,
                     )
                     c1["late"] = k1_late(S, W, yd_build(k3_key))
+                    if const_expr(key.axo):
+                        # (ATTNX_OGS) layer + 1's og sentinel parity, re-armed by this K1's head / gate task CTAs
+                        ogs_k1 = sreg(a1.scratch1, k1_layout["k1_ogs_s"][0], "k1_ogs_s")
+                        c1["task_pre"] = lambda j: k1_ogs_task_rearm(
+                            c1, ogs_k1, ((a1.layer + 1) & 1) * OGS_WORDS, j, S)  # fmt: skip
                     c1["npes"] = W  # (pre_attn.k1_plan: K3's CTA map)
+                    c1["qdie"] = key.qdie  # (QDIE) q head tasks on their KV head's die
+                    c1["crfix_k1f"] = key.crfix_k1f  # (CRFIX_K1F) the A fragments before the x poll
+                    c1["crfix_domh"] = key.crfix_domh  # (CRFIX_DOMH) the tasks and their partials by die
+                    if const_expr(key.kvt and key.kind == "sliding" and S == QL and not key.kv5d and not key.swa_rows):
+                        # (KVT) the next layer's window K / V into MALL after the GEMV (this sliding layer's page table
+                        # is the sliding pool's: the next layer's too when it is sliding, use_swa1)
+                        akv = ka("seq_lens", "extra", "page_table", "table_bytes")
+                        c1["kvt"] = {
+                            "seq_lens": akv.seq_lens, "extra": akv.extra, "page_table": akv.page_table,
+                            "table_bytes": akv.table_bytes, "k_cache": a1.k_cache1, "v_cache": a1.v_cache1,
+                            "use_swa": a1.use_swa1, "ql": QL,
+                        }  # fmt: skip
                     if const_expr(bool(ka_key.lv & (1 << 24)) and not (ka_key.lv & (1 << 25))):
                         # (attention lv bit 24, QH) the next attention builds its q rows (bit 25: K1 keeps its heads, the
                         # QH q check: the attention's q rows from the partials, everything else as without QH)
@@ -1247,13 +1433,14 @@ def build_layer(key: LayerBuild):
                         sc_mb=c3.get("own_scx"),
                     )
 
-            def k1_done_wait():
+            def k1_done_wait(own=False):
                 # (a mid launch) every CTA waits for the next layer's K1 (its 20 head + 16 gate tasks' k1_done flags,
-                # tag1) before that layer's attention: the poll, a barrier (this CTA is done with K1's LDS), an acquire
+                # tag1) before that layer's attention: the poll, a barrier (this CTA is done with K1's LDS), an acquire.
+                # ``own`` (NEXTL): this launch's own layer, flagged under ``tag`` by the previous launch's K1
                 a_sy = ka("scratch1")
                 done_reg = sreg(a_sy.scratch1, k1_layout["k1_done"][0], "k1_done")
                 poll_flags(
-                    {"tid": fx.thread_idx.x, "poll": Mailbox(tag + 1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll},
+                    {"tid": fx.thread_idx.x, "poll": Mailbox(tag if own else tag + 1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll},
                     [(done_reg, 0, K1_DONE_COUNT, FLAG_STRIDE)],
                     sync=False,
                 )
@@ -1268,10 +1455,10 @@ def build_layer(key: LayerBuild):
                         "lens64": lens64, "extra": extra, "window": window, "part_in": part_in,
                         "scale_bits": scale_bits, "g": g,
                     },
-                    scratch_a, tag, layer, False,
+                    scratch_a, tag, layer, nx_cons, (lambda: k1_done_wait(True)) if nx_cons else None, False, nx_cons,
                 )  # fmt: skip
                 stage_k2("all", 0)
-                stage_k3k1(False)
+                stage_k3k1(nx_prod)
             elif const_expr(cut == "head"):
                 stage_attn(
                     {
@@ -1311,6 +1498,7 @@ def build_layer(key: LayerBuild):
                 )  # fmt: skip
                 stage_k2("pre", 1)
             role_exit()
+            tail_pad()  # (attn-unified) the K1 tail's I$ windows inside the image, whatever .text's start
             csync.IPF_KB[0] = 0
             csync.IPF_GUARD[0] = False
 
@@ -1496,6 +1684,10 @@ class LayerLoopBuild(msgspec.Struct, frozen=True):
 def build_layer_loop(key: LayerLoopBuild):
     """``@flyc.jit`` persistent multi-layer launcher executing ``[start_layer .. end_layer)``
     MXFP4 layers in one launch without inter-layer HIP launch gaps."""
+    # (NEXTL_XS) the boundary and K1 read the knob at import, but only the merged per-layer launches and the standalone
+    # K1 re-arm the sentinel x words: the loop would read words it never re-armed
+    assert not K1_XSN, "NEXTL_XS: merged per-layer launches only (the layer loop does not re-arm the sentinel x words)"
+    assert not ATTNX_OGS, "ATTNX_OGS: merged per-layer launches only (the layer loop does not re-arm the og words)"
     from types import SimpleNamespace
 
     from flydsl._mlir import ir

@@ -590,6 +590,9 @@ class MuseMonoRunner:
         self.scratch_k1 = torch.zeros(
             pf_table_offset() + pf_table_bytes(), dtype=torch.uint8, device=dev
         )
+        from sgl_amd_mono.common.sync import arm_sent_regions
+
+        arm_sent_regions(self.scratch_k1, k1_scratch_layout())  # (NEXTL_XS: the sentinel x words; else no region)
         self.scratch_attn = torch.zeros(
             max(scratch_bytes(kattn_scratch_layout(MAX_TOKENS, q)) for q in (1, 8)),
             dtype=torch.uint8, device=dev,
@@ -705,6 +708,9 @@ class MuseMonoRunner:
         tv = flat[2 * n * Q_K + n * KV_K :].view(n, KV_K)
         # the build's own K1 state: its mailbox tags never meet the steps'
         scratch = torch.zeros(scratch_bytes(k1_scratch_layout()), dtype=torch.uint8, device=dev)
+        from sgl_amd_mono.common.sync import arm_sent_regions
+
+        arm_sent_regions(scratch, k1_scratch_layout())  # (NEXTL_XS)
         epoch = self.epoch.clone()
         epoch[0] = 0
         cur = torch.cuda.current_stream()
@@ -777,6 +783,8 @@ class MuseMonoRunner:
         """(SGLANG_AMD_MONO_L0_TABLE) The first kernel layer's prologue and K1 as the table-front launch: ``stream``
         (fp32 [rows, HIDDEN]) gets the embedding rows of ``ids``, q / k / v / gate and the layer's K / V cache rows
         what ``_embed_norm`` + K1 write. False (nothing launched) where the tables do not serve this step."""
+        from sgl_amd_mono.muse_spark.gfx1250.k1_table import k1t_takes_k1_state
+
         t = self.l0t
         rows = int(stream.shape[0])
         if not t or rows not in t["widths"] or SKIP_LAYERS:
@@ -807,7 +815,11 @@ class MuseMonoRunner:
             _ptr(cos_sin), _ptr(positions), _ptr(slots), _ptr(m), k_cache, v_cache,
             _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
             t["vocab"], int(L.use_rope), int(is_swa), int(slots.dtype == torch.int64), int(m.dtype == torch.int64),
-            int(ids.dtype == torch.int64), stream=torch.cuda.current_stream(),
+            int(ids.dtype == torch.int64),
+            # (NEXTL F-d / BND-XS) the table front is then the step's first K1: its k1_done flags and the x re-arm,
+            # in the K1 scratch under layer i0's step tag (k1_table.build_k1t)
+            *((_ptr(self.scratch_k1), _ptr(self.epoch), i0) if k1t_takes_k1_state() else ()),
+            stream=torch.cuda.current_stream(),
         )  # fmt: skip
         self._k1_done = i0
         return True

@@ -128,7 +128,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     wstamp,
 )
 from sgl_amd_mono.muse_spark.gfx1250.die import DIE_BLOCKS, XCDS, rank_up, xcd_of
-from sgl_amd_mono.muse_spark.gfx1250.layout import K1_XDAF, K1_XMB_PAIRS, K1_XREP, TRACE_LAYERS, TRACE_SLOTS, k1_scratch_layout
+from sgl_amd_mono.muse_spark.gfx1250.layout import K1_XDAF, K1_XMB_PAIRS, K1_XREP, K1_XSN, K1_XSN_WORDS, TRACE_LAYERS, TRACE_SLOTS, k1_scratch_layout
 from sgl_amd_mono.muse_spark.gfx1250.stages.mxfp4 import (
     fp8_byte,
     fp8_word,
@@ -539,6 +539,8 @@ BND_FIN = os.environ.get("SGLANG_AMD_MONO_BND_FIN", "1") == "1"
 BND_DRES = TP == 4 and os.environ.get("SGLANG_AMD_MONO_BND_DRES", "0") == "1"
 # K1_XDAF (layout.py): the x pairs' region, from the x flag's (both in K1's scratch)
 K1_XMB_DELTA = (k1_scratch_layout()["k1_xmb"][0] - k1_scratch_layout()["k1_xflag"][0]) if K1_XDAF else 0
+# (NEXTL_XS) the sentinel x words' region, from the x flag's
+K1_XSN_DELTA = (k1_scratch_layout()["k1_xsn_s"][0] - k1_scratch_layout()["k1_xflag"][0]) if K1_XSN else 0
 
 
 def ar_parts(tokens: int) -> int:
@@ -6291,6 +6293,10 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
         ]
         # pair p of ``k1_xmb`` = x's word p (attn_out's), two pairs a 16 B store; no release: K1 polls the words
         xmb = Addr("k1_xmb", x_flag.space, x_flag.value + fx.Int64(K1_XMB_DELTA))
+        if const_expr(K1_XSN):
+            # (NEXTL_XS) x as plain words into the sentinel region: copy (parity of the next layer, die d) for each die
+            xsn = Addr("k1_xsn_s", x_flag.space, x_flag.value + fx.Int64(K1_XSN_DELTA))
+            xs_base = ((c["layer"] + 1) & 1) * (2 * K1_XSN_WORDS)
         if const_expr(K3_BNDJ & 1):
             # (K3_BNDJ 1) the wave's 256 x words through its LDS, then stored 16 B a lane, contiguous
             wl, w0 = bndj_wave(c, t)
@@ -6298,18 +6304,29 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
             for i in range_constexpr(2):
                 fx.ptr_store(fx.Vector.from_elements([w.bitcast(fx.Float32) for w in xw[i]], fx.Float32), wl + (lane * 8 + 4 * i))  # fmt: skip
             rocdl.s_wait_dscnt(0)
-            for r in range_constexpr(4):
-                v = fx.Vector(fx.ptr_load(wl + (r * 64 + lane * 2), result_type=_v(2)))
-                for rep in range_constexpr(K1_XREP):
-                    x_put.__self__.put_words(xmb, rep * K1_XMB_PAIRS + w0 + r * 64 + lane * 2, [v[q].bitcast(fx.Int32) for q in range(2)])  # fmt: skip
+            if const_expr(K1_XSN):
+                # (NEXTL_XS) 16 B (4 words) a lane a store, both die copies, before attn_out (as the pairs)
+                for r in range_constexpr(2):
+                    v = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
+                    for d in range_constexpr(2):
+                        x_put.__self__.put_sent_words(xsn, xs_base + d * K1_XSN_WORDS + w0 + r * 128 + lane * 4, [v[q] for q in range(4)])  # fmt: skip
+            else:
+                for r in range_constexpr(4):
+                    v = fx.Vector(fx.ptr_load(wl + (r * 64 + lane * 2), result_type=_v(2)))
+                    for rep in range_constexpr(K1_XREP):
+                        x_put.__self__.put_words(xmb, rep * K1_XMB_PAIRS + w0 + r * 64 + lane * 2, [v[q].bitcast(fx.Int32) for q in range(2)])  # fmt: skip
             for r in range_constexpr(2):
                 v = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
                 bo.buffer_store(v.bitcast(fx.Int32), rsrc(a["attn_out"]), w0 + r * 128 + lane * 4, cache_modifier=CM_DEV)  # fmt: skip
         else:
             for i in range_constexpr(2):
-                for h in range_constexpr(2):
-                    for rep in range_constexpr(K1_XREP):  # (K1_XREP copies: ``pre_attn.x_poll``)
-                        x_put.__self__.put_words(xmb, rep * K1_XMB_PAIRS + (t * HIDDEN + e0) // 2 + 4 * i + 2 * h, xw[i][2 * h : 2 * h + 2])  # fmt: skip
+                if const_expr(K1_XSN):
+                    for d in range_constexpr(2):  # (NEXTL_XS) the 4 words, both die copies
+                        x_put.__self__.put_sent_words(xsn, xs_base + d * K1_XSN_WORDS + (t * HIDDEN + e0) // 2 + 4 * i, xw[i])  # fmt: skip
+                else:
+                    for h in range_constexpr(2):
+                        for rep in range_constexpr(K1_XREP):  # (K1_XREP copies: ``pre_attn.x_poll``)
+                            x_put.__self__.put_words(xmb, rep * K1_XMB_PAIRS + (t * HIDDEN + e0) // 2 + 4 * i + 2 * h, xw[i][2 * h : 2 * h + 2])  # fmt: skip
             for i in range_constexpr(2):
                 bo.buffer_store(fx.Vector.from_elements(xw[i], fx.Int32), rsrc(a["attn_out"]), (t * HIDDEN + e0) // 2 + 4 * i, cache_modifier=CM_DEV)  # fmt: skip
     else:
