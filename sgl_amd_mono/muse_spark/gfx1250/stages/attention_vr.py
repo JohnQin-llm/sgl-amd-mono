@@ -59,9 +59,11 @@ from sgl_amd_mono.common.ops import (
 )
 from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.common.sync import _spin as sync_spin
+from sgl_amd_mono.common.sync import MASK_OOB
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     HEAD_DIM,
     LOCAL_KV_HEADS,
+    LOCAL_Q_HEADS,
     LOG2E,
     Q_K,
     RMS_EPS,
@@ -73,13 +75,14 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     K2_OGR,
     OG_COPY_BYTES,
     OG_ONCE,
+    acquire_loads,
     lds_dma_16,
     stamp,
     wait_lds_dma,
 )
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_Q_PITCH as Q_PITCH
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_RING_DEPTH as RING_DEPTH
-from sgl_amd_mono.muse_spark.gfx1250.layout import GQA
+from sgl_amd_mono.muse_spark.gfx1250.layout import GATE_TASKS, GQA, HEAD_TASKS, kvp_word
 from sgl_amd_mono.muse_spark.gfx1250.die import die_pos
 from sgl_amd_mono.muse_spark.gfx1250.stages import attention
 from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import lds_barrier
@@ -235,6 +238,22 @@ def run_ax(c, o_flag):
     mxl = fx.recast_iter(fx.Float32, ring + L_MX)
     inbox = fx.recast_iter(fx.Float32, ring + L_IN)
     K1W = c.get("k1_wait")  # (NEXTL F-d) this layer's k1_done wait (``ax_on``: only with nx_own), else None
+    # (NEXTL QP bit 1, NEXTL's hunk, ATTNX reviews) Q from the q head tasks' tagged pairs (``c["qp"]``) and the wait on
+    # only the k / v head and gate flags (``c["k1_done"]`` from LOCAL_Q_HEADS), one batch: as attention.run_kattn's
+    QP = bool(c.get("qp_on", False))
+    assert not QP or K1W is not None, "NEXTL QP: an F-d consumer (k1_wait) only"
+    # (NEXTL KVP, QP bit 4) the step's new keys' K / V words from the tagged pairs (``c["kvp"]``): every block's copies
+    # before the wait, the gate flags only, and the wave whose block holds a new key overwrites its LDS words
+    # (attention.run_kattn's)
+    KVP = bool(c.get("kvp_on", False))
+    assert not KVP or QP, "NEXTL KVP: with QP bit 1"
+    # (NEXTL QP bit 1) the wait's flags: the k / v head and gate tasks' (20), or (KVP) the gate tasks' (16)
+    QP_F0 = HEAD_TASKS if KVP else LOCAL_Q_HEADS
+    QP_NF = HEAD_TASKS + GATE_TASKS - QP_F0
+    # (NEXTL QP bit 8) ``c["k1_probe"]``: the 36 flags' first poll round (lane i: flag i), issued after the page ids and
+    # before the copies; ``K1W(words)`` checks it (attention.run_kattn's)
+    K1P = c.get("k1_probe")
+    assert K1P is None or (K1W is not None and not QP), "k1_probe: an F-d consumer without QP bit 1"
     Q_CM = CM_DEV if c.get("q_dev", False) else 0  # q / g from the previous launch's K1 still running: device scope
 
     stamp(c, 0)  # (trace) the attention's entry
@@ -244,6 +263,9 @@ def run_ax(c, o_flag):
     if mi < MEMBERS // 2:
         h = uniform(die + 2 * (mi >> LG))
         jj = uniform(mi & (GRP - 1))
+        q_row = tid // (HEAD_DIM // 8)
+        q_d0 = (tid % (HEAD_DIM // 8)) * 8
+        q_el = (q_row // GQA) * Q_K + (h * GQA + q_row % GQA) * HEAD_DIM + q_d0
         r_rec = rsrc(c["part"].value, REC_PAIRS * 8)
         r_pt = rsrc(a["page_table"], a["table_bytes"])
         k_base, v_base = fx.Int64(a["k_cache"]), fx.Int64(a["v_cache"])
@@ -273,11 +295,15 @@ def run_ax(c, o_flag):
         # joiner waves' gate words. (NEXTL F-d, k1_wait) the previous launch's K1 may still be writing this step's q,
         # g and new keys: the blocks that end before the step's first new key (ctx) are copied first, then the CTA
         # waits for the 36 k1_done flags, then the other blocks, Q and g (device scope)
-        def kv_copy():
+        def kv_copy(pgs=None):
+            # ``pgs`` (NEXTL QP bits 1 / 8): the wave's 2 page ids, loaded ahead of the first poll round
             slt_s = kv + wave * SLOT_WORDS
             k0_s = base + (f0 + wave) * KEYS
             for kt in range_constexpr(2):
-                pg_s = uniform(fx.Int32(bo.buffer_load(r_pt, (k0_s >> 4) + kt, vec_width=1, dtype=T.i32)))
+                if const_expr(pgs is None):
+                    pg_s = uniform(fx.Int32(bo.buffer_load(r_pt, (k0_s >> 4) + kt, vec_width=1, dtype=T.i32)))
+                else:
+                    pg_s = uniform(pgs[kt])
                 rw0_s = fx.Int64(pg_s) * (16 * LOCAL_KV_HEADS * HEAD_DIM)
                 for jd in range_constexpr(2):
                     bk_s = jd * WAVE + lane
@@ -290,16 +316,74 @@ def run_ax(c, o_flag):
                 kv_copy()
         else:
             old_s = base + (f0 + wave + 1) * KEYS <= ctx  # wave's block ends before the new keys
-            if (wave < nsp) & old_s:
-                kv_copy()
-            K1W()  # (every thread of the CTA: the flags' poll, a barrier, the acquire)
-            if (wave < nsp) & ~old_s:
-                kv_copy()
-        q_row = tid // (HEAD_DIM // 8)
-        q_d0 = (tid % (HEAD_DIM // 8)) * 8
-        q_el = (q_row // GQA) * Q_K + (h * GQA + q_row % GQA) * HEAD_DIM + q_d0
-        qv = fx.Vector(bo.buffer_load(rsrc(a["q"]), q_el // 2, vec_width=4, dtype=T.i32, cache_modifier=Q_CM))
-        fx.ptr_store(qv.bitcast(fx.BFloat16), qs + (q_row * Q_PITCH + q_d0))
+            pgs = None
+            if const_expr(QP or K1P is not None):
+                # (NEXTL QP bits 1 / 8) the wave's page ids (a wave past its blocks: past the table, no traffic), then
+                # the wait's first poll round, then the copies: loadcnt completes in order, so a round issued before
+                # the page ids would hold their wait (and the copies) back by its round trip; a round issued after
+                # the copies queues behind them (gfx1250)
+                k0_w = base + (f0 + wave) * KEYS
+                pgs = [
+                    fx.Int32(
+                        bo.buffer_load(
+                            r_pt, (wave < nsp).select((k0_w >> 4) + kt, fx.Int32(MASK_OOB // 4)), vec_width=1, dtype=T.i32
+                        )
+                    )
+                    for kt in range(2)
+                ]
+                rocdl.sched_barrier(0)
+                if const_expr(QP):
+                    # this thread's Q slice (2 b128 specs of 2 pairs, a uniform base) and, lane i < 20, the k / v
+                    # head or gate flag LOCAL_Q_HEADS + i (the other lanes read past the buffer)
+                    qp_specs = [(c["qp"], q_el // 2, 2), (c["qp"], q_el // 2 + 2, 2)]
+                    qp_first = c["poll"].__self__.poll_issue_masked(qp_specs)
+                    qf_first = c["poll"].__self__.poll_issue_lane(
+                        c["k1_done"], (QP_F0 + tid) * FLAG_STRIDE, tid < QP_NF
+                    )
+                    if const_expr(KVP):
+                        # (KVP) lane l: new key ctx + l // 4, dims 16 (l % 4) .. + 15 of its K and V (2 b128 specs of
+                        # 2 pairs each), where that key is in this wave's block
+                        assert WAVE == 4 * QL, QL
+                        kv_t, kv_g = lane // 4, lane % 4
+                        kv_key = ctx + kv_t
+                        kv_in = (wave < nsp) & (kv_key >= k0_w) & (kv_key < k0_w + KEYS)
+                        kv_w0 = kvp_word(h, 0, kv_t, 16 * kv_g)
+                        kv_w1 = kvp_word(h, 1, kv_t, 16 * kv_g)
+                        kvp_specs = [(c["kvp"], kv_w0, 2), (c["kvp"], kv_w0 + 2, 2), (c["kvp"], kv_w1, 2), (c["kvp"], kv_w1 + 2, 2)]
+                        kvp_first = c["poll"].__self__.poll_issue_lanes(kvp_specs, kv_in)
+                else:
+                    pf_first = K1P(None)
+                rocdl.sched_barrier(0)
+            if const_expr(KVP):
+                if wave < nsp:
+                    kv_copy(pgs)  # (KVP) a new key's stale words are overwritten from the pairs below
+            else:
+                if (wave < nsp) & old_s:
+                    kv_copy(pgs)
+            if const_expr(QP):
+                # (NEXTL QP bit 1) the rest of the poll (re-polls only the stale specs): Q into qs, the 20 flags, then
+                # the barrier and the acquire (new keys, g)
+                qp_got = c["poll"].__self__.poll_wait_masked(qp_specs, qp_first)
+                fx.ptr_store(
+                    fx.Vector.from_elements(qp_got[0] + qp_got[1], fx.Int32).bitcast(fx.BFloat16),
+                    qs + (q_row * Q_PITCH + q_d0),
+                )
+                if tid < QP_NF:
+                    c["poll"].__self__.poll_wait_masked(
+                        [(c["k1_done"], (QP_F0 + tid) * FLAG_STRIDE, 1)], qf_first
+                    )
+                lds_barrier()
+                acquire_loads()
+            elif const_expr(K1P is not None):
+                K1W(pf_first)  # (NEXTL QP bit 8) the round issued before the copies; re-polls only stale flags
+            else:
+                K1W()  # (every thread of the CTA: the flags' poll, a barrier, the acquire)
+            if const_expr(not KVP):
+                if (wave < nsp) & ~old_s:
+                    kv_copy(pgs)
+        if const_expr(not QP):
+            qv = fx.Vector(bo.buffer_load(rsrc(a["q"]), q_el // 2, vec_width=4, dtype=T.i32, cache_modifier=Q_CM))
+            fx.ptr_store(qv.bitcast(fx.BFloat16), qs + (q_row * Q_PITCH + q_d0))
         # the joiner waves' gate words (wave v joins tile row v where v // 4 is this CTA's quarter; lane l dims 2 l,
         # 2 l + 1) and bf16(sigmoid(g)) of them, off the join's chain
         jrow = rt_s * 16 + wave
@@ -312,6 +396,21 @@ def run_ax(c, o_flag):
             sgh0 = (fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(gh0 * fx.Float32(-LOG2E))))
             sgh1 = (fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(gh1 * fx.Float32(-LOG2E))))
         wait_lds_dma(0)
+        if const_expr(KVP):
+            # (KVP) this lane's new key's K / V words (16 B of each: the [dim chunk][key][16 B] place, as the copies
+            # land them) over the copies' (possibly stale) bytes, before the barrier that hands the blocks to every wave
+            if kv_in:
+                kv_w = c["poll"].__self__.poll_wait_masked(kvp_specs, kvp_first)
+                kv_q = kv_key - k0_w
+                kv_kt, kv_off = kv_q // 16, (kv_g * 16 + kv_q % 16) * 4
+                fx.ptr_store(
+                    fx.Vector.from_elements(kv_w[0] + kv_w[1], fx.Int32),
+                    kv + (wave * SLOT_WORDS + kv_kt * PAGE_WORDS + kv_off),
+                )
+                fx.ptr_store(
+                    fx.Vector.from_elements(kv_w[2] + kv_w[3], fx.Int32),
+                    kv + (wave * SLOT_WORDS + (2 + kv_kt) * PAGE_WORDS + kv_kt * V_SKEW + kv_off),
+                )
         rocdl.s_wait_loadcnt(0)
         lds_barrier()
         stamp(c, 8)  # (trace) K / V, Q and the gate words landed
@@ -558,6 +657,7 @@ def run_ax(c, o_flag):
                 put(o_flag, f_at + tid * (N_L2 * FLAG_STRIDE), fx.Int32(1))
         stamp(c, 19)  # (trace) the join done (the task loop's "merge job ends")
     if const_expr(K1W is not None):
+        K1W_T = c.get("k1_wait_lazy") or K1W  # (NEXTL QP bit 2) a lazy poll: needed only before K2 / K3 / K1
         if mi >= MEMBERS // 2:
-            K1W()  # (NEXTL F-d) a CTA without attention work: the k1_done wait before its K2 / K3 / K1 work
+            K1W_T()  # (NEXTL F-d) a CTA without attention work: the k1_done wait before its K2 / K3 / K1 work
     stamp(c, 2)  # (trace) the attention's end, every CTA

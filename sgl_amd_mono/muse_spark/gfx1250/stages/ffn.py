@@ -100,6 +100,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
 )
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     ROT,
+    TRACE_WAITS,
     ATTN_COLS,
     FLAG_STRIDE,
     PF_LINE,
@@ -4804,8 +4805,10 @@ def fin_push_first(c, t, col, vals, act, owner, rs):
 
 
 def trace_release(c):
-    """``release_stores`` in trace builds only (a stamp after it times the wave's stores' completion)."""
-    if const_expr(c.get("trace_on", False)):
+    """``release_stores`` in trace builds with SGLANG_AMD_MONO_TRACE_WAITS=1 only (a stamp after it times the wave's
+    stores' completion). By default a trace build does not wait (device.TRACE_WAITS): the wait held the 128 unpool
+    CTAs ~3.9 us after their pushes, so a traced K1 (whose last GEMV partials come from those CTAs) ran late."""
+    if const_expr(c.get("trace_on", False) and TRACE_WAITS):
         release_stores()
 
 

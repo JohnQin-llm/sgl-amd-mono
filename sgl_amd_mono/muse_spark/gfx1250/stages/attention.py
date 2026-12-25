@@ -80,6 +80,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     G_OFF,
     HEAD_DIM,
     LOCAL_KV_HEADS,
+    LOCAL_Q_HEADS,
     LOG2E,
     MAX_TOKENS,
     Q_K,
@@ -102,6 +103,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     MGAP,
     OG_COPY_BYTES,
     OG_ONCE,
+    acquire_loads,
     async_copy16,
     lds_dma_16,
     pin_add,
@@ -111,6 +113,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     wait_lds_dma,
 )
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_CHUNK as CHUNK
+from sgl_amd_mono.muse_spark.gfx1250.layout import GATE_TASKS, HEAD_TASKS, kvp_word
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_CHUNK_PAGES as PPC
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_IDS as IDS
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_IDS_CHUNKS as IDS_CHUNKS
@@ -755,6 +758,19 @@ def run_kattn(c, o_flag=None):
     # without a task waits after the task loop. The same copies into the same slots: bitwise
     K1W = c.get("k1_wait")
     assert K1W is None or (QDMA and not c.get("plan_in", False)), "k1_wait: Q by async copy, no plan launch"
+    # (NEXTL QP bit 1) Q from the q head tasks' tagged pairs (``c["qp"]``) instead of q_out; the first task's wait is
+    # its Q pairs + the k / v head and gate flags (``c["k1_done"]``, from LOCAL_Q_HEADS), one batch
+    QP = bool(c.get("qp_on", False))
+    assert not QP or K1W is not None, "NEXTL QP: an F-d consumer (k1_wait) only"
+    # (NEXTL QP bit 8) ``c["k1_probe"](active)``: the 36 flags' first poll round (lane i: flag i where ``active``),
+    # issued by the first task after its page ids and before its copies; ``K1W(words)`` checks it
+    K1P = c.get("k1_probe")
+    assert K1P is None or (K1W is not None and not QP), "k1_probe: an F-d consumer without QP bit 1"
+    # (NEXTL KVP, QP bit 4) the step's new keys' K / V words from the k / v head tasks' tagged pairs (``c["kvp"]``,
+    # layout.kvp_word): the first task's wait drops the k / v flags (gate flags only), every task's copies go out
+    # before it, and the wave whose 32 keys hold a new key overwrites its LDS words once its copies landed
+    KVP = bool(c.get("kvp_on", False))
+    assert not KVP or QP, "NEXTL KVP: with QP bit 1"
     # 1024: K and V of a chunk copied apart: chunk cc + 2's K goes out as soon as chunk cc's K is read (before the
     # softmax), its V at the chunk's end; the waits take K and V apart (fp8, depth 2, not RG2): more copies in flight
     # while a wave computes
@@ -1396,6 +1412,30 @@ def run_kattn(c, o_flag=None):
                 policy=KV5_CM,
             )
 
+    # (NEXTL QP bit 1) the first task's flags: the k / v head and gate tasks' (20), or (KVP) the gate tasks' (16)
+    QP_F0 = HEAD_TASKS if KVP else LOCAL_Q_HEADS
+    QP_NF = HEAD_TASKS + GATE_TASKS - QP_F0
+
+    def qp_specs_of(r, h, rt0):
+        """(NEXTL QP bit 1) this thread's Q pair specs for a task (r, h, rt0): 2 b128 specs of 2 pairs a slot (slot s:
+        tile s // 128, row (s % 128) // 8, dims (s % 8) 8 .. + 7), on one uniform base (a per-lane base would make the
+        buffer resource divergent: a waterfall loop). A thread past the slots (NTT 1: 128 slots) takes slot tid % ns
+        too. Returns (specs, [qs offset a slot])."""
+        ns = NTT * 16 * HEAD_DIM // 8
+        per = max(1, ns // THREADS)
+        assert ns % THREADS == 0 or THREADS % ns == 0, ns
+        specs, slots = [], []
+        for j_ in range_constexpr(per):
+            s_ = (tid % ns) + j_ * THREADS
+            it_s = s_ // (16 * HEAD_DIM // 8)
+            row_s = (s_ % (16 * HEAD_DIM // 8)) // (HEAD_DIM // 8)
+            d0_s = (s_ % (HEAD_DIM // 8)) * 8
+            r_s = fx.min((rt0 + it_s) * 16 + row_s, ROWS - 1)
+            el_s = (r * QL + r_s // GQA) * Q_K + (h * GQA + r_s % GQA) * HEAD_DIM + d0_s
+            specs += [(c["qp"], el_s // 2, 2), (c["qp"], el_s // 2 + 2, 2)]
+            slots.append((it_s * 16 + row_s) * Q_PITCH + d0_s)
+        return specs, slots
+
     def attn_task(r, h, rt0, p, job, first=None):
         """Row tiles rt0 .. rt0 + NT of (request r, KV head h) over partition p: one
         K / V load and one V^T staging a chunk serve every tile of the task. ``first`` (k1_wait only): this is
@@ -1566,6 +1606,34 @@ def run_kattn(c, o_flag=None):
             else:
                 pre_write()
         lstamp(c, 7)  # the task's page ids landed
+        if const_expr(QP or K1P is not None):
+            # (NEXTL QP bits 1 / 8) the wait's first poll round: after the page id loads (loadcnt completes in order,
+            # so a round issued before them would hold their wait, and the copies, back by its own round trip) and
+            # before this task's K / V copies (a CTA's poll queues behind its own earlier copies on gfx1250). The
+            # flags only on the CTA's first task (the other lanes and tasks read past the buffer: no traffic)
+            p_first = (job == bid) if first is None else first
+            rocdl.sched_barrier(0)
+            if const_expr(QP):
+                qp_specs, qp_slots = qp_specs_of(r, h, rt0)
+                qp_first = c["poll"].__self__.poll_issue_masked(qp_specs)
+                qf_first = c["poll"].__self__.poll_issue_lane(
+                    c["k1_done"], (QP_F0 + tid) * FLAG_STRIDE, (tid < QP_NF) & p_first
+                )
+                if const_expr(KVP):
+                    # (KVP) lane l of a wave: new key ctx + l // 4 (QL of them), dims 16 (l % 4) .. + 15 of its K and
+                    # its V (2 b128 specs of 2 pairs each), where that key is in this wave's 32 keys of the chunk
+                    assert SL and not RG2 and not KV5 and not D_NOV and WAVE == 4 * QL, (SL, RG2, KV5, D_NOV, QL)
+                    kv_t, kv_g = lane // 4, lane % 4
+                    kv_key = ctx + kv_t
+                    kv_k0 = c_lo * CHUNK + dks * KEYS_PER_WAVE
+                    kv_in = (kv_key >= kv_k0) & (kv_key < kv_k0 + KEYS_PER_WAVE)
+                    kv_w0 = kvp_word(h, 0, r * QL + kv_t, 16 * kv_g)
+                    kv_w1 = kvp_word(h, 1, r * QL + kv_t, 16 * kv_g)
+                    kvp_specs = [(c["kvp"], kv_w0, 2), (c["kvp"], kv_w0 + 2, 2), (c["kvp"], kv_w1, 2), (c["kvp"], kv_w1 + 2, 2)]
+                    kvp_first = c["poll"].__self__.poll_issue_lanes(kvp_specs, kv_in)
+            else:
+                pf_first = K1P(p_first)
+            rocdl.sched_barrier(0)
         q_thr = tid % (NTT * 16 * HEAD_DIM // 8)
         i_t = q_thr // (16 * HEAD_DIM // 8)
         q_row = (q_thr % (16 * HEAD_DIM // 8)) // (HEAD_DIM // 8)
@@ -1628,7 +1696,9 @@ def run_kattn(c, o_flag=None):
         if const_expr(K1W is not None):
             k1_first = (job == bid) if first is None else first  # (B1 v1) this CTA's first task: the K1 wait inside it
             k1_old = (c_lo + 1) * CHUNK <= ctx  # its head chunk ends before the step's new keys
-        if const_expr(QDMA and not QH):
+        if const_expr(QDMA and not QH and QP):
+            pass  # (NEXTL QP) every task's Q comes from the pairs, below (``qp_stage``)
+        elif const_expr(QDMA and not QH):
             q_go = tid < NTT * 16 * HEAD_DIM // 8
             if const_expr(PRE_IN):
                 q_go = q_go & ~pre_hit
@@ -1737,14 +1807,50 @@ def run_kattn(c, o_flag=None):
                             issue(b_lo + k_, k_, b_lo)
 
         n_blk = 1 if SL else (c_hi - c_lo + IDS_CHUNKS - 1) // IDS_CHUNKS
-        if const_expr(K1W is not None):
+
+        def qp_finish():
+            """(NEXTL QP bit 1) the rest of the task's poll (re-polls only the stale specs), this thread's Q slots
+            into ``qs``; on the CTA's first task the 20 flags (lane i: flag LOCAL_Q_HEADS + i); then a barrier and an
+            acquire (the KV appends and g at device scope after the flags)."""
+            got = c["poll"].__self__.poll_wait_masked(qp_specs, qp_first)
+            # (a thread past the slots, at NTT 1: a duplicate of slot tid % ns, the same bytes to the same place)
+            for j_ in range_constexpr(len(qp_slots)):
+                fx.ptr_store(
+                    fx.Vector.from_elements(got[2 * j_] + got[2 * j_ + 1], fx.Int32).bitcast(fx.BFloat16),
+                    qs + qp_slots[j_],
+                )
+            if (tid < QP_NF) & k1_first:
+                c["poll"].__self__.poll_wait_masked([(c["k1_done"], (QP_F0 + tid) * FLAG_STRIDE, 1)], qf_first)
+            lds_barrier()
+            acquire_loads()
+
+        if const_expr(K1W is not None and QP):
+            # (NEXTL QP) the first task: an old head chunk's copies, then Q pairs + the 20 flags in one wait, else the
+            # head chunk's copies; a later task: its head chunk's copies, Q from the (current) pairs
+            assert SL and not PRE_IN, "k1_wait: the sliding-only build"
+            if const_expr(KVP):
+                issue_head(c_lo, c_lo)  # (KVP) a new key's stale words are overwritten from the pairs (chunk loop)
+                # (the wait's tag checks stay below the copies: in one block the scheduler hoisted them, and their
+                # s_wait_loadcnt held the last copies back behind the Q pairs' round trip)
+                rocdl.sched_barrier(0)
+                qp_finish()
+            else:
+                if ~k1_first | k1_old:
+                    issue_head(c_lo, c_lo)
+                qp_finish()
+                if k1_first & ~k1_old:
+                    issue_head(c_lo, c_lo)
+        elif const_expr(K1W is not None):
             # (B1 v1, SL) the first task: an old head chunk's copies, the K1 wait, Q, else the head chunk's copies;
             # any later task: Q (above), its head chunk's copies, as without the wait
             assert SL and not PRE_IN, "k1_wait: the sliding-only build"
             if ~k1_first | k1_old:
                 issue_head(c_lo, c_lo)
             if k1_first:
-                K1W()
+                if const_expr(K1P is None):
+                    K1W()
+                else:
+                    K1W(pf_first)  # (NEXTL QP bit 8) the round issued before the copies; re-polls only stale flags
                 if tid < NTT * 16 * HEAD_DIM // 8:
                     q_el1 = (r * QL + q_r // GQA) * Q_K + (h * GQA + q_r % GQA) * HEAD_DIM + q_d0
                     async_copy16(
@@ -1837,7 +1943,9 @@ def run_kattn(c, o_flag=None):
                 for k_ in range_constexpr(n_head - 1, -1, -1):
                     if n_iss <= k_:
                         wait_lds_dma(k_ * RING_WAIT_)
-        if const_expr(K1W is not None):
+        if const_expr(K1W is not None and QP):
+            q_wait_qdma()  # (NEXTL QP) no Q copy in flight: Q is in LDS by ds stores (the barrier below)
+        elif const_expr(K1W is not None):
             # (B1 v1) the first task with an old head chunk: Q went out last (wait for every copy); else as below
             if k1_first & k1_old:
                 wait_lds_dma(0)
@@ -1997,6 +2105,21 @@ def run_kattn(c, o_flag=None):
                         issue(cc + RD - 1, (sl + RD - 1) % RD, b_lo)
                 elif const_expr(SL):
                     wait_lds_dma(0)  # (the task's one chunk)
+                    if const_expr(KVP):
+                        # (KVP) this lane's new key's K / V words (16 B of each: the [dim chunk][key][16 B] place, as
+                        # the copies land them) over the copies' (possibly stale) bytes; this wave reads them next
+                        if kv_in:
+                            kv_w = c["poll"].__self__.poll_wait_masked(kvp_specs, kvp_first)
+                            kv_q = kv_key - kv_k0
+                            kv_kt, kv_off = kv_q // 16, (kv_g * 16 + kv_q % 16) * 4
+                            fx.ptr_store(
+                                fx.Vector.from_elements(kv_w[0] + kv_w[1], fx.Int32),
+                                slot + (kv_kt * PAGE_WORDS + kv_off),
+                            )
+                            fx.ptr_store(
+                                fx.Vector.from_elements(kv_w[2] + kv_w[3], fx.Int32),
+                                slot + ((KEY_TILES + kv_kt) * PAGE_WORDS + kv_kt * V_SKEW + kv_off),
+                            )
                 elif const_expr(KV5 and RING_WAIT != 0):
                     if cc < b_last:
                         wait_lds_dma(
@@ -2551,11 +2674,13 @@ def run_kattn(c, o_flag=None):
         for job in range(bid, total, BLOCKS):
             run_job(job)
     if const_expr(K1W is not None):
+        # (NEXTL QP bit 2) a CTA without a task needs the flags only before its K2 / K3 work: a lazy poll
+        K1W_T = c.get("k1_wait_lazy") or K1W
         if const_expr(DM):
             if dm_k >= total // 2:  # (NEXTL F-d) a CTA without a task under DM's placement: the K1 wait here
-                K1W()
+                K1W_T()
         elif bid >= total:  # (B1 v1) a CTA without a task: the K1 wait here
-            K1W()
+            K1W_T()
     if const_expr((PRE and not PRE_LATE) or PI):
         wait_lds_dma(0)  # (PRE) a staged copy no task took is in before the merge reuses the LDS
     stamp(c, 1)  # the attention tasks done

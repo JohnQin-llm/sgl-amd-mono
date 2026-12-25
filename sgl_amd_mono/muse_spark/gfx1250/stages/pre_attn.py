@@ -110,6 +110,7 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     K1_XREP,
     K1_XSN,
     K1_XSN_WORDS,
+    K1_XSP,
     K_PART,
     K_PARTS,
     K_PER_WAVE,
@@ -125,6 +126,7 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     TOKENS_PER_PASS,
     token_passes,
     token_tiles,
+    kvp_word,
 )
 from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import lds_barrier
 
@@ -250,7 +252,10 @@ def x_poll_sent(c, kpart, toks):
             specs += [(xsn, base + w, 4), (xsn, base + w + 8, 4)]
     got = []
     for b0 in range(0, len(specs), POLL_MAX):
-        got += mb.poll_sent_words(specs[b0 : b0 + POLL_MAX], rearm=False)
+        if const_expr(K1_XSP):
+            got += mb.poll_sent_words_pipe(specs[b0 : b0 + POLL_MAX])  # (NEXTL_XSP) two rounds in flight
+        else:
+            got += mb.poll_sent_words(specs[b0 : b0 + POLL_MAX], rearm=False)
     xb, e = [], 0
     for _ in toks:
         row = []
@@ -1752,7 +1757,7 @@ def head_tk_d0(c):
 
 
 @flyc.jit
-def stage_head(c, h, dev_store: bool = False):
+def stage_head(c, h, dev_store: bool = False, qp: bool = False):
     """Head task ``h`` (q heads, then k heads, then v heads): every token's head
     from the halves' partials, token ``tid / 16`` (+ 32 a pass) on 16 lanes of
     ``ELEMS`` dims each. q and k: the per-head norm (q then the query scale) and
@@ -1781,6 +1786,8 @@ def stage_head(c, h, dev_store: bool = False):
     )  # bf16 caches in SGLang's vectorized_5d layout, 64-key pages (``KV5_*``)
     assert not (KV5 and (KV_ROWS or SWA_ROWS)), "the 5D cache has one layout"
     hpf = c.get("hpf")  # (K1_HPF: this thread's gathers, loaded under the x wait, ``head_gathers``)
+    kvp_on = c.get("kvp_on", False)  # (NEXTL KVP, QP bit 4) the new tokens' fp8 K / V words also as tagged pairs
+    kvp_reg = c.get("kvp") if kvp_on else None
     assert hpf is None or token_passes(S) == 1
     pm = c.get("hpoll")  # (K1_HGAP: masked partial polls)
     hs = hsplit_on(S)
@@ -1846,6 +1853,10 @@ def stage_head(c, h, dev_store: bool = False):
                     tk * Q_K + h * HEAD_DIM + d0,
                     cache_modifier=store_cm,
                 )
+                if const_expr(qp):
+                    # (NEXTL QP) the same 4 bf16 as 2 tagged pairs: an F-d consumer polls them (no flag, no Q load)
+                    qw = vec.bitcast(fx.Int32)
+                    c["put_words"](c["qp"], (tk * Q_K + h * HEAD_DIM + d0) // 2, [qw[0], qw[1]])
             else:
                 if is_k:
                     bo.buffer_store(
@@ -1890,6 +1901,41 @@ def stage_head(c, h, dev_store: bool = False):
                                     vec[j],
                                     2,
                                 )
+                elif const_expr(kvp_on):
+                    # (NEXTL KVP) the kvpk word as a tagged pair whatever the slot, then the cache append as below
+                    kvpk = fp8_pack4(
+                        clamp_fp8(out[0]),
+                        clamp_fp8(out[1]),
+                        clamp_fp8(out[2]),
+                        clamp_fp8(out[3]),
+                    )
+                    c["put_words"](kvp_reg, kvp_word(kv_head, is_k.select(fx.Int32(0), fx.Int32(1)), tk, d0), [kvpk])
+                    if slot >= 0:
+                        # NHD page-16 fp8: slot s, head hh, dim d at byte (s KV_HEADS + hh) HEAD_DIM + d;
+                        # a full layer's head-major pool (``kv_rows``): byte (hh rows + s) HEAD_DIM + d
+                        idx = (slot * LOCAL_KV_HEADS + kv_head) * (HEAD_DIM // 4) + d0 // 4
+                        # a sliding layer's head-major SWA pool (``swa_rows``): byte (hh swa_rows + s) HEAD_DIM + d
+                        idx_swa = idx
+                        if const_expr(SWA_ROWS > 0):
+                            idx_swa = (kv_head * SWA_ROWS + slot) * (
+                                HEAD_DIM // 4
+                            ) + d0 // 4
+                        idx_full = idx
+                        if const_expr(KV_ROWS > 0):
+                            idx_full = (kv_head * KV_ROWS + slot) * (
+                                HEAD_DIM // 4
+                            ) + d0 // 4
+                        if const_expr(KV_ROWS > 0 or SWA_ROWS > 0):
+                            idx = (use_swa != 0).select(idx_swa, idx_full)
+                        if is_k:
+                            bo.buffer_store(
+                                kvpk, rsrc(a["k_cache"]), idx, cache_modifier=store_cm
+                            )
+                        else:
+                            bo.buffer_store(
+                                kvpk, rsrc(a["v_cache"]), idx, cache_modifier=store_cm
+                            )
+
                 elif slot >= 0:
                     packed = fp8_pack4(
                         clamp_fp8(out[0]),
@@ -2150,10 +2196,11 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         # (``task_pre``, ATTNX_OGS) work a head / gate task CTA does before its task: called with the task index 0 ..
         # HEAD_TASKS + GATE_TASKS - 1; its stores go before the k1_done release below
         pre = c.get("task_pre")
+        qp_on = c.get("qp_on", False)  # (NEXTL QP bit 1; set with done_flag only. Read here: no method call on c in a traced if)
         if (task >= HT0) & (task < HT0 + HEAD_TASKS):
             if const_expr(pre is not None):
                 pre(task - HT0)
-            stage_head(c, task - HT0, dev_store=dev_store)
+            stage_head(c, task - HT0, dev_store=dev_store, qp=qp_on)
             if const_expr(dev_store):
                 release_stores()
                 lds_barrier()
