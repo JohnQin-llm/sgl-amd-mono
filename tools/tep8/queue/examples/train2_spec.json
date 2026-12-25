@@ -1,0 +1,20 @@
+{
+ "id": "TRAIN2_0010",
+ "owner": "TP8S4 for main (Train-2) + DRH2 ae292f1bc40573731",
+ "pair": "pairA",
+ "kind": "served",
+ "order": 1,
+ "what": "Train-2 (main 20:4xZ + DRH2 20:5xZ): chain v6 .th1run6.sh d3c69ca1ef7b TH_ARMS=t2: fab0 fab3 th1sr ctl1 th1sb th2q th2 ctl2 lprof [xagp8 xagp8dl th1pd]; session v12 (REF before SREF); T-H1s basis REF/SREF == ctl1; T-H2a (bstack_th2a_noh1) KEEP iff green and cycle med <= th1sb - 0.030; ends <= 02:05Z (deadline gates); pre (TH2=1) run separately in the B_scr2 build window",
+ "steps": [
+  {
+   "name": "hold",
+   "cmd": "env TH_ARMS=t2 TH_PHASE=hold bash .th1run6.sh",
+   "est_s": 5400
+  }
+ ],
+ "report_to": [
+  "ae292f1bc40573731",
+  "main",
+  "a48502425d7b3f48d"
+ ]
+}

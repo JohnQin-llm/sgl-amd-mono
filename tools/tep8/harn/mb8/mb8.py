@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""mb8.py <out dir>: one rank of mb8, the np8 mono-layer A/B microbench (HARN 12-24 v1). Launched by mb8.sh (4 a node,
+one a GPU, one gloo world of 8); <out dir>/arms.tsv lists the arms (kit tag, arm, env JSON, layers cache) in order, the
+first arm of each kit tag being that kit's base.
+
+Every arm lives in THIS process, in a namespace of its own: while its Python runs (setup, warm, eager, capture, digest,
+close) os.environ is the arm's (the env run_cyc8_np8.sh gives cyc8.py), sys.path starts with its cyc8 home / tree, and
+sys.modules holds its own sgl_amd_mono / harness / cyc8_layers module objects (other arms' are swapped out). One thread
+drives every arm, so two arms' kernels never run at once; the GPU sees one process, one gloo world, one fabric world, as
+a cyc8 or lr8 run.
+
+Per arm (cyc8_layers.py e1461bb3c061, imported, never edited; CYC8_LAYERS_N = MB8_N): one LayersSeg (its Chain: N + 1
+layers at ctx MB8_CTX, the served page row 25600, picks s1b, ctx x of cyc8's seed), i.e. cyc8's layers segment cut to
+model layers 1..N in served order. Graphs (the same Chain): mix<N> (served order: N/4 full, aux builds at 1, 16),
+mix<N/2> (its first half: the same mix of kinds), sl<N> / sl<N/2> (every layer sliding), fu<N> / fu<N/2> (every layer
+full); the pure graphs have their own copy of K1's scratch (its code prefetch table names the one next kernel).
+us/layer: raw = graph(N) / N; net = (graph(N) - graph(N/2)) / (N/2) (the plan / K1 / graph-launch overhead cancels).
+Steps: hit check (every launcher traced against the arm's cache under RUN_ONLY, no launch) -> warm (cyc8_layers' two
+eager passes; the prefetch table from the code objects THIS arm loaded) -> per graph: eager pass (warm), eager pass
+(digest), capture, one replay (digest) -> visits A B .. B A x MB8_ROUNDS: per graph a barrier, MB8_LEAD untimed replays,
+MB8_REPS back-to-back replays timed by events (cyc8's form) -> rank 0: the slowest rank a replay, p50 / p90 a visit,
+the median over visits an arm; D vs the kit's base; the base's A-A (first half of its visits vs the second).
+Gates: KEYSRC / DIGEST_MISMATCH (vs the kit base, every graph) / EAGER_REPLAY_DIFF / digests not equal on every rank /
+guard error words after any visit -> ARM_INVALID (a base: FAIL); arm trace keys == base's -> ARM_NOOP.
+"""
+
+import contextlib
+import hashlib
+import importlib
+import json
+import os
+import re
+import statistics as st
+import sys
+import time
+import traceback
+import types
+from datetime import timedelta
+
+KEEP = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "HIP_VISIBLE_DEVICES",
+        "PYTHONHASHSEED", "PYTHONDONTWRITEBYTECODE", "HSA_DISABLE_COREDUMP_ON_EXCEPTION")  # fmt: skip
+# env names an arm may set differently from the first arm (read by Python at import / call time, not by HIP at init)
+SWITCH = re.compile(r"^(SGLANG_|AITER_|MUSE_|FLYDSL_|TPN_|KT_|VK_|CG_|CYC8_|AG_|LLVM_GFX1250_|COMPILE_|MB8_|NCCL_|XN1_"
+                    r"|CFG_DIR$|PYTHONPATH$|TRITON_CACHE_DIR$|_$|SHLVL$|OLDPWD$)")  # fmt: skip
+OWN_TOP = {"sgl_amd_mono", "cyc8_layers", "contract", "tpnpf", "fkp", "tpn_dist", "conftest"}
+OWN_PREFIX = ("test_muse_spark",)
+ROWS, HIDDEN, PAGE_ROW, SEED = 8, 8192, 25600, 7
+CYC8_LAYERS_MD5 = "e1461bb3c061"
+
+
+def params():
+    e = os.environ.get
+    p = types.SimpleNamespace(
+        N=int(e("MB8_N", "24")), reps=int(e("MB8_REPS", "100")), rounds=int(e("MB8_ROUNDS", "2")),
+        lead=int(e("MB8_LEAD", "3")), ctx=int(e("MB8_CTX", "120720")), wall_s=float(e("MB8_WALL_S", "1500")),
+        graphs=[g for g in e("MB8_GRAPHS", "mix,mxa,sl,fu").split(",") if g], min_free_gb=float(e("MB8_MIN_FREE_GB", "60")),
+    )  # fmt: skip
+    if p.N < 4 or p.N % 2 or p.N > 60:
+        raise SystemExit(f"MB8 FAIL MB8_N={p.N}: even, 4..60")
+    if "mix" not in p.graphs or set(p.graphs) - {"mix", "mxa", "alx", "sl", "fu"}:
+        raise SystemExit(f"MB8 FAIL MB8_GRAPHS={p.graphs}: mix plus any of mxa, alx, sl, fu")
+    return p
+
+
+def gnames(P):
+    return [f"{g}{n}" for g in P.graphs for n in (P.N, P.N // 2)]
+
+
+def md5_12(path):
+    with open(path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()[:12]
+
+
+# ------------------------------------------------------------------ statistics (pure Python: --selftest on any box)
+def pct(v, q):
+    s = sorted(v)
+    return s[min(len(s) - 1, max(0, int(round(q / 100.0 * (len(s) - 1)))))] if s else float("nan")
+
+
+def slow_series(per_rank):
+    """[ms a replay, the slowest rank] from every rank's list of replay ms (the same replays, in order)."""
+    n = min(len(x) for x in per_rank)
+    return [max(x[i] for x in per_rank) for i in range(n)]
+
+
+def arm_table(every, arm_i, P):
+    """{graph: {"vp50": [p50 a visit], "vp90": [...]}} of one arm from every rank's times (slowest rank a replay)."""
+    out = {}
+    for g in gnames(P):
+        pre = f"{arm_i}|{g}|"
+        vis = sorted({int(k.rsplit("|", 1)[1]) for k in every[0]["times"] if k.startswith(pre)})
+        vp50, vp90 = [], []
+        for v in vis:
+            per = [d["times"].get(f"{pre}{v}") for d in every]
+            if any(x is None or not x for x in per):
+                continue
+            s = slow_series(per)
+            vp50.append(pct(s, 50))
+            vp90.append(pct(s, 90))
+        out[g] = {"vp50": vp50, "vp90": vp90}
+    return out
+
+
+def layer_numbers(tab, P):
+    """{kind: {"raw": us/layer, "net": us/layer, "raw_v": [a visit], "net_v": [a visit], "p90_raw": us/layer}} from an
+    arm's table: raw = graph(N) / N, net = (graph(N) - graph(N/2)) / (N/2), the median over visits."""
+    N, H = P.N, P.N // 2
+    out = {}
+    for k in P.graphs:
+        a, b = tab.get(f"{k}{N}", {}), tab.get(f"{k}{H}", {})
+        av, bv = a.get("vp50", []), b.get("vp50", [])
+        if not av:
+            continue
+        raw_v = [x * 1000.0 / N for x in av]
+        net_v = [(x - y) * 1000.0 / (N - H) for x, y in zip(av, bv)]
+        out[k] = {"raw": st.median(raw_v), "net": st.median(net_v) if net_v else float("nan"), "raw_v": raw_v,
+                  "net_v": net_v, "p90_raw": st.median(a["vp90"]) * 1000.0 / N}  # fmt: skip
+    return out
+
+
+def aa(vals):
+    """A-A of a base's visits: median(first half) - median(second half); None below 2 visits."""
+    if len(vals) < 2:
+        return None
+    h = len(vals) // 2
+    return st.median(vals[:h]) - st.median(vals[h:])
+
+
+def spread(vals):
+    return (max(vals) - min(vals)) if len(vals) >= 2 else 0.0
+
+
+def judge(d, aa_b, sp_a, sp_b):
+    """(mb8 verdict, METHOD verdict): beyond mb8's own noise max(2|A-A|, arm spread, base spread); METHOD §5: beyond
+    max(0.7 us/layer, 2|A-A|)."""
+    a = abs(aa_b) if aa_b is not None else 0.0
+    own = max(2 * a, sp_a, sp_b)
+    meth = max(0.7, 2 * a)
+    return ("BEYOND" if abs(d) > own else "within"), ("BEYOND" if abs(d) > meth else "within"), own
+
+
+def visit_order(n_arms, rounds):
+    """A B .. Z Z .. B A, ``rounds`` times."""
+    one = list(range(n_arms)) + list(range(n_arms))[::-1]
+    return one * rounds
+
+
+# ------------------------------------------------------------------ the run (GPU)
+class Arm:
+    def __init__(self, i, tag, name, env_file, cache):
+        self.i, self.tag, self.name, self.cache = i, tag, name, cache
+        self.id = f"{tag}:{name}"
+        with open(env_file) as f:
+            self.env = json.load(f)
+        self.tree, self.home = self.env["MB8_TREE"], self.env["MB8_CYC8_HOME"]
+        self.paths = [self.home, os.path.join(self.tree, "test", "kernels"), self.tree, "/k/pylib"]
+        self.mods = {}
+        self.ok, self.why, self.flags = True, "", []
+        self.seg, self.lists, self.bufs, self.graphs = None, {}, {}, {}
+        self.dig, self.keysrc, self.objkeys, self.phase_s, self.pf, self.digf = {}, [], {}, {}, {}, {}
+        self.objfiles = {}
+        self.base = None
+
+    def bad(self, why):
+        if self.ok:
+            self.ok, self.why = False, why
+
+
+ROOTS = []  # every arm's tree, cyc8 home, plus the TP8K S4 module dir: a module file under one is an arm's
+KEEPV = {}
+
+
+def _owned(name, mod):
+    top = name.split(".", 1)[0]
+    if top in OWN_TOP or name.startswith(OWN_PREFIX):
+        return True
+    f = getattr(mod, "__file__", None) if mod is not None else None
+    return bool(f) and any(f.startswith(r.rstrip("/") + "/") for r in ROOTS)
+
+
+def _arm_path(p):
+    return any(p == r.rstrip("/") or p.startswith(r.rstrip("/") + "/") for r in ROOTS)
+
+
+def _evict():
+    for n in list(sys.modules):
+        if _owned(n, sys.modules.get(n)):
+            del sys.modules[n]
+
+
+@contextlib.contextmanager
+def ns(A):
+    """Arm A's namespace: its env, its sys.path head, its module objects (the modules it imports are kept for it)."""
+    saved_env, saved_path = dict(os.environ), list(sys.path)
+    _evict()
+    sys.modules.update(A.mods)
+    os.environ.clear()
+    os.environ.update(A.env)
+    os.environ.update(KEEPV)
+    sys.path[:] = A.paths + [p for p in saved_path if not _arm_path(p) and p not in A.paths]
+    importlib.invalidate_caches()
+    try:
+        yield
+    finally:
+        for n, m in list(sys.modules.items()):
+            if m is not None and _owned(n, m):
+                A.mods[n] = m
+        _evict()
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.path[:] = saved_path
+
+
+class Run:
+    def __init__(self, P):
+        import torch
+        import torch.distributed as dist
+
+        self.torch, self.dist, self.P = torch, dist, P
+        self.rank, self.local, self.world = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
+        torch.cuda.set_device(self.local)
+        self.dev = torch.device("cuda", self.local)
+        self.t0 = time.time()
+        dist.init_process_group("gloo", rank=self.rank, world_size=self.world,
+                                timeout=timedelta(seconds=float(os.environ.get("MUSE_GLOO_TIMEOUT_S", "240"))))  # fmt: skip
+        self.group = dist.group.WORLD
+
+    def say(self, msg, every=False):
+        if self.rank == 0 or every:
+            print(f"MB8 {'' if self.rank == 0 else f'r{self.rank} '}{time.strftime('%H:%M:%S', time.gmtime())} {msg}",
+                  flush=True)  # fmt: skip
+
+    def agree(self, ok):
+        t = self.torch.tensor([1 if ok else 0], dtype=self.torch.int32)
+        self.dist.all_reduce(t, op=self.dist.ReduceOp.MIN, group=self.group)
+        return bool(t.item())
+
+    def within(self, need_s):
+        return self.agree(time.time() - self.t0 + need_s <= self.P.wall_s)
+
+    def sync_barrier(self):
+        self.torch.cuda.synchronize()
+        self.dist.barrier(group=self.group)
+
+    def gather(self, obj):
+        every = [None] * self.world
+        self.dist.all_gather_object(every, obj, group=self.group)
+        return every
+
+
+def guarded(fn, *a):
+    try:
+        fn(*a)
+        return True, ""
+    except KeyboardInterrupt:
+        raise
+    except BaseException as ex:  # noqa: BLE001  (SystemExit: the harness's host refusals)
+        return False, f"{type(ex).__name__}: {ex}\n{traceback.format_exc()}"
+
+
+def phase(R, A, name, fn):
+    """Every rank runs fn in A's namespace; all agree. -> True iff it passed on every rank (else A is invalid)."""
+    t = time.time()
+    with ns(A):
+        ok, why = guarded(fn)
+    A.phase_s[name] = round(time.time() - t, 1)
+    if not ok:
+        R.say(f"ARM {A.id} {name} FAILED on this rank: {why[-1500:]}", every=True)
+    if not R.agree(ok):
+        A.bad(f"{name}: " + (why.splitlines()[0][:200] if not ok else "failed on another rank"))
+        return False
+    return True
+
+
+def launch(R, seg, calls, stream):
+    """cyc8_layers.LayersSeg.launch over ``calls``: the stream reset, the calls, the epoch bump. Capturable."""
+    torch = R.torch
+    C = seg.C
+    with torch.cuda.stream(stream):
+        C.res.copy_(C.res0)
+        for fast, args in calls:
+            fast(*args, stream=stream)
+        seg.epoch[0].add_(1)
+
+
+def eager(R, seg, calls):
+    torch = R.torch
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    launch(R, seg, calls, s)
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+
+
+def capture(R, seg, calls):
+    torch = R.torch
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s):
+        with torch.cuda.graph(g, stream=s):
+            launch(R, seg, calls, s)
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+    return g
+
+
+def record_pure(seg, kind, buf):
+    """The chain's launches with every layer of ``kind``."""
+    return record_kinds(seg, lambda li: kind, buf)
+
+
+def all_aux(seg, calls, CL):
+    """(alx) ``calls`` (a served-order record_kinds chain) with EVERY merged launch on its kind's aux build: a capture
+    layer's arg_pad = its slot in the aux rows (as LayersSeg._record), every other layer's arg_pad = 0 (``ffn.store_aux``:
+    "0: the layer captures nothing"). One code object a kind, so the served order switches objects only at kind changes
+    (and not at all with a one-object dual build)."""
+    n0 = len(calls) - seg.T.LAYERS
+    out = list(calls[:n0])
+    for li, (f, args) in enumerate(calls[n0:]):
+        name = f.name + "_aux"
+        fa = seg.L.get(name)
+        if fa is None:
+            raise RuntimeError(f"mb8 alx: no aux build {name} ({sorted(seg.L)})")
+        names = fa.names()
+        if len(names) != len(args):
+            raise RuntimeError(f"mb8 alx: {name} takes {len(names)} args, {f.name} was recorded with {len(args)}")
+        pad = names.index("arg_pad")
+        if args[pad] != 0:
+            raise RuntimeError(f"mb8 alx: layer {CL.FIRST + li} arg_pad {args[pad]:#x} already taken (fold?)")
+        m = CL.FIRST + li
+        at = seg.aux_buf.data_ptr() + seg.aux_all.index(m) * CL.HIDDEN * 2 if m in seg.aux else 0
+        out.append((fa, args[:pad] + (at,) + args[pad + 1 :]))
+    return out
+
+
+def record_kinds(seg, kind_of, buf):
+    """The chain's launches with chain layer li of kind ``kind_of(li)`` (li = 0 .. LAYERS: the last is the tail K1's
+    target), every merged launch on its kind's plain build (no aux / capture builds), K1's scratch = ``buf`` (its own
+    code prefetch table); the harness's own _plan / _k1 / _merged(split=True), as LayersSeg._record, against a
+    recording table. -> [(_Fast, args)]"""
+    T, C = seg.T, seg.C
+    rec = []
+
+    class _Rec:
+        def __init__(self, name):
+            self.name = name
+
+        def __call__(self, *args, stream=None):
+            rec.append((self.name, args))
+
+    class _K(dict):
+        def __missing__(self, k):
+            return _Rec(k)
+
+    K = _K()
+    lk, k1s = T.lkind, C.scratch_k1
+    T.lkind = kind_of
+    C.scratch_k1 = buf
+    try:
+        if seg.opts["plan_in"]:
+            T._plan(K, C, None)
+        if seg.k1_first:
+            T._k1(K, C, seg.x, C.layers[0], seg.epoch, T.LAYER0, None)
+        for li in range(T.LAYERS):
+            T._merged(K, C, li, seg.epoch, None, seg.pshard, split=True)
+    finally:
+        T.lkind, C.scratch_k1 = lk, k1s
+    calls = []
+    for name, args in rec:
+        if name not in seg.L:
+            raise RuntimeError(f"mb8: a recorded chain launched {name!r}, not built ({sorted(seg.L)})")
+        f = seg.L[name]
+        if len(args) != len(f.names()):
+            raise RuntimeError(f"mb8: {name} recorded {len(args)} args, its launcher takes {len(f.names())}")
+        calls.append((f, args))
+    want = [f.name for f, _ in seg.calls[: len(calls) - T.LAYERS]] + [f"layer_{kind_of(li)[0]}" for li in range(T.LAYERS)]
+    if [f.name for f, _ in calls] != want:
+        raise RuntimeError(f"mb8: a recorded chain's launch order {[f.name for f, _ in calls][:6]}.. is not {want[:6]}..")
+    return calls
+
+
+def pf_real_own(R, seg, A, before, CL):
+    """cyc8_layers' _pf_real with the lookup restricted to the code objects THIS arm loaded (the loaded list minus
+    ``before``): with several arms in a process the same symbol is loaded once an arm, so the global lookup would
+    find several and leave every entry on the stand-in. Also fills the pure graphs' tables (one next kernel)."""
+    torch = R.torch
+    from sgl_amd_mono.common.code_addr import all_kernels
+    from sgl_amd_mono.muse_spark.gfx1250.layer import pf_entry
+
+    new = {}
+    for k, vs in all_kernels().items():
+        v = [x for x in vs if tuple(x) not in before.get(k, set())]
+        if v:
+            new[k] = v
+    code, why = {}, {}
+    for name, f in seg.L.items():
+        arts = list(getattr(f.launch, "_mem_cache", {}).values())
+        m = re.search(r"(muse_spark_layer\w*)", getattr(arts[0], "_ir_text", "")) if arts else None
+        hits = [v for k, v in new.items() if m and m.group(1) in k]
+        if len(hits) == 1 and len(hits[0]) == 1:
+            code[name] = f.code = tuple(hits[0][0])
+        elif name.startswith("layer_"):
+            why[name] = "no ir" if m is None else f"hits {[len(h) for h in hits]}"
+    A.pf["code"] = {n: [hex(c[0]), c[1]] for n, c in code.items()}
+
+    def put(buf, li, c):
+        off = pf_entry(seg.S, CL.FIRST + li)
+        buf[off : off + 16].copy_(torch.tensor([c[0], c[1]], dtype=torch.int64).view(torch.uint8).to(seg.dev))
+
+    merged = [f for f, _ in seg.calls if f.name.startswith("layer_")]
+    n = 0
+    for li in range(len(merged) - 1):
+        if merged[li + 1].name in code:
+            put(seg.C.scratch_k1, li, code[merged[li + 1].name])
+            n += 1
+    seg.pf_mode = f"real {n}/{len(merged) - 1}" + ("" if n == len(merged) - 1 else f" (missing: {why})")
+    A.pf["mix"] = seg.pf_mode
+    for gk, buf in A.bufs.items():  # (sl / fu / mxa: their own tables, entry li = the plain build of layer li + 1's kind)
+        k = 0
+        for li in range(len(merged) - 1):
+            c = code.get(f"layer_{A.kind_of[gk](li + 1)[0]}" + ("_aux" if gk == "alx" else ""))
+            if c is not None:
+                put(buf, li, c)
+                k += 1
+        A.pf[gk] = f"real {k}/{len(merged) - 1}"
+    torch.cuda.synchronize()
+
+
+def obj_file(f):
+    """(cache file, md5 12) of the artifact a launcher's hit check loaded: <FLYDSL_RUNTIME_CACHE_DIR>/<kernel>/<disk
+    key>.pkl, i.e. the kit's cache entry (kc.sh's cache digest hashes these files). ("?", why) if not resolvable."""
+    try:
+        from flydsl.compiler import jit_function as JF
+
+        keys = list(getattr(f.launch, "_mem_cache", {}).keys())
+        cm = getattr(f.launch, "cache_manager", None)
+        if len(keys) != 1 or cm is None:
+            return ("?", f"keys {len(keys)} manager {cm is not None}")
+        path = cm._cache_file(JF._disk_cache_key(keys[0]))
+        return (f"{os.path.basename(os.path.dirname(str(path)))}/{os.path.basename(str(path))}", md5_12(str(path)))
+    except Exception as ex:  # noqa: BLE001  (a report only: never fails the arm)
+        return ("?", f"{type(ex).__name__}: {ex}"[:80])
+
+
+def setup_arm(R, A, P):
+    torch = R.torch
+
+    def imp():
+        os.environ["CYC8_LAYERS_N"] = str(P.N)
+        import cyc8_layers as CL
+
+        if os.path.dirname(os.path.abspath(CL.__file__)) != os.path.abspath(A.home) or md5_12(CL.__file__) != CYC8_LAYERS_MD5:
+            raise RuntimeError(f"mb8: imported {CL.__file__} (md5 {md5_12(CL.__file__)}), want {A.home} {CYC8_LAYERS_MD5}")
+        A.CL = CL
+        log0 = CL._log
+
+        def _log(rank, msg, all_ranks=False):
+            if "KEYSRC" in msg:
+                A.keysrc.append(msg[:300])
+            log0(rank, msg, all_ranks)
+
+        CL._log = _log
+
+    def seg():
+        CL = A.CL
+        os.environ["CYC8_LAYERS_N"] = str(P.N)
+        g = torch.Generator(device=R.dev).manual_seed(SEED * 1000 + 11)  # (cyc8's ctx x: the same on every rank)
+        x = torch.randn(ROWS, HIDDEN, device=R.dev, generator=g).to(torch.bfloat16).contiguous()
+        ctx = {
+            "rank": R.rank, "world": R.world, "local_rank": R.local, "device": R.dev, "group": R.group, "tp": 8, "ep": 8,
+            "npes": 8, "rows": ROWS, "ctx_len": P.ctx, "seed": SEED, "deadline_s": 5.0,
+            "picks": os.environ.get("MUSE_PICKS_HOT") or "/k/picks_s1b.npz", "x": x, "segs": ["layers"],
+            "segs_live": {}, "page_row": PAGE_ROW, "point": "mb8",
+        }  # fmt: skip
+        A.seg = CL.LayersSeg(ctx)
+        A.x = x
+        if A.seg.units != P.N:
+            raise RuntimeError(f"mb8: LayersSeg units {A.seg.units} != MB8_N {P.N}")
+
+    def hit():
+        """Every launcher traced against the arm's cache, RUN_ONLY, no engine / launch: a miss raises here on every
+        rank alike, before any kernel of the arm runs. Records each launcher's trace key (ARM_NOOP check)."""
+        seen = set()
+        for name in sorted(A.seg.L):
+            f = A.seg.L[name]
+            if id(f) in seen:
+                continue
+            seen.add(id(f))
+            f.launch._compile_only(*([0] * len(f.names())))
+            keys = list(getattr(f.launch, "_mem_cache", {}).keys())
+            A.objkeys[name] = hashlib.sha1(repr(keys).encode()).hexdigest()[:12] if keys else "none"
+            A.objfiles[name] = obj_file(f)
+
+    def rec():
+        seg = A.seg
+        A.n0 = len(seg.calls) - seg.T.LAYERS
+        A.lists = {"mix": seg.calls}
+        A.bufs, A.kind_of = {}, {}
+        served = {li: k for li, _, k in A.CL.served_order()}  # (li 0 .. N: the tail K1's target included)
+        A.kind_of["mxa"] = lambda li: served[li]
+        A.kind_of["sl"] = lambda li: "sliding"
+        A.kind_of["fu"] = lambda li: "full"
+        A.kind_of["alx"] = A.kind_of["mxa"]
+        for gk, kind in (("mxa", None), ("alx", None), ("sl", "sliding"), ("fu", "full")):
+            if gk in P.graphs:
+                buf = seg.C.scratch_k1.clone()  # (before any launch: zeros + the stand-in prefetch entries)
+                A.bufs[gk] = buf
+                A.lists[gk] = record_kinds(seg, A.kind_of[gk], buf)
+                if gk == "alx":
+                    A.lists[gk] = all_aux(seg, A.lists[gk], A.CL)
+
+    def warm():
+        from sgl_amd_mono.common.code_addr import all_kernels
+
+        before = {k: {tuple(x) for x in v} for k, v in all_kernels().items()}
+        seg = A.seg
+        seg._pf_real = types.MethodType(lambda self: pf_real_own(R, self, A, before, A.CL), seg)
+        seg.warm()
+
+    def graphs():
+        """Every rank runs every graph's passes whatever its guard words say (a raise mid-phase on one rank would
+        leave the others launching alone); the errors are raised after the last graph."""
+        seg, H = A.seg, P.N // 2
+        bad = []
+        for gk in P.graphs:
+            calls = A.lists[gk]
+            for n in (P.N, H):
+                gname = f"{gk}{n}"
+                cl = calls[: A.n0 + n]
+                R.sync_barrier()
+                eager(R, seg, cl)  # (warm: the pure graphs' first passes)
+                R.sync_barrier()
+                eager(R, seg, cl)
+                de = seg.digest()
+                e = seg.errs()
+                if any(e):
+                    bad.append(f"guard errors {e} after the eager pass of {gname}")
+                R.sync_barrier()
+                g = capture(R, seg, cl)
+                R.sync_barrier()
+                g.replay()
+                torch.cuda.synchronize()
+                dr = seg.digest()
+                # (lr8 / lrcmp's strict form, from the same first replay: tpn_dist's DIGESTS fields, 12 hex each)
+                T_, C_, S_ = seg.T, seg.C, seg.S
+                A.digf[gname] = {n: T_._digest(t)[:12] for n, t in (("attn_in", C_.attn_in[:S_]), ("ids", C_.ids[:S_]),
+                                                                     ("res", C_.res), ("scores", C_.scores[:S_]))}  # fmt: skip
+                e = seg.errs()
+                if any(e):
+                    bad.append(f"guard errors {e} after the first replay of {gname}")
+                A.graphs[gname] = g
+                A.dig[gname] = [de, dr]
+        if bad:
+            raise RuntimeError("; ".join(bad[:4]))
+
+    t0 = time.time()
+    free = torch.cuda.mem_get_info()[0] / 2**30
+    if not R.agree(free >= P.min_free_gb):
+        A.bad(f"nomem: {free:.0f} GiB free < {P.min_free_gb:.0f} on some rank")
+        return
+    for name, fn in (("import", imp), ("seg", seg), ("hit", hit), ("record", rec), ("warm", warm), ("graphs", graphs)):
+        if not phase(R, A, name, fn):
+            return
+    A.phase_s["total"] = round(time.time() - t0, 1)
+    if A.keysrc:
+        A.flags.append("KEYSRC")
+
+
+def timed(R, g, reps, lead):
+    torch = R.torch
+    for _ in range(lead):
+        g.replay()
+    ev = [torch.cuda.Event(enable_timing=True) for _ in range(reps + 1)]
+    ev[0].record()
+    for i in range(reps):
+        g.replay()
+        ev[i + 1].record()
+    ev[-1].synchronize()
+    return [round(ev[i].elapsed_time(ev[i + 1]), 5) for i in range(reps)]
+
+
+def teardown(R, arms):
+    torch = R.torch
+    for A in arms:
+        A.graphs.clear()
+    guarded(torch.cuda.synchronize)
+    guarded(R.dist.barrier)
+    mask = sum(1 << A.i for A in arms if A.seg is not None)
+    t = torch.tensor([mask, -mask], dtype=torch.int64)
+    R.dist.all_reduce(t, op=R.dist.ReduceOp.MIN, group=R.group)
+    same = int(t[0]) == -int(t[1])  # (every rank holds the same live arms: their closes are collective)
+    for A in reversed(arms):  # (every rank, every arm, the same order: release_fabric is collective)
+        with ns(A):
+            if same and A.seg is not None:
+                ok, why = guarded(A.seg.close)
+                if not ok:
+                    R.say(f"close {A.id}: {why[-400:]}", every=True)
+            ok, why = guarded(lambda: __import__("sgl_amd_mono.common.peer", fromlist=["peer"]).release_fabric(R.group))
+            if not ok:
+                R.say(f"release_fabric {A.id}: {why[-400:]}", every=True)
+        A.seg = None
+
+
+def summarize(R, every, arms, P, setup_s, measure_s):
+    """Rank 0: the lines and result.json. -> rc (0 unless a base is invalid or missing)."""
+    by_rank = sorted(every, key=lambda d: d["rank"])
+    out = {"params": vars(P), "arms": [], "setup_s": setup_s, "measure_s": measure_s}
+    nums, rc = {}, 0
+    for A in arms:
+        mine = [d["arms"][A.i] for d in by_rank]
+        ok = all(m["ok"] for m in mine)
+        why = next((m["why"] for m in mine if m["why"]), "")
+        flags = sorted({f for m in mine for f in m["flags"]})
+        dig = mine[0]["dig"]
+        req = {g: len({json.dumps(m["dig"].get(g)) for m in mine}) == 1 for g in dig}
+        eer = {g: all((m["dig"].get(g) or [0, 1])[0] == (m["dig"].get(g) or [0, 1])[1] for m in mine) for g in dig}
+        if ok and not all(req.values()):
+            ok, why = False, f"digests not equal on every rank: {[g for g, v in req.items() if not v]}"
+        if ok and not all(eer.values()):
+            ok, why = False, f"EAGER_REPLAY_DIFF {[g for g, v in eer.items() if not v]}"
+        tab = arm_table(by_rank, A.i, P) if ok or mine[0]["measured"] else {}
+        ln = layer_numbers(tab, P) if tab else {}
+        nums[A.i] = ln
+        digf = mine[0].get("digf", {})
+        req.update({g: req.get(g, True) and len({json.dumps(m.get("digf", {}).get(g), sort_keys=True) for m in mine}) == 1
+                    for g in digf})  # fmt: skip
+        if ok and not all(req.values()):
+            ok, why = False, f"digests not equal on every rank: {[g for g, v in req.items() if not v]}"
+        rec = {"id": A.id, "ok": ok, "why": why, "flags": flags, "dig": dig, "digf": digf, "req": req, "eer": eer,
+               "phase_s": mine[0]["phase_s"],
+               "objkeys": mine[0]["objkeys"], "objfiles": mine[0].get("objfiles", {}), "pf": mine[0]["pf"], "keysrc": mine[0]["keysrc"][:4], "tab": tab,
+               "layers": ln}  # fmt: skip
+        A.res = rec
+        out["arms"].append(rec)
+    for A in arms:  # vs the kit base: digests, trace keys
+        B = A.base
+        if A is B:
+            continue
+        if A.res["ok"] and B.res["ok"]:
+            bad = [g for g in A.res["dig"] if (A.res["dig"][g] or [None, None])[1] != (B.res["dig"].get(g) or [None, None])[1]
+                   or A.res["digf"].get(g) != B.res["digf"].get(g)]
+            if bad:
+                A.res["ok"], A.res["why"] = False, f"DIGEST_MISMATCH vs {B.id} {bad}"
+        lk = {n: k for n, k in A.res["objkeys"].items() if n.startswith("layer_")}
+        lo = {n: k[1] for n, k in A.res["objfiles"].items() if n.startswith("layer_") and k[0] != "?"}
+        if lk and (lk == {n: k for n, k in B.res["objkeys"].items() if n.startswith("layer_")}
+                   or (lo and lo == {n: k[1] for n, k in B.res["objfiles"].items() if n.startswith("layer_") and k[0] != "?"})):
+            A.res["flags"].append("ARM_NOOP")
+    for A in arms:  # mxa / alx run the same arithmetic as mix (the capture only writes the aux rows): digests equal
+        df = A.res.get("digf", {})
+        for g in [g for g in df if g[:3] in ("mxa", "alx")]:
+            ref = df.get("mix" + g[3:])
+            if ref is not None and df[g] != ref:
+                A.res["flags"].append(f"AUXEQ_DIFF:{g}")
+    for A in arms:
+        r = A.res
+        st_ = "ok" if r["ok"] else "ARM_INVALID"
+        R.say(f"SETUP {A.id} {st_} phase_s {json.dumps(r['phase_s'])} pf {json.dumps({k: v for k, v in r['pf'].items() if k != 'code'})} "
+              f"keys {json.dumps(r['objkeys'], sort_keys=True)}{' flags ' + ','.join(r['flags']) if r['flags'] else ''}"
+              f"{' why ' + r['why'][:200] if r['why'] else ''}")  # fmt: skip
+        if r.get("objfiles"):
+            R.say(f"OBJ {A.id} cache {A.cache} " + " ".join(f"{n}={v[0]}:{v[1]}" for n, v in sorted(r["objfiles"].items())))
+        if r["dig"]:
+            R.say(f"DIGEST {A.id} " + " ".join(f"{g}={(d or [None, None])[1]}" for g, d in sorted(r["dig"].items())))
+        for g, d in sorted(r.get("digf", {}).items()):
+            R.say(f"DIGEST {A.id} {g} first_replay digest={json.dumps(d, sort_keys=True)} eager_eq={r['eer'].get(g)} "
+                  f"digests_equal={r['req'].get(g)}")  # fmt: skip
+        for k, v in r["layers"].items():
+            R.say(f"ARM {A.id} {k} us_per_layer net {v['net']:.2f} raw {v['raw']:.2f} p90raw {v['p90_raw']:.2f} "
+                  f"net_visits {[round(x, 2) for x in v['net_v']]} raw_visits {[round(x, 2) for x in v['raw_v']]}")  # fmt: skip
+    for A in arms:
+        B, r = A.base, A.res
+        if A is B:
+            if not r["ok"] or not r["layers"]:
+                R.say(f"BASE_INVALID {A.id}: {r['why'][:300]}")
+                rc = 1
+            continue
+        if not r["layers"] or not B.res["layers"]:
+            R.say(f"ARM_INVALID {A.id}: {r['why'][:300] or 'not measured'}")
+            continue
+        parts = []
+        for k in P.graphs:
+            a, b = r["layers"].get(k), B.res["layers"].get(k)
+            if not a or not b:
+                continue
+            for form in ("net", "raw"):
+                d = a[form] - b[form]
+                aa_b = aa(b[f"{form}_v"])
+                v_own, v_meth, noise = judge(d, aa_b, spread(a[f"{form}_v"]), spread(b[f"{form}_v"]))
+                if form == "raw":  # (calibration mb8cal2_2140: raw = graph(N) / N tracks cyc8's per-layer deltas; net is noisier)
+                    parts.append(f"{k} {d:+.2f} (net {a['net'] - b['net']:+.2f}) A-A {aa_b if aa_b is None else round(aa_b, 2)} "
+                                 f"noise {noise:.2f} {v_own} method {v_meth}")  # fmt: skip
+                r.setdefault("D", {})[f"{k}_{form}"] = {"d": d, "aa": aa_b, "noise": noise, "mb8": v_own, "method": v_meth}
+        tag = "D" if r["ok"] else "D_INVALID"
+        R.say(f"{tag} {A.id} - {B.id} us_per_layer | " + " | ".join(parts) + (f" | why {r['why'][:160]}" if not r["ok"] else "")
+              + (f" | flags {','.join(r['flags'])}" if r["flags"] else ""))  # fmt: skip
+        if not r["ok"]:
+            R.say(f"ARM_INVALID {A.id}: {r['why'][:300]}")
+    for A in arms:  # the base's A-A lines
+        if A is A.base and A.res["layers"]:
+            R.say(f"AA {A.id} us_per_layer " + " | ".join(f"{k} net {aa(v['net_v']) if aa(v['net_v']) is None else round(aa(v['net_v']), 3)} "
+                                             f"raw {aa(v['raw_v']) if aa(v['raw_v']) is None else round(aa(v['raw_v']), 3)}"
+                                             for k, v in A.res["layers"].items()))  # fmt: skip
+    out["rc"] = rc
+    path = os.path.join(sys.argv[1], "result.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(out, f, indent=1, default=str)
+    os.replace(path + ".tmp", path)
+    nbad = sum(1 for A in arms if not A.res["ok"])
+    R.say(f"RESULT mb8 arms={len(arms)} invalid={nbad} N={P.N} reps={P.reps} rounds={P.rounds} ctx={P.ctx} "
+          f"graphs={','.join(P.graphs)} setup_s={setup_s} measure_s={measure_s} out={path} {'PASS' if rc == 0 else 'FAIL'}")  # fmt: skip
+    return rc
+
+
+def load_arms(outd):
+    arms = []
+    with open(os.path.join(outd, "arms.tsv")) as f:
+        for line in f:
+            if line.strip():
+                tag, name, env_file, cache = line.rstrip("\n").split("\t")
+                arms.append(Arm(len(arms), tag, name, env_file, cache))
+    first = {}
+    for A in arms:
+        A.base = first.setdefault(A.tag, A)
+    return arms
+
+
+def main():
+    outd = sys.argv[1]
+    P = params()
+    arms = load_arms(outd)
+    if not arms:
+        raise SystemExit("MB8 FAIL no arms")
+    for A in arms:
+        ROOTS.extend([A.tree, A.home])
+        A.env["CYC8_LAYERS_N"] = str(P.N)  # (cyc8_layers reads it at call time: part of the arm's env)
+    ROOTS.append("/k/tp8k/s4")
+    KEEPV.update({k: os.environ[k] for k in KEEP if k in os.environ})
+    KEEPV["MUSE_LOCAL_RANK"] = os.environ.get("LOCAL_RANK", "0")
+    # the process env: the first arm's (HIP / HSA read theirs at init); an arm whose other env differs is refused
+    env0 = arms[0].env
+    os.environ.clear()
+    os.environ.update(env0)
+    os.environ.update(KEEPV)
+    sys.path[:] = [p for p in sys.path if not _arm_path(p)]
+    if "/k/pylib" not in sys.path:
+        sys.path.insert(0, "/k/pylib")
+    R = Run(P)
+    R.say(f"start world {R.world} rank {R.rank} host {os.uname().nodename} arms {[A.id for A in arms]} N {P.N} reps {P.reps} "
+          f"rounds {P.rounds} ctx {P.ctx} graphs {P.graphs} mb8.py {md5_12(__file__)}")  # fmt: skip
+    for A in arms:
+        diff = sorted(k for k in set(A.env) | set(env0) if not SWITCH.match(k) and k not in KEEP and A.env.get(k) != env0.get(k))
+        if diff:
+            A.bad(f"envproc: process-level env differs from {arms[0].id}: {diff[:8]}")
+    cd = R.gather({A.i: A.env.get("MB8_CDIG", "") for A in arms})
+    for A in arms:
+        if len({d[A.i] for d in cd}) != 1:
+            A.bad(f"cache digests differ across ranks / nodes: {sorted({d[A.i] for d in cd})}")
+    t0 = time.time()
+    for A in arms:
+        if not A.ok:
+            R.say(f"ARM {A.id} skipped: {A.why}")
+            continue
+        if not R.within(120.0):
+            A.bad("wallcap before setup")
+            continue
+        setup_arm(R, A, P)
+        R.say(f"ARM {A.id} set up {'ok' if A.ok else 'INVALID ' + A.why[:200]} in {A.phase_s} pf {A.pf.get('mix')}")
+    setup_s = round(time.time() - t0, 1)
+    # ---- the visits: A B .. B A x rounds, each graph a barrier + lead + reps replays
+    live = [A for A in arms if A.ok and A.graphs]
+    times = {}
+    t1 = time.time()
+    seq = visit_order(len(live), P.rounds)
+    nvis = {}
+    for j in seq:
+        A = live[j]
+        if not A.ok:
+            continue
+        if not R.within(30.0):
+            R.say("wallcap: the visits stop here")
+            break
+        v = nvis.get(A.i, 0)
+        nvis[A.i] = v + 1
+        for g in gnames(P):
+            R.sync_barrier()
+            times[f"{A.i}|{g}|{v}"] = timed(R, A.graphs[g], P.reps, P.lead)
+        R.torch.cuda.synchronize()
+        errs = []
+        with ns(A):
+            ok, why = guarded(lambda: errs.extend(A.seg.errs()))
+        if not R.agree(ok and not any(errs)):
+            A.bad(f"guard errors after visit {v}: {errs} {why[:200]}")
+    measure_s = round(time.time() - t1, 1)
+    mine = {"rank": R.rank, "times": times, "arms": {A.i: {
+        "ok": A.ok, "why": A.why, "flags": A.flags, "dig": A.dig, "digf": A.digf, "phase_s": A.phase_s, "objkeys": A.objkeys,
+        "objfiles": A.objfiles,
+        "pf": A.pf, "keysrc": A.keysrc, "measured": A.i in nvis} for A in arms}}  # fmt: skip
+    every = R.gather(mine)
+    teardown(R, arms)
+    rc, rcs = 0, []
+    if R.rank == 0:
+        ok, why = guarded(lambda: rcs.append(summarize(R, every, arms, P, setup_s, measure_s)))
+        rc = rcs[0] if ok else 2
+        if not ok:
+            R.say(f"SUMMARY_ERROR (rc 2): {why[-2000:]}")
+            with open(os.path.join(outd, "every.json"), "w") as f:  # (the raw numbers survive a summary bug)
+                json.dump(every, f, default=str)
+    t = R.torch.tensor([rc], dtype=R.torch.int32)
+    R.dist.broadcast(t, src=0, group=R.group)
+    R.dist.barrier(group=R.group)
+    R.dist.destroy_process_group()
+    return int(t.item())
+
+
+def selftest():
+    """CPU: the statistics on synthetic numbers (no torch)."""
+    P = types.SimpleNamespace(N=24, graphs=["mix", "sl", "fu"])
+    # arm 0 (base) mix24 = 1.760 ms, mix12 = 0.890 ms; arm 1 + 6.2 us a layer net; rank 3 the slow one
+    every = []
+    for r in range(8):
+        t = {}
+        for ai, add in ((0, 0.0), (1, 0.0062)):
+            for v in range(4):
+                for g, base, n in (("mix24", 1.760, 24), ("mix12", 0.890, 12), ("sl24", 1.6, 24), ("sl12", 0.81, 12),
+                                   ("fu24", 2.2, 24), ("fu12", 1.11, 12)):  # fmt: skip
+                    x = base + add * n + (0.002 if r == 3 else 0.0) + 0.0005 * v
+                    t[f"{ai}|{g}|{v}"] = [x + 0.0001 * (i % 5) for i in range(100)]
+        every.append({"rank": r, "times": t})
+    tab0, tab1 = arm_table(every, 0, P), arm_table(every, 1, P)
+    l0, l1 = layer_numbers(tab0, P), layer_numbers(tab1, P)
+    d = l1["mix"]["net"] - l0["mix"]["net"]
+    assert abs(d - 6.2) < 1e-6, d
+    assert abs(l0["mix"]["raw"] - (1.762 + 0.0002 + 0.00075) * 1000 / 24) < 0.05, l0["mix"]
+    assert visit_order(3, 2) == [0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 1, 0]
+    assert aa([1.0, 2.0, 3.0, 4.0]) == -2.0
+    print(judge(6.2, 0.05, 0.1, 0.1), judge(0.3, 0.05, 0.1, 0.1))
+    assert judge(6.2, 0.05, 0.1, 0.1)[0] == "BEYOND" and judge(0.3, 0.05, 0.1, 0.1)[1] == "within"
+    assert _owned("sgl_amd_mono.common.peer", None) and not _owned("contextlib", None) and _owned("test_muse_spark_k3_gfx1250", None)
+    assert SWITCH.match("SGLANG_AMD_MONO_UNP_FULL") and not SWITCH.match("HSA_XNACK") and SWITCH.match("CFG_DIR")
+    print("selftest ok", round(d, 3), {k: round(v["net"], 3) for k, v in l0.items()})
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+        sys.exit(0)
+    sys.exit(main())

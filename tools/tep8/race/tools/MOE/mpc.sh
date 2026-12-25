@@ -1,0 +1,23 @@
+#!/bin/bash
+# MOE local CPU pre-check (copy of ATTN apc.sh) (workstation FlyDSL 0.5.0, format=isa; an L0 screen, not the gate). MONO-B's mbpc.sh form.
+# usage: apc.sh <name> <tree> <kind: sliding|full> "<extra env words>"   key = keys_tep8.sh v2 T8 (served word) + kind + extra
+set -u
+N=$1; TREE=$2; KIND=$3; EXTRA=${4:-}
+TC=${WS}/tp4mono/campaign/lanes/MONO-B/tc
+AT=${WS}/tp4mono/campaign/tep8/race/MOE/tc
+HC="SGLANG_AMD_MONO_K3_WAVE=2 SGLANG_AMD_MONO_K3_PFX=2 SGLANG_AMD_MONO_ATTN_PLAN=0 SGLANG_AMD_MONO_MUSE_K1_RV=1 SGLANG_AMD_MONO_MUSE_ROT=0 SGLANG_AMD_MONO_K1_XDAF=2 SGLANG_AMD_MONO_K1_RES=0 SGLANG_AMD_MONO_MUSE_NOVOPD=1 SGLANG_AMD_MONO_MUSE_MGAP=1 MUSE_RSKIP=1 MUSE_RW_EARLY=1 MUSE_OG_TAG=1 MUSE_MSPLIT=2 MUSE_OG_SKEW=1 MUSE_BFREE=1 MUSE_PSHARD=1 MUSE_PF=1 KT_FKIND=full VK_FKP=0736"
+KN="SGLANG_AMD_MONO_UNP_FULL=0 SGLANG_AMD_MONO_K3_YD=0 SGLANG_AMD_MONO_K1_HPF=0 SGLANG_AMD_MONO_K1_HGAP=0 SGLANG_AMD_MONO_K1_XGAP=0 SGLANG_AMD_MONO_K1_XPF=0 SGLANG_AMD_MONO_K1_HPIPE=0 SGLANG_AMD_MONO_K1_PACK=0 SGLANG_AMD_MONO_K1_DOM=0 SGLANG_AMD_MONO_K1_RS=0 SGLANG_AMD_MONO_K1_XA=0 SGLANG_AMD_MONO_K1_WL=0 SGLANG_AMD_MONO_K1_FPL=0 SGLANG_AMD_MONO_MUSE_K3_PLANREG=1 SGLANG_AMD_MONO_K3_DNPRE=1 SGLANG_AMD_MONO_K3_DNJ=3 SGLANG_AMD_MONO_K3_DIESLOT=1 SGLANG_AMD_MONO_ATTN_LV=276221330495"
+T8="SGLANG_AMD_MONO_MUSE_TP=8 $HC $KN"
+KEY="$T8 MUSE_KIND=$KIND"
+for w in $EXTRA; do k=${w%%=*}; KEY=$(echo " $KEY " | sed "s/ $k=[^ ]*/ /g"); KEY="$KEY $w"; done
+C=$AT/cache/${N}_$(date +%s); mkdir -p $C
+PY=${HOME}/.venvs/tcpu312/bin/python3.12
+L=$AT/logs/${N}.log
+echo "KEY $KEY" > $L
+cd / && env -i HOME=$HOME PATH=/usr/bin:/bin PYTHONHASHSEED=0 PYTHONPATH=$TREE:$TC/pylib:$TC/stub TREE=$TREE \
+  FLYDSL_RUNTIME_CACHE_DIR=$C MONOB_BIN_FORMAT=isa FLYDSL_GPU_ARCH=gfx1250 SGLANG_AMD_MONO_ARCH=gfx1250 SGLANG_AMD_MONO_BLOCKS=256 MUSE_NPES=8 COMPILE_ONLY=1 HIP_VISIBLE_DEVICES=-1 \
+  $KEY timeout 1200 $PY ${DRV:-$TC/drv/c1.py} 8 layer >> $L 2>&1
+echo "rc=$?" >> $L
+PYTHONPATH=$TC/pylib:$TC/stub $PY $TC/drv/isa_meta.py $C >> $L 2>&1
+mkdir -p $AT/isa/$N && PYTHONPATH=$TC/pylib:$TC/stub $PY $TC/drv/isa_dump.py $C $AT/isa/$N >> $L 2>&1
+echo "CACHE $C" >> $L

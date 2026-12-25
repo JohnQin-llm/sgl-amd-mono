@@ -18,6 +18,15 @@ bench and accuracy scripts, and the measured readouts are all in this commit.
   - PA1 v2: the sampled verify's merge, accept and commit in one launch, `SGLANG_MUSE_R6K_PA1=1`.
   - The xfab all-gather (H1) stays **off**: `env/bstack_th1_noh1.env` has no XFAB line.
 
+## Pairing
+
+- **SGLang.** This mono commit pairs with sglang-amd commit `9a968fc5a0d22df8110dc461e79288d13316b6db`, local branch
+  `yyq/tep8-th1s-served` = yyq/drh-th1 f52c89c4c9 + 2 files. Its 54 `python/sglang` files are exactly
+  `repro/sglang_overlay/` (md5-equal). Mount them over the image's tree with `run/apply_overlay.sh`.
+- **Image.** `lmsysorg/sglang-rocm:v1.0.0-rocm101-mi45x-20261215` (SGLang afeee9ccff underneath the overlay).
+- **mi455x/tp4-mono.** The commit after the T-H1s snapshot adds `tools/tep8/`, a snapshot of the campaign's infra
+  scripts. It does not run as is; see its README. `run/verify_snapshot.sh` ignores it.
+
 ## What this commit contains
 
 | path | what |
