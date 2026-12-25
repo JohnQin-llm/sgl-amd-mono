@@ -183,8 +183,17 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
     }  # xflag: the previous layer's out (from the second layer)
     shard = npes >= D.COEF_SHARD_NPES
     s1 = D.s1_mode(npes)  # (``S1SHARD``: 1 side 1 sharded, D-post polls it; 2 EMU, perf-only: no coef_out)
-    if not shard and not s1:
+    cpd = D.FDR_CP and not shard and not s1  # (``FDR_CP``: D-post polls D-pre's K parts' partials)
+    if not shard and not s1 and not cpd:
         extra["coef_out"] = a["coef"]  # (else D-post polls each rank's share)
+    if D.DRH_CTSP and a.get("base_prev") is not None:
+        # (``DRH_CTSP``) layers 1-4: the previous D-MLP's box, its side-1 coefficient partials and base, its tag
+        assert cpd and npes < D.RS_NPES and D.d8_on(S, tp), "DRH_CTSP needs FDR_CP, D8MLP and the one-hop TP sum"
+        extra["ctsp"] = {
+            "own": preg(a["sym_mlp"], D.dm_sym_layout(npes)["dm"][0], "dm"), "W": npes, "base": a["base_prev"],
+            "cpart": sreg(a["scratch_mlp"], D.dm_scratch_layout(tp)["dm_cpart"][0], "dm_cpart"),
+            "poll": Mailbox(tag - 1, peer_gap=D.PEER_GAP, dev_gap=D.DEV_GAP).poll,
+        }  # fmt: skip
     cp = DH._common(
         DH.DPreBuild(S, fs, fa, tr, tp=tp), members, p_args, tag, extra, layer=layer
     )
@@ -207,7 +216,7 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
     else:
         D.coef_shard(cp, 1, 0)
     DH.run_dpre(_own_lanes(cp))
-    gpu.barrier()
+    D.hand_barrier()
     # D-post (its context first: the attention prefetches its weights): the o box
     # polled, the attn_out flags
     post = lds.post.peek()
@@ -222,6 +231,8 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         extra.update(o_flag=obox, o_flags=n_oflags)
     else:
         extra["o_box"] = obox
+    if cpd:
+        extra["cp_part"] = cp["cpart"]
     if shard or s1 == 1:
         extra["coef_box"] = preg(a["sym_post"], dpc, "dpc")
     elif s1 == 2:
@@ -266,6 +277,10 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         xflag=xflag,
         put_next=Mailbox(tag + 1, peer_gap=D.PEER_GAP, dev_gap=D.DEV_GAP).put,
     )
+    if D.FDR_CTS and D.d8_on(S, tp):
+        # (``FDR_CTS``) D-MLP's norm sums its K part from the D-post box itself (D-pre's coefficient partials, conv1's taps)
+        assert cpd and npes < D.RS_NPES, "FDR_CTS needs FDR_CP and the one-hop TP sum"
+        cm.update(cts_own=co["own_do"], cts_w=npes, cts_base=a["base_a"], cts_cpart=cp["cpart"])
     co["pf_next"] = lambda c: D.coef_prefetch(c, c["bid"], a["w_kp"], cm)
     # D-attn: the head flags before the tasks, the o rows into the o box
     attn_key = DA.DAttnBuild(S, Q_LEN, fault_site=fs, fault_after=fa, trace=tr, tp=tp)
@@ -288,11 +303,11 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
             _own_lanes({}), fx.block_idx.x, a["w_o"], co["Q_K"]
         ),
     )
-    gpu.barrier()
+    D.hand_barrier()
     DH.run_dpost(_own_lanes(co))
-    gpu.barrier()
-    D.run_dmlp(_own_lanes(cm))
-    gpu.barrier()  # the next layer's stages reuse the LDS
+    D.hand_barrier()
+    D.run_dmlp_sel(_own_lanes(cm))
+    D.hand_barrier()  # the next layer's stages reuse the LDS
 
 
 def run_table_layer(key: DDraftBuild, lds, a: dict, ep, layer):
@@ -304,6 +319,9 @@ def run_table_layer(key: DDraftBuild, lds, a: dict, ep, layer):
     la = dict(a)
     for j, nm in enumerate(WEIGHTS):
         la[nm] = load_ptr64(a["wtab"], layer * len(WEIGHTS) + j)
+    if D.DRH_CTSP:
+        # (``DRH_CTSP``) the previous layer's D-MLP base taps (its conv1, which D-pre now applies; layer 0 never reads it)
+        la["base_prev"] = load_ptr64(a["wtab"], fx.max(layer - 1, fx.Int32(0)) * len(WEIGHTS) + WEIGHTS.index("base"))
     k, v = a["kv"][0]
     for i in range(1, LAYERS):
         k, v = (
@@ -408,7 +426,7 @@ def build_ddraft(key: DDraftBuild):
     name = kernel_symbol(
         "muse_spark_ddraft", s=S, w=npes, f=key.fault_site, t=int(key.trace), **D.symbol_params(key)
     )  # fmt: skip
-    keyed = key_tuple(key, SOURCES)
+    keyed = key_tuple(key, SOURCES) + D.knob_key()
     Lds = _lds_union(key)
     # a failed wait flags every rank: the guard's flags follow D-post's peer regions
     flags_offset = DH.do_sym_bytes(npes)

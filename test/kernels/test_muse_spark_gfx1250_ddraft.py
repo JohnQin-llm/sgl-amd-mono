@@ -117,6 +117,22 @@ def _attn(qkv, kc, vc, ctx, r2t, rp, scale):
     return o.to(torch.bfloat16)
 
 
+
+def _cp_coef(scratch, region, S, D):
+    """(``FDR_CP``) a projection's coefficients [S, COEF_ROWS]: no reduce writes them, so they are its K parts'
+    partials (scratch ``region`` (offset, bytes): [K part][token][row] pairs) summed in part order from part 0,
+    as the kernel's readers sum them (``draft_mlp.cp_sum``)."""
+    from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
+
+    off, nbytes = region
+    pairs = scratch[off : off + nbytes].view(torch.int32).reshape(-1, 2)
+    parts = pairs[: D.K_PARTS * MAX_TOKENS * D.COEF_ROWS, 0].contiguous().view(torch.float32)
+    parts = parts.reshape(D.K_PARTS, MAX_TOKENS, D.COEF_ROWS)[:, :S]
+    v = parts[0].clone()
+    for kp in range(1, D.K_PARTS):
+        v = v + parts[kp]
+    return v
+
 def _post(o, coef, w, D):
     d = _gemv(o, w["w_o"]).to(torch.bfloat16).float()
     return _conv32(d, coef[:, 1], w["base_a"][1], D).to(torch.bfloat16)
@@ -294,6 +310,7 @@ class _Draft:
 @pytest.mark.parametrize("tp", [8, 4])
 @pytest.mark.parametrize("rows", [8, 16])
 def test_ddraft_matches_the_draft_layers(rows, tp):
+    from sgl_amd_mono.muse_spark.gfx1250 import draft_attn_half as DH
     from sgl_amd_mono.muse_spark.gfx1250 import draft_layer as DL
     from sgl_amd_mono.muse_spark.gfx1250 import draft_mlp as D
 
@@ -319,7 +336,9 @@ def test_ddraft_matches_the_draft_layers(rows, tp):
         # checks D-pre's add path exactly)
         coef_ref, q_ref, k_ref, v_ref = _pre(d.res_pre, w4, d.slots, d.positions, d.cos_sin, D, tp)  # fmt: skip
         c_atol = 2e-2 * coef_ref.float().pow(2).mean().sqrt().item()
-        _close(d.coef, coef_ref.reshape(S, -1), 1 / 64, c_atol, "D-pre coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
+        # (``FDR_CP``: D-pre's coefficients are its scratch's K-part partials, no ``coef`` tensor is written)
+        pre_coef = _cp_coef(d.s_pre, DH.dp_scratch_layout(tp)["dp_cpart"], S, D) if getattr(D, "FDR_CP", False) else d.coef  # fmt: skip
+        _close(pre_coef, coef_ref.reshape(S, -1), 1 / 64, c_atol, "D-pre coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
         QK = q_ref.shape[1]
         _close(d.q[:, :QK], q_ref, 1 / 32, 1e-2, "D-pre q", bad_max=0.002, cos_min=0.9999)  # fmt: skip
         # the block's k / v rows (bf16): from the stand-in like the coefficients (atol 2% of
@@ -345,7 +364,7 @@ def test_ddraft_matches_the_draft_layers(rows, tp):
             o = d.flags[ob_off : ob_off + ob_bytes].view(torch.int32).reshape(-1, 2)[:, 0].contiguous()  # fmt: skip
             o = o.view(bf)[: S * QK].reshape(S, QK)
         _close(o, _attn(d.q, kc, vc, d.ctx, d.r2t, d.rp, d.scale), 1 / 32, 2e-2, "D-attn o", bad_max=0.001, cos_min=0.9999)  # fmt: skip
-        _close(d.attn_out, _post(o, d.coef.reshape(S, 2, D.TAPS, D.GROUPS), w4, D), 1 / 32, 2e-2, "D-post attn_out", bad_max=0.002, cos_min=0.9999)  # fmt: skip
+        _close(d.attn_out, _post(o, pre_coef.reshape(S, 2, D.TAPS, D.GROUPS), w4, D), 1 / 32, 2e-2, "D-post attn_out", bad_max=0.002, cos_min=0.9999)  # fmt: skip
         # D-MLP's coefficients (its scratch's ``dm_coef``), then out from them: an fp32 ulp
         # of a coefficient decides which way an hc at a bf16 tie rounds, and each flipped hc
         # moves whole gate / up rows (TP 4's 7168-term down sums carry more of them)
@@ -357,6 +376,8 @@ def test_ddraft_matches_the_draft_layers(rows, tp):
             mlp_coef[: MAX_TOKENS * D.COEF_ROWS, 0].contiguous().view(torch.float32)
         )
         mlp_coef = mlp_coef.reshape(MAX_TOKENS, D.COEF_ROWS)[:S]
+        if getattr(D, "FDR_CP", False):  # (no reduce writes ``dm_coef``: its K-part partials)
+            mlp_coef = _cp_coef(d.s_mlp, D.dm_scratch_layout(tp)["dm_cpart"], S, D)
         out_ref, res_ref, mlp_coef_ref = _mlp(
             d.res_pre, d.attn_out, w4, D, tp, mlp_coef
         )
