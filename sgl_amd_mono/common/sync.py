@@ -56,6 +56,16 @@ def _ipf():
         llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, 31", "", has_side_effects=True)
 
 
+def ipf_window(kb: int):
+    """The guarded I$ window of ``kb`` KB of code from here (``_ipf``'s form, whatever IPF_KB[0] is), only where the
+    build checks windows against the kernel's end (IPF_GUARD)."""
+    if IPF_GUARD[0] and kb > 0:
+        saved = IPF_KB[0]
+        IPF_KB[0] = kb
+        _ipf()
+        IPF_KB[0] = saved
+
+
 def _first_load(load_all, first):
     """``first`` when the first load is in flight already, else ``load_all()`` (plain
     Python: the choice is made at trace time)."""

@@ -366,6 +366,9 @@ class Chain:
         self.attn_in = torch.full((MAX_TOKENS, HIDDEN), nan, device=dev, dtype=bf)
         self.res = torch.zeros(S, HIDDEN, device=dev)
         self.scratch_k1 = torch.zeros(scratch_bytes(k1_scratch_layout()), dtype=torch.uint8, device=dev)
+        from sgl_amd_mono.common.sync import arm_sent_regions
+
+        arm_sent_regions(self.scratch_k1, k1_scratch_layout())  # (NEXTL_XS: the sentinel x words; else no region)
         self.scratch_a = torch.zeros(scratch_bytes(kattn_scratch_layout(S, ql)), dtype=torch.uint8, device=dev)
         self.scratch_k2 = torch.zeros(scratch_bytes(k2_scratch_layout()), dtype=torch.uint8, device=dev)
         self.scratch_k3 = torch.zeros(scratch_bytes(k3_scratch_layout()), dtype=torch.uint8, device=dev)

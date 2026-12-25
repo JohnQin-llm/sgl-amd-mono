@@ -21,6 +21,13 @@ assert K1_XDAF in (0, 1, 2), K1_XDAF
 # K1_XREP (fewer device-scope readers a line: they serialize at the memory side)
 K1_XREP = int(os.environ.get("SGLANG_AMD_MONO_K1_XREP", "1"))
 assert K1_XREP in (1, 2, 4), K1_XREP
+# SGLANG_AMD_MONO_MUSE_NEXTL_XS (NEXTL BND-XS, with K1_XDAF; default 0): the boundary hands x to the next layer's K1 as
+# plain bf16x2 words in a sentinel region (``k1_xsn_s``: [parity][die][token][HIDDEN / 2] words, SENT = all ones; half
+# a tagged pair's bytes) and writes one copy for each die; K1 CTA b polls its own die's copy ((b + c) & 7) >> 2, its
+# first round at device scope. Parity = the x's layer & 1. Launch L re-arms parity L & 1 (the x K1(L) read in launch
+# L - 1) at its K3 entry, off the x path (``layer.build_layer``); the host arms the region once (``arm_sent_regions``).
+K1_XSN = os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_XS", "0") == "1"
+assert not K1_XSN or K1_XDAF, "NEXTL_XS: the K1_XDAF hand-off form only"
 
 TRACE_SLOTS = 96  # stage stamps a CTA (``device.stamp``, 32) and its waves' (``device.wstamp``), an int64 pair each
 TRACE_LAYERS = 64  # stamp slots a layer: a trace region holds every layer's last launch
@@ -35,6 +42,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
 )
 
 K1_XMB_PAIRS = MAX_TOKENS * HIDDEN // 2  # a copy of the K1_XDAF x pairs
+K1_XSN_WORDS = MAX_TOKENS * HIDDEN // 2  # (NEXTL_XS) one (parity, die) copy of the x words
 
 # ---------------------------------------------------------------- K1 (pre_attn)
 ROWS = 16  # projection rows a WMMA tile: the WMMA's M
@@ -104,7 +112,8 @@ def k1_scratch_layout() -> dict:
             ("k1_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
             ("k1_done", (HEAD_TASKS + GATE_TASKS) * 8),
         ]
-        + ([("k1_xmb", K1_XREP * K1_XMB_PAIRS)] if K1_XDAF else []),
+        + ([("k1_xmb", K1_XREP * K1_XMB_PAIRS)] if K1_XDAF else [])
+        + ([("k1_xsn_s", 4 * K1_XSN_WORDS // 2)] if K1_XSN else []),  # (NEXTL_XS) 2 parities x 2 dies of words, in pairs
         align=256,
     )
 

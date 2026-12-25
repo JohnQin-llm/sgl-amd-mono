@@ -61,6 +61,8 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     HEAD_DIM,
     HIDDEN,
     K_OFF,
+    PAGE,
+    WINDOW,
     KV_K,
     LOCAL_KV_HEADS,
     LOCAL_Q_HEADS,
@@ -82,6 +84,8 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     gstore_raw,
     hw_rotation,
     l2_prefetch_gvs,
+    l2_prefetch_plain_gvs,
+    KVT0,
     lds_addr,
     lds_load16,
     poll_flags,
@@ -89,8 +93,10 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     stamp,
     wait_lds_dma,
 )
+QD_ROT = int(ROT) if ROT in tuple("01234567") else 0  # (QDIE) the role rotation the attention's DM placement uses
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
     ACC,
+    ATTN_CHUNK,
     ELEMS,
     G_ROWS,
     G_TILES,
@@ -102,6 +108,8 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     K1_XDAF,
     K1_XMB_PAIRS,
     K1_XREP,
+    K1_XSN,
+    K1_XSN_WORDS,
     K_PART,
     K_PARTS,
     K_PER_WAVE,
@@ -225,11 +233,42 @@ def ld32(r, word, cm=0):
     )
 
 
+def x_poll_sent(c, kpart, toks):
+    """(NEXTL_XS) ``x_poll``'s words from the sentinel region ``k1_xsn_s``: this CTA's die's copy of parity
+    ``layer & 1`` (K1's layer: the x's), two 4-word specs (16 B loads) a (token, step) instead of four 2-pair ones;
+    every round at device scope (a plain round could read a line cached before the re-arm). Not re-armed here:
+    the next launch re-arms the whole copy at its K3 entry, after every K1 CTA's reads."""
+    lane, wave = c["lane"], c["wave"]
+    mb = c["put"].__self__
+    xsn = c["xsn_s"]
+    die = ((fx.Int32(fx.block_idx.x) + hw_rotation()) & 7) >> 2  # the CTA's die (device.hw_rotation's XCD map)
+    base = (c["layer"] & 1) * (2 * K1_XSN_WORDS) + die * K1_XSN_WORDS
+    specs = []
+    for tok in toks:
+        for kc in range(K_STEPS):
+            w = (tok * HIDDEN + gemv_k(lane, wave, kpart, kc)) // 2
+            specs += [(xsn, base + w, 4), (xsn, base + w + 8, 4)]
+    got = []
+    for b0 in range(0, len(specs), POLL_MAX):
+        got += mb.poll_sent_words(specs[b0 : b0 + POLL_MAX], rearm=False)
+    xb, e = [], 0
+    for _ in toks:
+        row = []
+        for kc in range(K_STEPS):
+            row.append(fx.Vector.from_elements(got[e] + got[e + 1], fx.Int32))
+            e += 2
+        xb.append(row)
+    return xb
+
+
 def x_poll(c, kpart, toks):
     """K1_XDAF: ``ld32``'s x words of every token tile (``toks``: this lane's token a tile) and step, polled
     as the boundary's tagged pairs (``k1_xmb``, pair p = x's word p; a spec 2 pairs, one 16 B load). Mode 1
     waits on the lane's last spec alone first (a few bytes a lane re-polled while x is far off), mode 2 polls
     every spec from the start (no second round once x lands)."""
+    if const_expr(K1_XSN):
+        assert c.get("xa") is None and K1_XDAF == 2, "NEXTL_XS: the K1_XDAF 2 poll, without K1_XA"
+        return x_poll_sent(c, kpart, toks)
     lane, wave = c["lane"], c["wave"]
     mb = c["put"].__self__
     if const_expr(K1_XGAP > 0):
@@ -1837,6 +1876,30 @@ def stage_gate(c, g, dev_store: bool = False):
 
 
 @flyc.jit
+def kv_touch(c, bid):
+    """(KVT) After its GEMV, CTA ``bid`` >= KVT0 touches page ``bid - KVT0`` of the next (sliding) layer's window: the
+    whole attention chunks (CHUNK / PAGE pages each) from the first row's window start, the step's request 0, pages
+    wholly before ctx only (the new keys' pages are this K1's writes): page id from the (sliding) page table, then its
+    K and V (PAGE keys x LOCAL_KV_HEADS heads x HEAD_DIM fp8 = 2 KB each, NHD), a PF_LINE line a lane of wave 0 (two
+    instructions, the saddr form)."""
+    kv = c["kvt"]
+    pg_bytes = PAGE * LOCAL_KV_HEADS * HEAD_DIM
+    lines = pg_bytes // PF_LINE  # 16 a page of K, 16 of V
+    if (bid >= KVT0) & (c["tid"] < WAVE) & (kv["use_swa"] != 0):
+        keys = fx.Int32(
+            bo.buffer_load(rsrc(kv["seq_lens"]), fx.Int32(0), vec_width=1, dtype=T.i32)
+        ) + kv["extra"]
+        ctx = keys - kv["ql"]
+        first = fx.max(ctx - WINDOW + 1, fx.Int32(0))
+        p = (first // ATTN_CHUNK) * (ATTN_CHUNK // PAGE) + (fx.Int32(bid) - KVT0)
+        if p < ctx // PAGE:
+            pg = uniform(fx.Int32(bo.buffer_load(rsrc(kv["page_table"], kv["table_bytes"]), p, vec_width=1, dtype=T.i32)))
+            off = fx.min(c["tid"] % WAVE, fx.Int32(lines - 1)) * PF_LINE  # (lanes past the page's lines repeat its last)
+            l2_prefetch_plain_gvs(uniform64(fx.Int64(kv["k_cache"]) + fx.Int64(pg) * pg_bytes), off)
+            l2_prefetch_plain_gvs(uniform64(fx.Int64(kv["v_cache"]) + fx.Int64(pg) * pg_bytes), off)
+
+
+@flyc.jit
 def run_k1(c, bid, x_flag=None, done_flag=None):
     """K1's stages on this CTA: its GEMV task, then its head or gate task. ``x_flag`` (a mailbox region): x was written earlier in this
     launch (the previous layer's boundary), flagged a token each; the first task's
@@ -1884,6 +1947,12 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
             lo, cnt, kp, task = dom_spread(bid, dom_rotation())
         else:
             lo, cnt = spread_tiles(c, bid)
+            if const_expr(c.get("qdie", False) and HT0 == 0 and LOCAL_Q_HEADS == 16 and LOCAL_KV_HEADS == 2):
+                # (QDIE) CTA b < 16 runs q head (die b) 8 + (rank of b on its die), die b = ((b - ROT) & 7) >> 2:
+                # KV head h's q heads h 8 .. h 8 + 7 on die h, where the attention's DM places h's tasks
+                qd_b = fx.Int32(bid)
+                qd_x = (qd_b - QD_ROT) & 7
+                task = (qd_b < LOCAL_Q_HEADS).select((qd_x >> 2) * 8 + (qd_b >> 3) * 4 + (qd_x & 3), qd_b)
         rows = spread_rows(lo, cnt, spread_max_tiles(c["late"]))
         res_on = (
             K1_RES
@@ -1970,6 +2039,8 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
             q = BLOCKS + bid - QT0  # the tasks past one a CTA, on idle CTAs
             stage_gemv(c, q // K_PARTS, q % K_PARTS)
     stamp(c, 2)  # the GEMV task(s) done
+    if const_expr(c.get("kvt") is not None):
+        kv_touch(c, bid)
     dev_store = done_flag is not None
     # (attention lv bit 24, a timing-only diagnostic: the next attention builds its q rows from the partials) no
     # head / gate tasks

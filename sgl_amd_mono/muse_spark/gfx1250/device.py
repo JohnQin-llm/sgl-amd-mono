@@ -59,6 +59,32 @@ NOVOPD = os.environ.get("SGLANG_AMD_MONO_MUSE_NOVOPD", "0") == "1"
 # of its program on the WGP (aiter 908a0b02b, gemm_common_gfx1250.prefetch_kernel_code), so the IPF windows above did
 # nothing on relaunches of the same binary. The bit gates scalar prefetch only: the outputs are the same bits.
 PFEN = os.environ.get("SGLANG_AMD_MONO_MUSE_PFEN", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_KVT=1 (opt-in, ATTN3 12-25): on a sliding layer build whose launch runs the next layer's K1, the
+# K1 CTAs past KVT0 touch the next (sliding) layer's window K / V pages into the memory-side cache after their GEMV
+# (``pre_attn.kv_touch``), so that layer's attention reads them from MALL, not HBM, at the next launch's entry (a 0.53 MB
+# set survives <= ~48 MB of other traffic [M node-a probe]). Plain-scope prefetches of old keys only: same bits.
+KVT = os.environ.get("SGLANG_AMD_MONO_MUSE_KVT", "0") == "1"
+KVT0 = 96  # the first K1 CTA that touches a page (the CTAs from 96 have no head / gate task and are not late at TP8)
+# SGLANG_AMD_MONO_MUSE_QDIE=1 (opt-in, ATTN3 12-25; read at import, in LayerBuild's key): the merged launch's K1 runs
+# q head j's task on a CTA of base die j / 8 (the die of its KV head's attention tasks under the attention's DM
+# placement, role die ((bid - ROT) & 7) >> 2), not on CTA j: the next attention's Q copy then reads lines written on
+# its own die (a cross-die line costs ~0.6 us idle, ~1.1 us loaded [M XJ]). The same head tasks on other CTAs of
+# 0 .. 15: the same bits.
+QDIE = os.environ.get("SGLANG_AMD_MONO_MUSE_QDIE", "0") == "1"
+
+
+def l2_prefetch_plain(gaddr):
+    """``global_prefetch_b8`` of this lane's ``PF_LINE`` line at ``gaddr`` (Int64) at a non-DEV / SYS scope (llvm.prefetch
+    locality 2, SCOPE_SE): the line comes through GL2 and the memory-side cache. No data, no counter; keep the address in
+    the buffer. Give it a wave-uniform SGPR base + a 32-bit lane offset (``l2_prefetch_plain_gvs``): the saddr form."""
+    g = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(gaddr))).result
+    llvm.intr_prefetch(g, 0, 2, 1)
+
+
+def l2_prefetch_plain_gvs(base, lane_off):
+    """``l2_prefetch_plain`` in the SGPR-base form (``l2_prefetch_gvs``'s): ``base`` wave-uniform (uniform64), ``lane_off``
+    this lane's unsigned Int32 byte offset."""
+    l2_prefetch_plain(base + fx.Int64(fx.Uint32(lane_off)))
 # SGLANG_AMD_MONO_MUSE_PIPE2 (opt-in bits; MONO-A M-dev D4; read at import, not in a key: a cache dir an arm): two poll
 # rounds in flight (``Mailbox.poll_masked_pipe``) at bit 1 the og pairs (post_attn.stage_og_rows, OGJ 0 / 1), bit 2
 # the next K1's x pairs (pre_attn x poll, K1_XPF 0, no K1_XA), bit 4 the dn's mids pairs (ffn.stage_mid_q, K3_DNJ: its
@@ -186,12 +212,33 @@ TRACE_LAYERS = 64  # a layer's own stamp slots (``c["layer"]``): a server snapsh
 TRACE_BLOCKS = BLOCKS  # CTAs a launch
 
 
+# SGLANG_AMD_MONO_MUSE_TRACE_KEEP="region:i,j .. region:*" (trace builds only; untraced builds are unchanged): only
+# these stamps are compiled in (``stamp_kept``, TP8X's form); a region not listed keeps none, "region:*" every one.
+# Empty (default): every stamp. Each stamp holds a few VGPRs at its point: a full-only traced layer at 255 + the
+# stamps spills (node-a kc 21:2xZ), so its twin keeps the chain's levels only. Read at import: a cache dir an arm.
+TRACE_KEEP_SPEC = " ".join(os.environ.get("SGLANG_AMD_MONO_MUSE_TRACE_KEEP", "").replace(";", " ").split())
+TRACE_KEEP = {
+    reg: (None if idx == "*" else frozenset(int(i) for i in idx.split(",") if i))
+    for reg, _, idx in (tok.partition(":") for tok in TRACE_KEEP_SPEC.split())
+}
+
+
+def stamp_kept(c, idx) -> bool:
+    """(trace builds) whether stamp ``idx`` of ``c``'s region is compiled in (``TRACE_KEEP``)."""
+    if not TRACE_KEEP:
+        return True
+    keep = TRACE_KEEP.get(getattr(c["trace"], "region", ""), frozenset())
+    return keep is None or (isinstance(idx, int) and idx in keep)
+
+
 @flyc.jit
 def stamp(c, idx: int):
     """Trace stamp ``idx`` of this CTA, compiled in by a build with ``trace``: the
     100 MHz realtime clock, an int64 in the launch's ``*_trace`` scratch region
     (``c["trace"]``, a pair a stamp), written by thread 0."""
     if const_expr(not c.get("trace_on", False)):
+        return
+    if const_expr(not stamp_kept(c, idx)):
         return
     layer = c.get("layer")
     if const_expr(layer is None):
@@ -490,6 +537,19 @@ def wait_xcnt():
 # not in a build key: an A/B takes a cache directory an arm.
 IPF_KB = int(os.environ.get("SGLANG_AMD_MONO_MUSE_IPF", "0"))
 IPF_CHUNK = 32 * 128  # bytes one s_prefetch_inst_pc_rel covers (32 lines of 128 B, its maximum)
+# Code bytes after a merged layer launch's last wait (attn-unified, every layer build): the K1 tail's waits prefetch I$
+# windows of up to 8 KB (IPF's k1 field) past themselves, and a build whose .text starts one page later (a longer kernel
+# symbol moves it from 0x1000 to 0x2100, ATTNF 12-25) brings the last window up to 4 KB nearer the image's end
+# (pfstamp ipfcheck OVER +836 B). 12 KB = 8 KB window + 4 KB page shift, branched over by one s_branch a CTA.
+TAIL_PAD_WORDS = 3072
+
+
+def tail_pad():
+    """``TAIL_PAD_WORDS`` s_nop words the CTA branches over, as one inline asm with one line a word (LLVM's size
+    estimate of an inline asm counts its lines, so branch relaxation sees the bytes; ATTNX cd8bcb7's form)."""
+    uid = "${:uid}"
+    asm = [f"s_branch .Ltailpad_end{uid}"] + ["s_nop 0"] * TAIL_PAD_WORDS + [f".Ltailpad_end{uid}:"]
+    llvm.inline_asm(None, [], "\n".join(asm), "", has_side_effects=True)
 
 
 def iprefetch(kb: int = IPF_KB):

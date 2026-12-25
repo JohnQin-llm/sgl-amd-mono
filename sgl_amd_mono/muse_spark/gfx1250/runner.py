@@ -52,6 +52,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     WINDOW,
 )
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
+    K1_XSN,
     TRACE_LAYERS,
     TRACE_SLOTS,
     k1_scratch_layout,
@@ -212,6 +213,9 @@ assert MSPLIT in (1, 2, 4), MSPLIT
 # SGLANG_AMD_MONO_L0_TABLE (default 0; bit-identical): the first kernel layer's _embed_norm + standalone K1 as one
 # table-front launch (k1_table.build_k1t) over per-token tables the served K1 builds at bind (+~1.9 GB a rank)
 L0_TABLE = os.environ.get("SGLANG_AMD_MONO_L0_TABLE", "0") == "1"
+# (NEXTL_XS) a step's first merged launch follows a standalone K1, which re-arms the sentinel x copy that launch's K1
+# polls (layer.k1_xs_rearm); the table-front launch takes no K1 scratch and cannot
+assert not (L0_TABLE and K1_XSN), "NEXTL_XS with L0_TABLE: the table-front launch does not re-arm the sentinel x words"
 L0_TABLE_MARGIN = 8 << 30  # device memory the table build leaves free (the graphs' pool is allocated after it)
 
 
@@ -264,6 +268,11 @@ LAYERS = os.environ.get("SGLANG_AMD_MONO_MUSE_LAYERS", "")
 BF16_K2 = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"
 # the bf16-expert layers (0 and 61) as a full merged mono launch (attention + K2 + bf16 K3 + next K1) for S <= 16
 BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
+# (NEXTL F-d, layer.NEXTL: the same knob) the table-front launch (L0_TABLE) runs the first kernel layer's K1 and
+# publishes no k1_done, so a sliding F-d merged launch at that layer would wait out its deadline: refuse the pair
+assert not (L0_TABLE and os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_FD", "0") == "1"), (
+    "NEXTL_FD with L0_TABLE: the table-front launch publishes no k1_done"
+)
 # with BF16_K2 and TP experts, the bf16-expert layers' slices as FP8 with power-of-two group scales (a numerics
 # change; =0: bf16 slices)
 # gfx1250: off (TP-expert FP8 slices are copies and a numerics change)
@@ -590,6 +599,9 @@ class MuseMonoRunner:
         self.scratch_k1 = torch.zeros(
             pf_table_offset() + pf_table_bytes(), dtype=torch.uint8, device=dev
         )
+        from sgl_amd_mono.common.sync import arm_sent_regions
+
+        arm_sent_regions(self.scratch_k1, k1_scratch_layout())  # (NEXTL_XS: the sentinel x words; else no region)
         self.scratch_attn = torch.zeros(
             max(scratch_bytes(kattn_scratch_layout(MAX_TOKENS, q)) for q in (1, 8)),
             dtype=torch.uint8, device=dev,
@@ -705,6 +717,9 @@ class MuseMonoRunner:
         tv = flat[2 * n * Q_K + n * KV_K :].view(n, KV_K)
         # the build's own K1 state: its mailbox tags never meet the steps'
         scratch = torch.zeros(scratch_bytes(k1_scratch_layout()), dtype=torch.uint8, device=dev)
+        from sgl_amd_mono.common.sync import arm_sent_regions
+
+        arm_sent_regions(scratch, k1_scratch_layout())  # (NEXTL_XS)
         epoch = self.epoch.clone()
         epoch[0] = 0
         cur = torch.cuda.current_stream()

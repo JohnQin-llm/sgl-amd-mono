@@ -74,6 +74,7 @@ from sgl_amd_mono.common.ops import (
     xshfl,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
+from sgl_amd_mono.common import sync as csync
 from sgl_amd_mono.common.sync import _spin as sync_spin
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     G_OFF,
@@ -88,6 +89,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     WINDOW,
 )
 from flydsl._mlir import ir as mlir_ir
+from sgl_amd_mono.muse_spark.gfx1250.device import ROT as D_ROT
 from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_WAITS
 from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_BLOCKS as W_TRACE_BLOCKS
 from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_LAYERS as W_TRACE_LAYERS
@@ -886,6 +888,35 @@ def run_kattn(c, o_flag=None):
         and not (LV & (64 | 256 | 512))
     )
     PRE_IN = PRE or PI  # a staged block at entry (PRE: the previous launch's; PI: the plan launch's)
+    # 1125899906842624 (lv 1 << 50, DM; bitwise: placement only): die-local attention. Under a constant role rotation
+    # (SGLANG_AMD_MONO_MUSE_ROT "0".."7": role R runs on XCD (R - ROT) & 7, die = XCD >> 2; device.py, die.py) die d
+    # runs the tasks of KV heads [d H / 2, (d + 1) H / 2) on its roles counted up (die.rank_up) and their merge jobs
+    # on its roles counted down (die.rank_down), so a merge polls producers on its own die. A request's jobs are
+    # head-major, so a die's jobs of request r are one contiguous half of r's. The task roles stay the low ones and
+    # the merge roles the top n_l2 (the same sets when the counts are multiples of 8), every task and merge job the
+    # same, so the same bits. Without a constant ROT the map is the same permutation (correct, not die-local). Not
+    # PRE / PI (their staged block is job == bid's). Sliding builds only (SL_KIND): the full-only layer sits at 255
+    # VGPRs and the map's values take it to 256 + 2 spills (node-a kc 21:2xZ)
+    DM = bool(LV & (1 << 50)) and LOCAL_KV_HEADS % 2 == 0 and not PRE_IN and SL_KIND
+    DM_ROT = int(D_ROT) if D_ROT in tuple("01234567") else 0
+    # 1152921504606846976 (lv 1 << 60, AIPF; bitwise: an instruction prefetch only): on a sliding build the task's code
+    # ahead (the chunk, the key-split records, the fold and the partial store: ~8 KB after the lengths' loads) goes into
+    # the I$ by one guarded 8 KB window right after the lengths' loads issue, while the prologue waits ~2 us for its
+    # lengths, page ids and Q. The task code is the same bytes at the same offsets with and without the layer's other
+    # windows, yet its chunk step is 1.12-1.16 us with them vs 0.56-0.80 without [M node-a npes 1]: it starts cold.
+    # Needs the build's MODE.SCALAR_PREFETCH_EN at entry (PFEN) and its guarded windows (IPF_GUARD)
+    AIPF = bool(LV & (1 << 60)) and SL
+    # 4611686018427387904 (lv 1 << 62, AIPFF; bitwise: an instruction prefetch only): AIPF's window on a full-only build
+    # (FL): its task code from the lengths' loads to the partial store is ~18 KB (plan math, page ids, Q / KV issue, the
+    # chunk ring loop, the fold), so 20 KB; wave 0 of every CTA (a full step's tasks fill nearly all of them). The full
+    # prologue waits ~3.4 us for its data [M ATTNF] while the code starts cold, as the sliding task's did
+    AIPFF = bool(LV & (1 << 62)) and FL
+    # 8796093022208 (lv 1 << 43, PGC; the page ids past the request's last page): on a sliding build a task's page-id
+    # index is clamped to the request's last page ((keys - 1) / 16), so the newest chunk's key tiles past the sequence end
+    # copy the task's own last page, not page 0 of the table's zeros (8 tasks a layer x 7 pages x K and V on the same
+    # 2 KB: a hot line set, the newest-chunk tasks +0.15 us late [M node-a npes 1]). Those keys are masked (P = 0 exactly);
+    # the chain digest decides bitwise (a wave whose keys are all masked sums 0 x finite V either way)
+    PGC = bool(LV & (1 << 43)) and SL
     # 1073741824 (lv 1 << 30, LA; bitwise): the key-split tree's lane-derived addresses (its stores, the fold's loads,
     # the partial stores) from an opaque copy of the lane taken after the chunk loop, so the compiler cannot hoist
     # them to the kernel entry (rows 272 B apart, key splits past the 16-bit DS offset: a register an address). In a
@@ -1086,6 +1117,14 @@ def run_kattn(c, o_flag=None):
         + extra
         for rr in range(R)
     ]
+    if const_expr(AIPF):
+        # (AIPF) the task's chunk / fold / store code, warm when the chunk starts: wave 0 of the CTAs that can hold a
+        # task (the sliding build's at most (S / QL) H 4 x ((WINDOW + QL) / CHUNK + 2), the low roles; DM's too)
+        if (fx.Int32(bid) < (S // QL) * LOCAL_KV_HEADS * 4 * ((WINDOW + QL) // CHUNK + 2)) & (wave == 0):
+            csync.ipf_window(8)
+    if const_expr(AIPFF):
+        if wave == 0:  # (AIPFF) the full task's code, warm by the time its first chunk starts
+            csync.ipf_window(20)
 
     if const_expr(PRE_IN):
         pr_tag, pr_r, pr_h, pr_rt0 = (uniform(fx.Int32(pre_h0[i])) for i in range(4))
@@ -1357,9 +1396,10 @@ def run_kattn(c, o_flag=None):
                 policy=KV5_CM,
             )
 
-    def attn_task(r, h, rt0, p, job):
+    def attn_task(r, h, rt0, p, job, first=None):
         """Row tiles rt0 .. rt0 + NT of (request r, KV head h) over partition p: one
-        K / V load and one V^T staging a chunk serve every tile of the task."""
+        K / V load and one V^T staging a chunk serve every tile of the task. ``first`` (k1_wait only): this is
+        the CTA's first task (default ``job == bid``, the plain job loop's)."""
         if const_expr(PRE_IN):
             stamp(c, 26)  # (PRE trace builds) a task's entry
         keys = seq_len_of(r)
@@ -1428,11 +1468,14 @@ def run_kattn(c, o_flag=None):
                 ]
                 rgv = [pre_hit.select(pre_rgv[kt], rgv[kt]) for kt in range(KEY_TILES)]
             else:
+                pg_last = (keys - 1) // 16 if PGC else None  # (PGC) the request's last page
                 rgv = [
                     fx.Int32(
                         bo.buffer_load(
                             r_pt,
-                            r * table_stride + c_lo * PPC + 2 * ks + kt,
+                            (r * table_stride + fx.min(c_lo * PPC + 2 * ks + kt, pg_last))
+                            if PGC
+                            else r * table_stride + c_lo * PPC + 2 * ks + kt,
                             vec_width=1,
                             dtype=T.i32,
                         )
@@ -1583,7 +1626,7 @@ def run_kattn(c, o_flag=None):
                     )
                 ]
         if const_expr(K1W is not None):
-            k1_first = job == bid  # (B1 v1) this CTA's first task: the K1 wait inside it
+            k1_first = (job == bid) if first is None else first  # (B1 v1) this CTA's first task: the K1 wait inside it
             k1_old = (c_lo + 1) * CHUNK <= ctx  # its head chunk ends before the step's new keys
         if const_expr(QDMA and not QH):
             q_go = tid < NTT * 16 * HEAD_DIM // 8
@@ -2445,7 +2488,8 @@ def run_kattn(c, o_flag=None):
     total = starts[-1] + counts[-1]
     if const_expr(PRE_IN):
         stamp(c, 25)  # (PRE trace builds) the plan done
-    for job in range(bid, total, BLOCKS):
+
+    def run_job(job, first=None):
         r = fx.Int32(0)
         for rr in range_constexpr(1, R):
             r = (job >= starts[rr]).select(fx.Int32(rr), r)
@@ -2483,9 +2527,34 @@ def run_kattn(c, o_flag=None):
         else:
             p = in_full.select(g * 8 + w % 8, full + jt % tail)
             rt0 = in_full.select(w // 8, jt // tail) * NTT
-        attn_task(r, h, rt0, p, job)
+        attn_task(r, h, rt0, p, job, first)
+
+    if const_expr(DM):
+        # (DM) this role's die and rank on it (counted up): die d's jobs of request r are r's jobs
+        # starts[r] + d counts[r] / 2 .. + counts[r] / 2 - 1 (its heads' half), at die-local index starts[r] / 2 ..
+        bid_i = fx.Int32(bid)
+        dm_x = (bid_i - DM_ROT) & 7
+        dm_d = dm_x >> 2
+        dm_k = (bid_i >> 3) * 4 + (dm_x & 3)
+        half = [s_ // 2 for s_ in starts]  # (every count is even: LOCAL_KV_HEADS even)
+        for i_d in range(dm_k, total // 2, BLOCKS // 2):
+            r_d = fx.Int32(0)
+            for rr in range_constexpr(1, R):
+                r_d = (i_d >= half[rr]).select(fx.Int32(rr), r_d)
+            base_d, cnt_d = starts[0], counts[0]
+            for rr in range_constexpr(1, R):
+                base_d = (r_d == rr).select(starts[rr], base_d)
+                cnt_d = (r_d == rr).select(counts[rr], cnt_d)
+            # (k1_wait, NEXTL F-d: under DM a CTA's first task is its first die-local index, not job == bid)
+            run_job(base_d + dm_d * (cnt_d // 2) + (i_d - base_d // 2), (i_d == dm_k) if K1W is not None else None)
+    else:
+        for job in range(bid, total, BLOCKS):
+            run_job(job)
     if const_expr(K1W is not None):
-        if bid >= total:  # (B1 v1) a CTA without a task: the K1 wait here
+        if const_expr(DM):
+            if dm_k >= total // 2:  # (NEXTL F-d) a CTA without a task under DM's placement: the K1 wait here
+                K1W()
+        elif bid >= total:  # (B1 v1) a CTA without a task: the K1 wait here
             K1W()
     if const_expr((PRE and not PRE_LATE) or PI):
         wait_lds_dma(0)  # (PRE) a staged copy no task took is in before the merge reuses the LDS
@@ -2717,6 +2786,7 @@ def run_kattn(c, o_flag=None):
                 oks = [pk_ < np_r for pk_ in ps]
                 if const_expr(TGP):
                     recs = tagged_recs(r_src, [(part_blk_t(r, h, pk_, rt), ok_) for pk_, ok_ in zip(ps, oks)], row_c)
+                    stamp(c, 17)  # (trace builds) the direct merge's tagged records landed (wave 0's)
                 else:
                     recs = [
                         load_rec(
@@ -2729,6 +2799,7 @@ def run_kattn(c, o_flag=None):
                 for k in range_constexpr(n_k):
                     m, l, o0, o1 = fold_rec(m, l, o0, o1, recs[k], oks[k])
                 m, l, o0, o1 = combine_lanes(m, l, o0, o1)
+                stamp(c, 18)  # (trace builds) the direct merge's partitions folded (wave 0's)
                 if const_expr(og):
                     g_inv = fx.Float32(1.0) / l
                     g_of = [bf16_round(fx.Float32(o0[j]) * g_inv) for j in range(4)] + [
@@ -3008,7 +3079,7 @@ def run_kattn(c, o_flag=None):
                 # polls copy b % OREP (many CTAs polling one line serialize on gfx1250)
                 put(o_flag, f_at + tid * (n_l2 * FLAG_STRIDE), fx.Int32(1))
 
-    for j2 in range((mbid < 0).select(fx.Int32(n_l2), mbid), n_l2, M_CTAS):
+    def run_merge(j2):
         j1 = j2 if const_expr(MQ == 1) else j2 // MQ
         rt = j1 % ROW_TILES
         h = (j1 // ROW_TILES) % LOCAL_KV_HEADS
@@ -3019,4 +3090,16 @@ def run_kattn(c, o_flag=None):
         else:
             merge_job(r, h, rt, j2 % MQ)
         stamp(c, 19)  # ... and ends
+
+    if const_expr(DM):
+        # (DM) die d's merge jobs: request r's jobs of its heads' half, ((r H + d H / 2) ROW_TILES + rt) MQ + mq
+        # (head-major, as the tasks), on its roles counted down from the launch's last (die.rank_down)
+        DM_PER_R = (LOCAL_KV_HEADS // 2) * ROW_TILES * MQ
+        dm_kd = ((BLOCKS - 1 - bid_i) >> 3) * 4 + (dm_x & 3)
+        for m_d in range(dm_kd, n_l2 // 2, BLOCKS // 2):
+            r_m = m_d // DM_PER_R
+            run_merge((r_m * LOCAL_KV_HEADS + dm_d * (LOCAL_KV_HEADS // 2)) * (ROW_TILES * MQ) + (m_d - r_m * DM_PER_R))
+    else:
+        for j2 in range((mbid < 0).select(fx.Int32(n_l2), mbid), n_l2, M_CTAS):
+            run_merge(j2)
     stamp(c, 2)  # the merge done (end)
