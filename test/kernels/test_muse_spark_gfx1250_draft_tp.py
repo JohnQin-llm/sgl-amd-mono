@@ -262,6 +262,22 @@ class _Group:
         s0, s1 = words(scratch, s_off), words(peer, p_off)
         return torch.cat([s0[:, : D.S1_ROW0], s1[:, D.S1_ROW0 :]], 1)
 
+    def _cp_coef(self, scratch, region):
+        """(``FDR_CP``) a projection's coefficients [S, COEF_ROWS] from its K parts' partials (scratch ``region``
+        (offset, bytes): [K part][token][row] pairs), summed in part order from part 0 as the kernel's readers sum
+        them (no reduce writes the ``coef`` regions)."""
+        from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
+
+        D = self.D
+        off, nbytes = region
+        pairs = scratch[off : off + nbytes].view(torch.int32).reshape(-1, 2)
+        parts = pairs[: D.K_PARTS * MAX_TOKENS * D.COEF_ROWS, 0].contiguous().view(torch.float32)
+        parts = parts.reshape(D.K_PARTS, MAX_TOKENS, D.COEF_ROWS)[:, : self.S]
+        v = parts[0].clone()
+        for kp in range(1, D.K_PARTS):
+            v = v + parts[kp]
+        return v
+
     def pre_coef(self):
         """D-pre's coefficients of the last layer (a group that shards them: in D-post's
         peer buffer's ``dpc``; ``S1SHARD``: side 0 in D-pre's scratch, side 1 in ``dpc``;
@@ -270,6 +286,8 @@ class _Group:
 
         if getattr(self.D, "s1_mode", lambda n: 0)(NP) == 1:
             return self._s1_coef(self.s_pre, self.DH.dp_scratch_layout(TP)["dp_coef"][0], self.p_post.bytes, self.DH.do_sym_layout(NP)["dpc"][0])  # fmt: skip
+        if getattr(self.D, "FDR_CP", False) and NP < self.D.COEF_SHARD_NPES:
+            return self._cp_coef(self.s_pre, self.DH.dp_scratch_layout(TP)["dp_cpart"])
         if NP < getattr(self.D, "COEF_SHARD_NPES", 2):
             return self.coef
         off, nbytes = self.DH.do_sym_layout(NP)["dpc"]
@@ -345,6 +363,8 @@ class _Group:
         D = self.D
         if getattr(D, "s1_mode", lambda n: 0)(NP) == 1:
             return self._s1_coef(self.s_mlp, D.dm_scratch_layout(TP)["dm_coef"][0], self.p_mlp.bytes, D.dm_sym_layout(NP)["dmc"][0])  # fmt: skip
+        if getattr(D, "FDR_CP", False) and NP < D.COEF_SHARD_NPES:
+            return self._cp_coef(self.s_mlp, D.dm_scratch_layout(TP)["dm_cpart"])
         if NP < getattr(D, "COEF_SHARD_NPES", 2):
             off, nbytes = D.dm_scratch_layout(TP)["dm_coef"]
             buf = self.s_mlp

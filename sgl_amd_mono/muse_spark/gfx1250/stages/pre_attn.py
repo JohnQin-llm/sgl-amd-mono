@@ -42,6 +42,7 @@ from sgl_amd_mono.common.mx import clamp_fp8
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
+    wait_stores,
     bf2_f32,
     bf16_pair,
     bf16_round,
@@ -55,7 +56,7 @@ from sgl_amd_mono.common.ops import (
     wmma_row_sum,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
-from sgl_amd_mono.common.sync import MASK_OOB, POLL_MAX, Mailbox
+from sgl_amd_mono.common.sync import MASK_OOB, POLL_MAX, SENT, Mailbox
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     G_OFF,
     HEAD_DIM,
@@ -109,7 +110,10 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     K1_XMB_PAIRS,
     K1_XREP,
     K1_XSN,
+    K1_PSN,
+    PSN_WORDS,
     K1_XSN_WORDS,
+    K1_XSP,
     K_PART,
     K_PARTS,
     K_PER_WAVE,
@@ -125,6 +129,7 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     TOKENS_PER_PASS,
     token_passes,
     token_tiles,
+    kvp_word,
 )
 from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import lds_barrier
 
@@ -250,7 +255,10 @@ def x_poll_sent(c, kpart, toks):
             specs += [(xsn, base + w, 4), (xsn, base + w + 8, 4)]
     got = []
     for b0 in range(0, len(specs), POLL_MAX):
-        got += mb.poll_sent_words(specs[b0 : b0 + POLL_MAX], rearm=False)
+        if const_expr(K1_XSP):
+            got += mb.poll_sent_words_pipe_x(specs[b0 : b0 + POLL_MAX])  # (NEXTL_XSP) two rounds in flight
+        else:
+            got += mb.poll_sent_words(specs[b0 : b0 + POLL_MAX], rearm=False)
     xb, e = [], 0
     for _ in toks:
         row = []
@@ -741,6 +749,55 @@ def _gemv_gp(c, kpart, row0s, cnt, frs, xb, wave_bytes: int):
             _gp_reduce(c, kpart, row0s, cnt, wv, wave_bytes, cnt_at)
 
 
+def psn_par(c):
+    """(CRFIX_PSN) the word offset of this K1's parity of ``k1_psn_s``: K1's layer & 1."""
+    return (fx.Int32(c["layer"]) & 1) * PSN_WORDS
+
+
+def psn_word(w):
+    """(CRFIX_PSN) a partial's fp32 bits as a sentinel word: all ones (a NaN) becomes 0xFFFFFFFE (still NaN)."""
+    w = fx.Int32(w)
+    return (w == fx.Int32(SENT)).select(fx.Int32(SENT - 1), w)
+
+
+def k1_put(c, part, i, words, psn=None):
+    """A K part's partials ``words`` (fp32 bits) for (part, token, row) index ``i`` ..: tagged pairs at pair ``i`` of
+    ``part`` (``put_words``), or (CRFIX_PSN: ``psn`` = (region, parity word offset), from ``psn_put_args`` outside any
+    traced branch) sentinel words at word ``i`` of this K1's parity of ``k1_psn_s``, one device-scope store (8 / 16 B)."""
+    if const_expr(psn is not None):
+        reg, par = psn
+        vals = [psn_word(w) for w in words]
+        bo.buffer_store(
+            vals[0] if len(vals) == 1 else fx.Vector.from_elements(vals, fx.Int32),
+            rsrc(reg.value),
+            par + i,
+            cache_modifier=CM_DEV,
+        )
+    else:
+        c["put_words"](part, i, words)
+
+
+def psn_put_args(c):
+    """(CRFIX_PSN) ``k1_put``'s ``psn``: (``k1_psn_s``, this K1's parity word offset), or None without the knob. Read
+    outside any traced branch (no ``c.get`` in a traced if)."""
+    return (c["psn_s"], psn_par(c)) if c.get("psn", False) else None
+
+
+def psn_specs(c, pb):
+    """(CRFIX_PSN) this thread's sentinel specs of elements ``pb`` .. ``pb + ELEMS`` (4 words a part, one 16 B load):
+    under K1_HSPLIT its group's PARTS / K1_HSPLIT parts (``hsplit_poll``'s), else every part of its token
+    (``half_sum``'s); [] for a thread past the step's tokens (no K1_HSPLIT)."""
+    S, tid = c["S"], c["tid"]
+    par = psn_par(c)
+    if const_expr(hsplit_on(S)):
+        NR, PPG = S * TOKEN_LANES, PARTS // K1_HSPLIT
+        g, r = tid // NR, tid % NR
+        tk = r // TOKEN_LANES
+        return [(c["psn_s"], par + ((g * PPG + lh) * MAX_TOKENS + tk) * QKVG_ROWS + pb, 4) for lh in range(PPG)]
+    tk = tid // TOKEN_LANES
+    return [(c["psn_s"], par + (hf * MAX_TOKENS + tk) * QKVG_ROWS + pb, 4) for hf in range(PARTS)]
+
+
 @flyc.jit
 def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
     """GEMV of K part ``kpart`` over the row tiles starting at ``row0s`` (traced row
@@ -760,6 +817,8 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
     tiles = token_tiles(S)
     RING_, WAVE_BYTES_ = c.get("ring", RING), c.get("ring", RING) * TILE_BYTES  # (K1_RES: its slots)
     res = c.get("res", False)  # (K1_RES: every tile landed before the x poll, ``res_issue``)
+    assert not c.get("psn", False) or (K1_RV and c.get("gp", 0) == 0), "CRFIX_PSN: the K1_RV put paths only"
+    psn = psn_put_args(c)  # (CRFIX_PSN) hoisted: no c.get in the traced branches below
     # (K1v2) ``frs_in``: the first len(frs_in) tiles' A fragments, already in VGPRs (loaded from global); tile it past
     # them is in slot it - len(frs_in) of the wave's region (landed). ``xb_in``: the B operands, built by the caller
     # (no x poll). ``wave_bytes``: a wave's region (the accumulators and the K1_WL staging past them).
@@ -947,10 +1006,12 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
                         row0 = row0s[0]
                         for j in range_constexpr(1, n):
                             row0 = (it == j).select(row0s[j], row0)
-                        c["put_words"](
+                        k1_put(
+                            c,
                             part,
                             (kpart * MAX_TOKENS + tkl) * QKVG_ROWS + row0 + 2 * qc,
                             [fx.Float32(v2[0]).bitcast(fx.Int32), fx.Float32(v2[1]).bitcast(fx.Int32)],
+                            psn,
                         )
             if const_expr(SECOND_TASKS > 0):
                 lds_barrier()  # the LDS is reused by the next task / stage
@@ -987,8 +1048,13 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
                     for j in range_constexpr(1, n):
                         row0 = (it == j).select(row0s[j], row0)
                     at_p = (kpart * MAX_TOKENS + tk) * QKVG_ROWS + row0 + 8 * hh
-                    for q in range_constexpr(ACC // 2):
-                        c["put_words"](part, at_p + 2 * q, [vs[2 * q].bitcast(fx.Int32), vs[2 * q + 1].bitcast(fx.Int32)])  # fmt: skip
+                    if const_expr(psn is not None):
+                        # (CRFIX_PSN) the 8 rows' sums as two 16 B sentinel-word stores
+                        k1_put(c, part, at_p, [vs[q].bitcast(fx.Int32) for q in range(4)], psn)
+                        k1_put(c, part, at_p + 4, [vs[4 + q].bitcast(fx.Int32) for q in range(4)], psn)
+                    else:
+                        for q in range_constexpr(ACC // 2):
+                            c["put_words"](part, at_p + 2 * q, [vs[2 * q].bitcast(fx.Int32), vs[2 * q + 1].bitcast(fx.Int32)])  # fmt: skip
             if const_expr(wl):
                 # (K1_WL) the wave's 16 lines (tiles 2 w, 2 w + 1 x 8 tokens): store s, lane l writes chunk qc = l % 8
                 # (rows 2 qc, 2 qc + 1) of line lw = 4 s + l / 8, from the staging slot of the lane that summed it
@@ -1011,10 +1077,12 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
                             row0 = row0s[0]
                             for j in range_constexpr(1, n):
                                 row0 = (itl == j).select(row0s[j], row0)
-                            c["put_words"](
+                            k1_put(
+                                c,
                                 part,
                                 (kpart * MAX_TOKENS + tkl) * QKVG_ROWS + row0 + 2 * qc,
                                 [fx.Float32(v2[0]).bitcast(fx.Int32), fx.Float32(v2[1]).bitcast(fx.Int32)],
+                                psn,
                             )
         if const_expr(SECOND_TASKS > 0):
             lds_barrier()  # the LDS is reused by the next task / stage
@@ -1611,6 +1679,41 @@ def head_math(e, cs, sn, is_q, normed, use_rope):
     return [normed.select(roped.select(bf16_round(rot[j]), n[j]), e[j]) for j in range(ELEMS)]
 
 
+def half_sum_psn(c, pb, ps):
+    """(CRFIX_PSN) ``half_sum``'s result from the sentinel words (``psn_specs``: 4 words a part, every part of the
+    thread's token), polled by ``ps`` (``poll_sent_words[_pipe]``, not re-armed: ``psn_clear``), summed in slot order."""
+    got = ps(psn_specs(c, pb), rearm=False)
+    out = []
+    for j in range_constexpr(ELEMS):
+        v = got[0][j].bitcast(fx.Float32)
+        for hf in range_constexpr(1, PARTS):
+            v = v + got[hf][j].bitcast(fx.Float32)
+        out.append(bf16_round(v))
+    return out[0], out[1], out[2], out[3]
+
+
+def psn_head_pb(c, h):
+    """(CRFIX_PSN) head task ``h``'s first element of this thread (``stage_head``'s col0 + d0)."""
+    is_q = h < LOCAL_Q_HEADS
+    is_k = (h >= LOCAL_Q_HEADS) & (h < LOCAL_Q_HEADS + LOCAL_KV_HEADS)
+    kv_head = is_k.select(h - LOCAL_Q_HEADS, h - LOCAL_Q_HEADS - LOCAL_KV_HEADS)
+    col0 = is_q.select(h * HEAD_DIM, is_k.select(K_OFF, V_OFF) + kv_head * HEAD_DIM)
+    return col0 + (c["lane"] % 16) * ELEMS
+
+
+def psn_clear(c, pb, mb):
+    """(CRFIX_PSN) SENT back into the words this thread read (``psn_specs``), device scope, through Mailbox ``mb``
+    (hoisted by the caller), then wait for those stores (a late SENT must not land after the next writer's partials:
+    the kernels are not waited on)."""
+    S, tid = c["S"], c["tid"]
+    if const_expr(hsplit_on(S)):
+        mb.rearm_sent_words(psn_specs(c, pb))
+    else:
+        if tid // TOKEN_LANES < S:
+            mb.rearm_sent_words(psn_specs(c, pb))
+    wait_stores()
+
+
 def half_sum(poll, part, tk, pb, pm=None):
     """Token ``tk``'s elements ``pb`` .. ``pb + ELEMS`` of the projection: the K
     parts' fp32 partials (``PARTS`` slots a row) from the mailbox, summed in slot
@@ -1674,6 +1777,13 @@ def hsplit_poll(c, pb):
         for lh in range(PPG)
         for p in range(2)
     ]
+    if const_expr(c.get("psn", False)):
+        # (CRFIX_PSN) the group's parts as sentinel words, one 16 B spec a part (not re-armed here: ``psn_clear``)
+        got = c["hpoll_sent"](psn_specs(c, pb), rearm=False)
+        for lh in range_constexpr(PPG):
+            v = [got[lh][j].bitcast(fx.Float32) for j in range(ELEMS)]
+            fx.ptr_store(fx.Vector.from_elements(v, fx.Float32), c["red"] + ((g * PPG + lh) * NR + r) * ELEMS)
+        return
     pm = c.get("hpoll")  # (K1_HGAP: masked re-polls; K1_HPIPE: two rounds in flight, at most 31 specs)
     if const_expr(pm is not None):
         gq = pm(specs, limit=2 * PPG)
@@ -1752,7 +1862,7 @@ def head_tk_d0(c):
 
 
 @flyc.jit
-def stage_head(c, h, dev_store: bool = False):
+def stage_head(c, h, dev_store: bool = False, qp: bool = False):
     """Head task ``h`` (q heads, then k heads, then v heads): every token's head
     from the halves' partials, token ``tid / 16`` (+ 32 a pass) on 16 lanes of
     ``ELEMS`` dims each. q and k: the per-head norm (q then the query scale) and
@@ -1781,8 +1891,12 @@ def stage_head(c, h, dev_store: bool = False):
     )  # bf16 caches in SGLang's vectorized_5d layout, 64-key pages (``KV5_*``)
     assert not (KV5 and (KV_ROWS or SWA_ROWS)), "the 5D cache has one layout"
     hpf = c.get("hpf")  # (K1_HPF: this thread's gathers, loaded under the x wait, ``head_gathers``)
+    kvp_on = c.get("kvp_on", False)  # (NEXTL KVP, QP bit 4) the new tokens' fp8 K / V words also as tagged pairs
+    kvp_reg = c.get("kvp") if kvp_on else None
     assert hpf is None or token_passes(S) == 1
     pm = c.get("hpoll")  # (K1_HGAP: masked partial polls)
+    psn, ps = c.get("psn", False), c.get("hpoll_sent")  # (CRFIX_PSN: the sentinel partials and their poll)
+    assert not psn or (token_passes(S) == 1 and not K1_FK12), "CRFIX_PSN: one token pass, no K1_FK12"
     hs = hsplit_on(S)
     if const_expr(hs):
         lds_barrier()  # (K1_HSPLIT) every wave's GEMV LDS reads over before the groups' values land in ``red``
@@ -1830,6 +1944,8 @@ def stage_head(c, h, dev_store: bool = False):
             stamp(c, 9)  # (trace builds) the head task's gathers in (K1_HPF: its entry)
             if const_expr(hs):
                 e0, e1, e2, e3 = hsplit_sum(c)
+            elif const_expr(psn):
+                e0, e1, e2, e3 = half_sum_psn(c, col0 + d0, ps)
             elif const_expr(K1_FK12 and pm is None):
                 (e0, e1, e2, e3), bad = half_sum_fast(poll, part, tk, col0 + d0)
                 if bad:  # a stale pair: the device poll's slot-order sum
@@ -1846,6 +1962,10 @@ def stage_head(c, h, dev_store: bool = False):
                     tk * Q_K + h * HEAD_DIM + d0,
                     cache_modifier=store_cm,
                 )
+                if const_expr(qp):
+                    # (NEXTL QP) the same 4 bf16 as 2 tagged pairs: an F-d consumer polls them (no flag, no Q load)
+                    qw = vec.bitcast(fx.Int32)
+                    c["put_words"](c["qp"], (tk * Q_K + h * HEAD_DIM + d0) // 2, [qw[0], qw[1]])
             else:
                 if is_k:
                     bo.buffer_store(
@@ -1890,6 +2010,41 @@ def stage_head(c, h, dev_store: bool = False):
                                     vec[j],
                                     2,
                                 )
+                elif const_expr(kvp_on):
+                    # (NEXTL KVP) the kvpk word as a tagged pair whatever the slot, then the cache append as below
+                    kvpk = fp8_pack4(
+                        clamp_fp8(out[0]),
+                        clamp_fp8(out[1]),
+                        clamp_fp8(out[2]),
+                        clamp_fp8(out[3]),
+                    )
+                    c["put_words"](kvp_reg, kvp_word(kv_head, is_k.select(fx.Int32(0), fx.Int32(1)), tk, d0), [kvpk])
+                    if slot >= 0:
+                        # NHD page-16 fp8: slot s, head hh, dim d at byte (s KV_HEADS + hh) HEAD_DIM + d;
+                        # a full layer's head-major pool (``kv_rows``): byte (hh rows + s) HEAD_DIM + d
+                        idx = (slot * LOCAL_KV_HEADS + kv_head) * (HEAD_DIM // 4) + d0 // 4
+                        # a sliding layer's head-major SWA pool (``swa_rows``): byte (hh swa_rows + s) HEAD_DIM + d
+                        idx_swa = idx
+                        if const_expr(SWA_ROWS > 0):
+                            idx_swa = (kv_head * SWA_ROWS + slot) * (
+                                HEAD_DIM // 4
+                            ) + d0 // 4
+                        idx_full = idx
+                        if const_expr(KV_ROWS > 0):
+                            idx_full = (kv_head * KV_ROWS + slot) * (
+                                HEAD_DIM // 4
+                            ) + d0 // 4
+                        if const_expr(KV_ROWS > 0 or SWA_ROWS > 0):
+                            idx = (use_swa != 0).select(idx_swa, idx_full)
+                        if is_k:
+                            bo.buffer_store(
+                                kvpk, rsrc(a["k_cache"]), idx, cache_modifier=store_cm
+                            )
+                        else:
+                            bo.buffer_store(
+                                kvpk, rsrc(a["v_cache"]), idx, cache_modifier=store_cm
+                            )
+
                 elif slot >= 0:
                     packed = fp8_pack4(
                         clamp_fp8(out[0]),
@@ -1933,6 +2088,8 @@ def stage_gate(c, g, dev_store: bool = False):
     store_cm = CM_DEV if dev_store else 0
     d0 = (lane % 16) * ELEMS
     pm = c.get("hpoll")  # (K1_HGAP: masked partial polls)
+    psn, ps = c.get("psn", False), c.get("hpoll_sent")  # (CRFIX_PSN)
+    assert not psn or token_passes(S) == 1, "CRFIX_PSN: one token pass"
     hs = hsplit_on(S)
     if const_expr(hs):
         lds_barrier()  # (K1_HSPLIT) as ``stage_head``'s
@@ -1943,6 +2100,8 @@ def stage_gate(c, g, dev_store: bool = False):
         if tk < S:
             if const_expr(hs):
                 e = hsplit_sum(c)
+            elif const_expr(psn):
+                e = half_sum_psn(c, G_OFF + g * HEAD_DIM + d0, ps)
             else:
                 e = half_sum(poll, part, tk, G_OFF + g * HEAD_DIM + d0, pm)
             stamp(c, 10)  # (trace builds) thread 0's partials polled
@@ -1994,11 +2153,18 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
     if const_expr(domh):
         assert domh_on(S, c["late"]), ("CRFIX_DOMH: the TP8 8-row shape only", S, c["late"])
         assert not c.get("qdie", False) and not c.get("kv_heads_only", False), "CRFIX_DOMH: not with QDIE / HC"
+    psn_on = c.get("psn", False)  # (CRFIX_PSN) hoisted: no c.get in the traced task branches below
+    psn_mb = c["put"].__self__ if psn_on else None
     if const_expr(K1_HGAP > 0):
         # (K1_HGAP) the head / gate tasks' partial polls: masked re-polls at this gap (a pair has one reader)
         mb = c["put"].__self__
         hmb = Mailbox(mb.tag, peer_gap=mb.peer_gap, dev_gap=K1_HGAP)
         c["hpoll"] = hmb.poll_masked_pipe if K1_HPIPE else hmb.poll_masked
+        if const_expr(c.get("psn", False)):
+            # (CRFIX_PSN) the sentinel partials' poll at the same gap (two rounds in flight under K1_HPIPE)
+            c["hpoll_sent"] = hmb.poll_sent_words_pipe if K1_HPIPE else hmb.poll_sent_words
+    elif const_expr(c.get("psn", False)):
+        c["hpoll_sent"] = c["put"].__self__.poll_sent_words
     if const_expr(x_flag is not None and defer):
         # deferred norms (the GEMV polls its unpooled rows itself): the boundary CTAs'
         # (0 .. S) tasks run on the last S CTAs, which issue both tasks' weights on arrival
@@ -2134,6 +2300,7 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
     if const_expr(c.get("kv_heads_only", False)):
         # (attention lv bit 39, HC) the k / v head tasks only: the next launch builds q and the o_gate rows itself
         assert not dev_store, "HC: merged layers only"
+        assert not psn_on, "CRFIX_PSN: not with HC"
         if const_expr(K1_KVR):
             # (K1_KVR) the k / v head j on the j-th highest CTA below the merge CTAs that is not late
             late = set(b0 + i for b0, n in c.get("late", ()) for i in range(n))  # ([(first CTA, count)])
@@ -2150,15 +2317,18 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         # (``task_pre``, ATTNX_OGS) work a head / gate task CTA does before its task: called with the task index 0 ..
         # HEAD_TASKS + GATE_TASKS - 1; its stores go before the k1_done release below
         pre = c.get("task_pre")
+        qp_on = c.get("qp_on", False)  # (NEXTL QP bit 1; set with done_flag only. Read here: no method call on c in a traced if)
         if (task >= HT0) & (task < HT0 + HEAD_TASKS):
             if const_expr(pre is not None):
                 pre(task - HT0)
-            stage_head(c, task - HT0, dev_store=dev_store)
+            stage_head(c, task - HT0, dev_store=dev_store, qp=qp_on)
             if const_expr(dev_store):
                 release_stores()
                 lds_barrier()
                 if c["tid"] == 0:
                     c["put"](done_flag, (task - HT0) * FLAG_STRIDE, fx.Int32(1))
+            if const_expr(psn_on):
+                psn_clear(c, psn_head_pb(c, task - HT0), psn_mb)  # (CRFIX_PSN) after the outputs and k1_done
         if (task >= GT0) & (task < GT0 + GATE_TASKS):
             if const_expr(pre is not None):
                 pre(HEAD_TASKS + (task - GT0))
@@ -2170,6 +2340,8 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                     c["put"](
                         done_flag, (HEAD_TASKS + (task - GT0)) * FLAG_STRIDE, fx.Int32(1)
                     )
+            if const_expr(psn_on):
+                psn_clear(c, G_OFF + (task - GT0) * HEAD_DIM + (c["lane"] % 16) * ELEMS, psn_mb)  # (CRFIX_PSN)
     stamp(c, 3)  # the head / gate task done (end)
 
 

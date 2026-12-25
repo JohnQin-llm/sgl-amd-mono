@@ -4,6 +4,8 @@
 - ``BuddySync`` on the post-placement hook keeps rank r's copies byte-equal to rank r - 1's live experts, in the same
   buffers, through SGLang's own placement: the gate-only forced rotation and the planner's re-placement.
 - Without the refresh the copies go stale, and the byte-exact gate (``stale``) says so.
+- The bf16-expert layers K3 runs take copies of their (w13, w2) under ``BUDDY_BF16`` (SGLANG_AMD_MONO_MUSE_K3_BUDDY_BF16),
+  with 0 scale entries in ``k3_budtab``; with it off (the default) they take none.
 - SGLang's guard: with K3_BUDDY on and no refresh registered, the first forward and any placement raise; with the
   knob off nothing is deferred and the placement runs as before."""
 
@@ -57,9 +59,14 @@ def _layer(rank, i):
     return view, moe
 
 
+BF16_SHAPES = {"w13": (N_LOCAL, 2 * 8, 16), "w2": (N_LOCAL, 16, 8)}  # (layer 0: a bf16-expert layer, no scales)
+
+
 def _runner(rank):
     r = object.__new__(R.MuseMonoRunner)
-    views, modules = [types.SimpleNamespace(kind="bf16")], [types.SimpleNamespace(mlp=None)]
+    g = torch.Generator().manual_seed(77 + rank)
+    bt = {k: torch.randn(*s_, generator=g).to(torch.bfloat16) for k, s_ in BF16_SHAPES.items()}
+    views, modules = [types.SimpleNamespace(kind="bf16", s13=None, s2=None, **bt)], [types.SimpleNamespace(mlp=None)]
     for i in (1, 2):
         v, moe = _layer(rank, i)
         views.append(v)
@@ -104,9 +111,19 @@ def _rank_main(rank, init, results):
     os.environ["SGLANG_AMD_MONO_MUSE_K3_BUDDY"] = "1"
     R.BUDDY_CHECK = True
     EP._FORCE = True
+    R.BUDDY_BF16 = True  # (GEMMRF R7: opt-in, default off; this rank's process only)
     r = _runner(rank)
     r.buddy_w = r._load_buddy()
     ok["load"] = r._buddy_stale() == [] and _equal_prev(r, 1) and _equal_prev(r, 2)
+    # (BUDDY_BF16) the bf16-expert layer's (w13, w2) copied too, its scale entries None -> k3_budtab 0
+    bw = r.buddy_w.get(0)
+    ok["bf16"] = (bw is not None and bw[1] is None and bw[3] is None and _equal_prev(r, 0)
+                  and bw[0].dtype == torch.bfloat16 and bw[0].shape == r.views[0].w13.shape
+                  and r.experts_buddy(0)[1] == 0 and r.experts_buddy(0)[3] == 0 and r.experts_buddy(0)[0] != 0)
+    R.BUDDY_BF16 = False
+    ok["bf16_off"] = 0 not in r._load_buddy() and sorted(r._buddy_raw) == [1, 2]
+    R.BUDDY_BF16 = True
+    r.buddy_w = r._load_buddy()
     sync = r._register_buddy_sync()
     ok["registered"] = sync.check and sync in EP._POST_PLACEMENT and "k3_buddy" in EP._refreshed()
     addrs = {i: [t.data_ptr() for t in r._buddy_raw[i]] for i in (1, 2)}
