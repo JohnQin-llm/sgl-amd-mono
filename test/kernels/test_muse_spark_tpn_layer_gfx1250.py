@@ -165,6 +165,14 @@ SO = {**({"sent_o": True} if SENT_O else {}), **({"rlocal": RLOCAL} if RLOCAL el
 PART_K2 = os.environ.get("MUSE_PART_K2", "0") == "1"  # merged sliding builds: K2 merges the TGP partials (S3)
 SO_L = {**({"og_tag": True} if OG_TAG else {}), **({"msplit": MSPLIT} if MSPLIT != 1 else {}),
         **({"part_k2": True} if PART_K2 else {})}  # fmt: skip
+# MUSE_LOOP_LEAN=1: the loop builds take the runner's ``LOOP_LEAN`` options, the merged builds keep theirs; or a comma list
+# of the options to drop (rskip, bfree, og_tag, msplit, pfx)
+LOOP_LEAN_ = os.environ.get("MUSE_LOOP_LEAN", "0")
+_LEAN = {"rskip": False, "bfree": False, "og_tag": False, "msplit": 1, "pfx": False}
+LOOP_O = {**SO, **SO_L, **({k: v for k, v in _LEAN.items() if LOOP_LEAN_ == "1" or k in LOOP_LEAN_.split(",")})}
+# (bench) merged builds with the ring-buddy experts (K3Build.buddy): the copies are clones of the rank's OWN experts, so
+# the timing is the buddy build's (plan, balanced loads, separate memory) but the values are not a served step's
+BUDDY = os.environ.get("MUSE_BUDDY", "0") == "1"
 TRACE = os.environ.get("MUSE_TRACE", "0") == "1"  # (bench) the trace builds: every stage's stamps of a middle layer
 # (R3 arm 2, B1: LayerBuild.cut) the "layer" chain as cut launches: K1 of layer 0, head (layer 0's attention and o
 # stages), mid li = 0 .. LAYERS - 2 (layer li's K2 rest, K3, layer li + 1's K1, attention and o stages), tail (the last
@@ -401,12 +409,12 @@ def _kernels(S, ql, pshard, form="layer"):
             ),
             "loop": build_layer_loop(
                 LayerLoopBuild(tokens=S, q_len=ql, npes=NP, pshard=pshard, ug_dyn=UG_DYN, plan_in=PLAN_IN,
-                               trace=TRACE, **SO, **SO_L)  # fmt: skip
+                               trace=TRACE, **({"dual": True} if DUAL else {}), **LOOP_O)  # fmt: skip
             ),
             **({
                 "loop_s": build_layer_loop(  # the sliding loop (the runner's LOOP_SPLIT segments)
                     LayerLoopBuild(tokens=S, q_len=ql, npes=NP, pshard=pshard, ug_dyn=UG_DYN, plan_in=PLAN_IN,
-                                   trace=TRACE, kind="sliding", **SO, **SO_L)  # fmt: skip
+                                   trace=TRACE, kind="sliding", **LOOP_O)  # fmt: skip
                 ),
             } if KINDS and SLOOP else {}),
             **({
@@ -425,7 +433,7 @@ def _kernels(S, ql, pshard, form="layer"):
         "layer": build_layer(
             LayerBuild(
                 tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN,
-                kind="sliding" if KIND == "sliding" else "", trace=TRACE, **SO, **SO_L,
+                kind="sliding" if KIND == "sliding" else "", trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L,
             )  # fmt: skip
         ),
         **({
@@ -440,6 +448,36 @@ def _kernels(S, ql, pshard, form="layer"):
         } if B1 else {}),
     }
 
+
+class _Fast:
+    """A FlyDSL launcher run as the runner's ``_go`` runs it: the first call compiles its CompiledFunction, later
+    calls take the positional fast path (``@flyc.jit`` re-traces on every call: ~1 s an eager layer launch)."""
+
+    def __init__(self, launch):
+        self.launch, self.compiled = launch, None
+
+    def __call__(self, *args, stream):
+        if self.compiled is not None:
+            self.compiled(*args, stream)
+            return
+        import flydsl.compiler as flyc
+
+        self.compiled = flyc.compile(self.launch, *args, stream)
+
+def _load_buddy(C):
+    """(MUSE_BUDDY) every chain layer's buddy copies and their addresses in ``k3_budtab`` (the runner's _write_budtab)."""
+    from sgl_amd_mono.muse_spark.gfx1250.config import LAYER_SLOTS
+    from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import k3_scratch_layout
+
+    off, _ = k3_scratch_layout()["k3_budtab"]
+    tab, C.buddy = torch.zeros(LAYER_SLOTS * 4, dtype=torch.int64), []
+    for li in range(LAYERS):
+        w = [getattr(C.layers[li], n).clone() for n in ("w13", "s13", "w2", "s2")]
+        C.buddy.append(w)
+        row = (LAYER0 + li) % LAYER_SLOTS * 4
+        tab[row : row + 4] = torch.tensor([x.data_ptr() for x in w], dtype=torch.int64)
+    C.scratch_k3[off : off + tab.numel() * 8].copy_(tab.view(torch.uint8).to(C.dev))
+    torch.cuda.synchronize()
 
 def _k1(K, C, x, Lw, epoch, layer, stream):
     K["k1"](
@@ -917,11 +955,16 @@ def _bench(K, C, epoch, form, pshard, reps=40):
         out[f"us_{name}"] = (round(ts[len(ts) // 2], 2), round(ts[0], 2))
         del g
     out["bench_errs"] = _errs(epoch)
+    o_ = _outs(C)  # (the last replay's outputs: an arm's bits against another's on the same inputs)
+    out["bench_digest"] = {n: _digest(o_[n])[:12] for n in ("res", "ids", "scores", "attn_in")}
     out["layers"] = LAYERS
     if TRACE:
         # the stamps of the last replay of the combined graph (it ran last)
         torch.cuda.synchronize()
         out["trace"] = _trace(C, form, LAYERS // 2)
+        if os.environ.get("MUSE_TRACE_DUMP") and os.environ.get("MUSE_TRACE_ALL", "0") == "1":  # (tg_crit.py: a dump a layer)
+            for li in range(LAYERS - 1):
+                _trace(C, form, li, dump=f"L{li:02d}_")
         try:
             out.update(_leaf_trace(C))  # (K3_LEAF = 3) the wave-group combiners' cycle stamps, every layer
         except Exception as ex:
@@ -1005,7 +1048,7 @@ def _rot_sweep(C, epoch, g):
     return out
 
 
-def _trace(C, form, li):
+def _trace(C, form, li, dump=""):
     """Every stage's stamps of layer ``li`` (trace builds): {region: {stamp: (p50, max) us from the layer's
     first stamp, CTAs}}."""
     from sgl_amd_mono.common.plan import BLOCKS
@@ -1039,7 +1082,7 @@ def _trace(C, form, li):
     if os.environ.get("MUSE_TRACE_DUMP"):
         # raw clocks (100 MHz ticks) a region [CTA, slot] of this layer, for cross-rank timelines
         torch.save({k: v.to(torch.int64) for k, v in ts.items()},
-                   f"{os.environ['MUSE_TRACE_DUMP']}_{form}_{KIND}_r{torch.cuda.current_device()}.pt")  # fmt: skip
+                   f"{os.environ['MUSE_TRACE_DUMP']}{dump and '_' + dump.rstrip('_')}_{form}_{KIND}_r{torch.cuda.current_device()}.pt")  # fmt: skip
     out = {}
     for name, v in ts.items():
         cells = {}
@@ -1155,7 +1198,10 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
     deadline = float(os.environ.get("MUSE_DEADLINE_S", "5"))
     t0 = time.time()
     C = Chain(rank, dev, S, ql, ctx, clone_experts=which == "bench")
-    K = _kernels(S, ql, pshard, form)
+    if BUDDY:
+        assert which == "bench" and form == "layer", "MUSE_BUDDY: the layer bench only"
+        _load_buddy(C)
+    K = {n: _Fast(f) for n, f in _kernels(S, ql, pshard, form).items()}
     from sgl_amd_mono.muse_spark.gfx1250.device import PEER_GAP
 
     res = {"rank": rank, "form": form, "kind": KINDS or KIND, "plan_in": PLAN_IN, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "fold": FOLD, "og_tag": OG_TAG, "msplit": MSPLIT, "b1": int(B1) + int(B1H), "deadline_s": deadline,
