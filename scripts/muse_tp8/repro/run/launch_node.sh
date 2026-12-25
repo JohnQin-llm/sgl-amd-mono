@@ -27,6 +27,7 @@ SIM=${SIM:-1}
 SGLENV=${SGLENV:-$REPRO/env/bstack_th1_noh1.env}
 CACHE_ROOT=${CACHE_ROOT:-/k/cache}
 . "$REPRO/repro.conf"                               # CONFIG_NAME, CACHE_NAME
+CACHE_NAME=${ARM_CACHE:-$CACHE_NAME}                  # an A/B arm's own cache dir name
 FLYDSL_CACHE=${FLYDSL_CACHE:-$CACHE_ROOT/$CACHE_NAME}
 
 # 1. drop knob families a caller may have exported (as the session does); the image's own ENV stays
@@ -66,5 +67,5 @@ python3 -c 'import importlib.metadata as m, flydsl, os; print("flydsl", m.versio
 echo "$CONFIG_NAME node $NODE_RANK: tree $TREE cache $FLYDSL_CACHE ($(bash "$REPRO/run/cache_digest.sh" "$FLYDSL_CACHE"))"
 cd /tmp
 exec env MODEL="$MODEL" DRAFT="$DRAFT" MONO_SRC="$TREE" NODE_RANK="$NODE_RANK" NNODES=2 DIST_INIT="$DIST_INIT" PORT="$PORT" SIM="$SIM" \
-  EXTRA_ARGS="--max-total-tokens 14647408 --port $PORT${ADMIN_KEY:+ --admin-api-key $ADMIN_KEY}" \
+  EXTRA_ARGS="--max-total-tokens 14647408 --port $PORT${ADMIN_KEY:+ --admin-api-key $ADMIN_KEY}${EXTRA_SRV_ARGS:+ $EXTRA_SRV_ARGS}" \
   bash "$TREE/scripts/muse_spark_tp4/launch_tep8.sh" c1

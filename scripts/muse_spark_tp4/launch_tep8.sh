@@ -35,6 +35,7 @@ CFG_DIR=$HERE/cfg
 set -a
 . "$HERE/env/mono_tep8.env"
 . "$HERE/env/sglang.env"
+[ -z "${ARM_ENV:-}" ] || . "$ARM_ENV"  # an A/B arm's overrides, sourced last
 set +a
 SCHED=(--max-running-requests "$MRR" --cuda-graph-max-bs-decode 1 --chunked-prefill-size 8192
   --prefill-decode-interval 64 --min-free-slots-delay 1 --disable-cuda-graph-padding --stream-interval 20)
