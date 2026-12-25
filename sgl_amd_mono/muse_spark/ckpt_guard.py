@@ -7,7 +7,7 @@ into a partial load without an error. With the variable set, ``check_shards`` re
 unless the index names exactly ``n`` shard files, every one of them exists by name, and
 a listing of the dir finds exactly those. The spec runs it before the TP workers start
 and again on every rank after its weights loaded, and raises: never a silent partial
-load. A transient listing or read error (EIO about 1 in 20 on one NFS mount) must
+load. A transient listing or read error (EIO about 1 in 20 on the node-e NFS mount) must
 not refuse a good checkpoint, so the check is repeated (``ATTEMPTS``, ``RETRY_S``
 apart) and refuses only when every attempt finds a problem.
 """

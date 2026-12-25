@@ -48,6 +48,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import LOG2E, MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     TRACE_LAYERS,
     TRACE_SLOTS,
+    TRACE_WAITS,
     lds_dma_16,
     poll_flags,
     release_stores,
@@ -63,6 +64,7 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_RING_DEPTH as RING_DEPTH
 from sgl_amd_mono.muse_spark.gfx1250.layout import ATTN_V_STEPS as V_STEPS
 from sgl_amd_mono.muse_spark.gfx1250.stages.attention import (
     fp8_words_to_bf16,
+    fp8_words_to_bf16_pk8,
     tr8_offset,
 )
 
@@ -90,6 +92,13 @@ IDS_CHUNKS = 16  # chunks whose page ids a task stages in LDS (the window's)
 O_COPIES = 16
 PART_ROW = 4 + HEAD_DIM  # fp32 words a partial row: (m, l, pad, pad, O[128])
 Q_PITCH = HEAD_DIM + 8  # the Q tile's LDS pitch (bf16 elements, 16 B aligned rows)
+# (DR2) the chunk loop's fp8 K / V upcast eight bytes an instruction (v_cvt_scale_pk8_bf16_fp8, scale 2^0: exact, the
+# same bits as the byte-wise v_cvt_f32_fp8 + bf16 pack; K-attn's lv bit 0)
+UP8 = True
+
+
+def _up8(words):
+    return fp8_words_to_bf16_pk8(words) if UP8 else fp8_words_to_bf16(words)
 
 
 def o_flag_stride(n_flags: int) -> int:
@@ -566,7 +575,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                             + ((2 * step + g2) * 256 + l16 * 16) // 4
                         )
                         w = fx.Vector(fx.ptr_load(widx, result_type=V4I))
-                        kb.append(fp8_words_to_bf16([w[e] for e in range(4)]))
+                        kb.append(_up8([w[e] for e in range(4)]))
                 # ---- S^T: tile (it, kt): row l16, keys 8 g2 + e of key tile kt; scaled and masked
                 # (the prefix's keys only: the block's are the merge's, in bf16)
                 # (a chunk with no masked key)
@@ -660,7 +669,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
                         words += [
                             fx.Int32(w[h]) & v_keep[2 * pgi + h] for h in range(2)
                         ]
-                    b_v.append(fp8_words_to_bf16(words))
+                    b_v.append(_up8(words))
                 accs = [
                     [
                         wmma_bf16(p_ops[it], b_v[dt], accs[it][dt])
@@ -1067,8 +1076,9 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None, plan_only=False):
             [load_rec(r_src, idx, (dch + 8 * dp) * 8) for idx in idxs] for dp in passes
         ]
         if const_expr(c.get("trace_on", False)):
-            # (trace builds: the stamp after the records' arrival)
-            rocdl.s_wait_loadcnt(0)
+            # (trace builds: the stamp after the records' arrival with SGLANG_AMD_MONO_TRACE_WAITS=1; else at issue)
+            if const_expr(TRACE_WAITS):
+                rocdl.s_wait_loadcnt(0)
             stamp(c, 12)  # (trace) the records (and the block's K / V) in
         for pi in range_constexpr(len(passes)):
             dp = passes[pi]

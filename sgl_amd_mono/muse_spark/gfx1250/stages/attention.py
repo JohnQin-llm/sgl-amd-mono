@@ -87,12 +87,15 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     WINDOW,
 )
 from flydsl._mlir import ir as mlir_ir
+from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_WAITS
 from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_BLOCKS as W_TRACE_BLOCKS
 from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_LAYERS as W_TRACE_LAYERS
 from sgl_amd_mono.muse_spark.gfx1250.device import TRACE_SLOTS as W_TRACE_SLOTS
 from sgl_amd_mono.muse_spark.gfx1250.device import WTRACE0, WTRACE_BIDS, WTRACE_POINTS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
+    DEV_GAP,
     FLAG_STRIDE,
+    MGAP,
     OG_ONCE,
     async_copy16,
     lds_dma_16,
@@ -253,6 +256,14 @@ def fp8_words_to_bf16(words):
     return fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16)
 
 
+def tree_max(vals):
+    """The maximum of ``vals`` as a balanced tree of ``fx.max`` (a plain helper: unrolled at build)."""
+    lvl = list(vals)
+    while len(lvl) > 1:
+        lvl = [fx.max(lvl[2 * q], lvl[2 * q + 1]) for q in range(len(lvl) // 2)] + (lvl[-1:] if len(lvl) % 2 else [])
+    return lvl[0]
+
+
 def fp8_words_to_bf16_pk8(words):
     """``fp8_words_to_bf16`` through ``v_cvt_scale_pk8_bf16_fp8`` (gfx1250: eight E4M3 bytes of two words a
     conversion, scale 2^0, exact; the same bits as the byte-wise form)."""
@@ -277,9 +288,11 @@ def fp8_words_to_bf16_pk8(words):
 
 
 def lstamp(c, idx: int):
-    """(trace builds) stamp ``idx`` once this thread's loads in flight landed: the prologue's phases."""
+    """(trace builds) stamp ``idx``: the prologue's phases. With SGLANG_AMD_MONO_TRACE_WAITS=1 only once this thread's
+    loads in flight landed (a wait the untraced build does not have); by default at issue (timing-neutral)."""
     if const_expr(c.get("trace_on", False)):
-        rocdl.s_wait_loadcnt(0)
+        if const_expr(TRACE_WAITS):
+            rocdl.s_wait_loadcnt(0)
         stamp(c, idx)
 
 
@@ -326,6 +339,20 @@ def wmma_fp8(a, b, c):
     label, the same in a and b), c = 8 fp32 a lane."""
     return fx.Vector(
         rocdl_raw.wmma_f32_16x16x64_fp8_fp8_(T.vec(8, T.f32), as_ir_value(a), as_ir_value(b), as_ir_value(c))
+    )
+
+
+def async_copy16_saddr(lds_addr, voff, sbase, th: int):
+    """``global_load_async_to_lds_b128`` in the saddr form: 16 B a lane, LDS[``lds_addr``] <- memory[``sbase`` +
+    zero-extended ``voff``] (``sbase`` a wave-uniform i64 the instruction reads from SGPRs, ``voff`` the lane's i32
+    byte offset, ``th`` the cache policy: 0 or 1 = TH_LOAD_NT). The compiler does not count it (``wait_lds_dma``)."""
+    assert th in (0, 1), th
+    llvm.inline_asm(
+        None,
+        [as_ir_value(fx.Int32(lds_addr)), as_ir_value(fx.Int32(voff)), as_ir_value(fx.Int64(sbase))],
+        "global_load_async_to_lds_b128 $0, $1, $2" + (" th:TH_LOAD_NT" if th else ""),
+        "v,v,s",
+        has_side_effects=True,
     )
 
 
@@ -682,6 +709,18 @@ def run_kattn(c, o_flag=None):
     # (v_cvt_scale_pk8_bf16_fp8, same bits); 2 the softmax scale folded into the exponent's FMA (the row max on
     # the unscaled scores, scaled once: exp2(fma(s, c, -m)) instead of exp2(round(s c) - m))
     LV = c.get("LV", 0)
+    # 1048576 (lv 1 << 20, S1; bitwise): the sliding-only build with ONE row tile a task (NT 1): twice the tasks of
+    # NT 2 (4 heads x 4 row tiles x the span's chunks: 80 at a 2K window), each with half the rows' chunk math and
+    # half the key-split tree's LDS records. Every row's keys, key splits, fold and merge are NT 2's (the same bits);
+    # a task copies its chunk's K / V as at NT 2 (four tasks read a chunk, the extra reads from L2). Sliding-only
+    # builds that fit (``sl_fits`` at 4 task tiles: SL, which reads no plan words, so plan_in builds too); not PI
+    # (its plan launch stages NT 2's first tasks), RG2, the 5D cache
+    if const_expr(
+        bool(LV & (1 << 20)) and c.get("KIND", "") == "sliding" and c.get("RG", 0) != 2
+        and not (c.get("plan_in", False) and bool(LV & (1 << 29))) and not c.get("kv5d", False)
+        and sl_fits(S, QL, ROW_TILES)
+    ):
+        NT = 1
     up8 = fp8_words_to_bf16_pk8 if LV & 1 else fp8_words_to_bf16
     SFMA = bool(LV & 2)
     # 4: a lane's row sum of a chunk as a pairwise tree (packed adds) instead of the serial chain; 8: an edge
@@ -712,6 +751,20 @@ def run_kattn(c, o_flag=None):
     # (diagnostics) 2048 no merge jobs; 4096 no key-split merge in LDS nor partial stores (the flags still go up);
     # 8192 no PV (no V reads, upcasts, PV WMMAs)
     D_NOMERGE, D_NOCOMB, D_NOPV = bool(LV & 2048), bool(LV & 4096), bool(LV & 8192)
+    # 2147483648 (lv 1 << 31, PRIO; bitwise: the same instructions in the same order a wave): a task's 16 waves kept in
+    # step through the chunk loop by their issue priority: s_setprio 3 over the first quarter of the task's chunks, then
+    # 2, 1, 0 a quarter (a wave that gets ahead yields the SIMD to the ones behind it), 0 after the loop. Not RG2 /
+    # sliding-only (their waves already meet a chunk)  [ATT2 1062bf0, ported to T2]
+    PRIO = bool(LV & (1 << 31))
+    # 4398046511104 (lv 1 << 42, TMX; bitwise): a lane's row max over its chunk scores as a balanced tree (depth 4)
+    # instead of a chain (15 dependent maxima, 8 dependent v_maximum3 in the ISA): the dependency latency a wave
+    # waits out when no other wave of its SIMD is ready (the loop's skew tail, waves in the same phase)
+    # [ATT2 3bcdeaa + f056620, ported to T2]
+    TMX = bool(LV & (1 << 42))
+    # 274877906944 (lv 1 << 38, SAD; bitwise): a chunk's page id made wave-uniform (it is: one page a key tile) after
+    # the register / LDS id select, so a K / V copy's page and head base is scalar math and its per-lane part a
+    # loop-invariant 32-bit offset (the key-major fp8 copies)  [ATT2 76ff6fb, ported to T3]
+    SAD = bool(LV & (1 << 38))
     # 16384 / 32768: a merge job takes half / a quarter of a row tile's rows (2x / 4x the merge jobs, each CTA
     # reading 1/2 / 1/4 of the partial bytes: a job's reads are bound by its CU's load rate). The attention-only
     # launch only: a merged launch's o flag stays one a row tile
@@ -921,15 +974,29 @@ def run_kattn(c, o_flag=None):
             v_l = fx.Int32(
                 llvm.ptrtoint(T.i32, (slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW)).llvm_ptr)
             )
+            if const_expr(SAD):
+                # (SAD) the page and head base wave-uniform (scalar), the lane's key / dim chunk offset apart: the
+                # same byte addresses
+                k_pg = k_base + row0 + fx.Int64(hoff)
+                v_pg = v_base + row0 + fx.Int64(hoff)
             for j in range_constexpr(DMA_PER_PAGE):
                 blk = j * WAVE + lane
                 key_, dcq = blk // 4, blk % 4
-                voff = fx.Int64(fx.Int32(key_ * kstride + hoff + dcq * 16))
-                lofs = (dcq * 16 + key_) * 16  # the [dim chunk][key][16 B] place of (key, dim chunk)
-                if const_expr(part & 1):
-                    async_copy16(k_base + row0 + voff, k_l + lofs, KV_TH)
-                if const_expr(part & 2):
-                    async_copy16(v_base + row0 + voff, v_l + lofs, KV_TH)
+                if const_expr(SAD):
+                    # (the copy takes the scalar base + the 32-bit lane offset: global_load's saddr form)
+                    loff = fx.Int32(key_ * kstride + dcq * 16)
+                    lofs = (dcq * 16 + key_) * 16
+                    if const_expr(part & 1):
+                        async_copy16_saddr(k_l + lofs, loff, k_pg, KV_TH)
+                    if const_expr(part & 2):
+                        async_copy16_saddr(v_l + lofs, loff, v_pg, KV_TH)
+                else:
+                    voff = fx.Int64(fx.Int32(key_ * kstride + hoff + dcq * 16))
+                    lofs = (dcq * 16 + key_) * 16  # the [dim chunk][key][16 B] place of (key, dim chunk)
+                    if const_expr(part & 1):
+                        async_copy16(k_base + row0 + voff, k_l + lofs, KV_TH)
+                    if const_expr(part & 2):
+                        async_copy16(v_base + row0 + voff, v_l + lofs, KV_TH)
             return
         assert part == 3, part
         for j in range_constexpr(DMA_PER_PAGE):
@@ -1515,6 +1582,8 @@ def run_kattn(c, o_flag=None):
                             pg_r = read_lane_i32(rgv[kt], fx.min(cc - b_lo, fx.Int32(WAVE - 1)))
                         else:
                             pg_r = fx.ptr_load(ids + ((cc - b_lo) * PPC + 2 * dks + kt))
+                        if const_expr(SAD):
+                            pg_r = uniform(fx.Int32(pg_r))
                         dma_fp8(wring + sl * SLOT_, kt, pg_r)
                 return
             slot = wring + sl * SLOT_
@@ -1531,6 +1600,8 @@ def run_kattn(c, o_flag=None):
                     pg_r = read_lane_i32(rgv[kt], fx.min(cc - b_lo, fx.Int32(WAVE - 1)))
                 else:
                     pg_r = fx.ptr_load(ids + ((cc - b_lo) * PPC + 2 * dks + kt))
+                if const_expr(SAD and not (SL or SL_KIND)):
+                    pg_r = uniform(fx.Int32(pg_r))  # (SAD: one page a key tile, the same in every lane)
                 dma_fp8(slot, kt, pg_r, part)
 
         def stage_block(b_lo):
@@ -1728,6 +1799,16 @@ def run_kattn(c, o_flag=None):
                     issue_head(b_lo, b_last)
             for cc in range(b_lo, b_hi):  # (sliding-only: one chunk, b_hi = b_lo + 1)
                 sl = (cc - b_lo) % RD
+                if const_expr(PRIO and not (RG2 or SL)):
+                    pq_ = ((cc - c_lo) * 4) // fx.max(c_hi - c_lo, 1)  # (the task's quarter: wave-uniform)
+                    if pq_ == 0:
+                        rocdl.s_setprio(3)
+                    if pq_ == 1:
+                        rocdl.s_setprio(2)
+                    if pq_ == 2:
+                        rocdl.s_setprio(1)
+                    if pq_ >= 3:
+                        rocdl.s_setprio(0)
                 if const_expr(not RG2):
                     # (ahead of the ring wait, as in the reference loop: its instruction order and ISA)
                     slot = wring + sl * SLOT_
@@ -1838,9 +1919,13 @@ def run_kattn(c, o_flag=None):
                             if cc + 2 <= b_last:
                                 issue(cc + 2, sl, b_lo, 1)
                         # ---- S^T: tile (it, kt): row l16, keys 8 g2 + e of key tile kt; scaled and masked
-                        edge = (
-                            (cc == c_last) if FL else ((cc == c_last) | (cc == lo))
-                        )  # a chunk that may hold masked keys
+                        # a chunk that may hold masked keys: one holding a key past row 0's (ctx: the verify rows' keys
+                        # ctx + 1 .. straddle two chunks when keys % CHUNK is 1 .. QL - 2, and a partition may hold
+                        # both), or (a window) one holding a key before the last row's window start (rows' starts
+                        # straddle likewise). Not the partition's last chunk alone: its chunks before it go unmasked
+                        edge = (cc + 1) * CHUNK > ctx + 1
+                        if const_expr(not FL):
+                            edge = edge | ((window > 0) & (cc * CHUNK <= ctx + (QL - 1) - window))
                         sc = []  # [it][kt * 8 + e]
                         mx = []
                         kb8 = []
@@ -1914,9 +1999,12 @@ def run_kattn(c, o_flag=None):
                                             for j in range(NV)
                                         ]
                             sc.append(vals)
-                            m8 = vals[0]
-                            for j in range_constexpr(1, NV):
-                                m8 = fx.max(m8, vals[j])
+                            if const_expr(TMX):
+                                m8 = tree_max(vals)  # (TMX) max is exact and order-free: the chain's value
+                            else:
+                                m8 = vals[0]
+                                for j in range_constexpr(1, NV):
+                                    m8 = fx.max(m8, vals[j])
                             if const_expr(SFMA):
                                 # the scaled row max (rounding is monotonic: max(s) c rounds to max(s c)); a row
                                 # with every key masked keeps NEG
@@ -2082,6 +2170,8 @@ def run_kattn(c, o_flag=None):
                 if cc == b_lo:
                     stamp(c, 4)  # the first chunk done
         stamp(c, 5)  # the chunk loop done
+        if const_expr(PRIO and not (RG2 or SL)):
+            rocdl.s_setprio(0)
         if const_expr(WACC):
             wvalue(c, 0, wacc)
             wvalue(c, 1, iacc)
@@ -2118,6 +2208,7 @@ def run_kattn(c, o_flag=None):
                                 fx.Float32(accs[it][dt][e]), base + (O_OFF + dt * 16 + l16_t)
                             )
                 lds_barrier()
+                stamp(c, 9)  # every wave's key-split records written (CO: the CTA's last wave's loop done)
             RPW = NTT * 16 // WAVES  # rows a wave
             assert RPW >= 1 and WAVE % RPW == 0, (NTT, WAVES)
             LPR = WAVE // RPW  # lanes a row
@@ -2409,7 +2500,7 @@ def run_kattn(c, o_flag=None):
                 bad = bk if bad is None else (bad | bk)
             return bad
 
-        v = sync_spin(load_all, pending)
+        v = sync_spin(load_all, pending, gap=DEV_GAP if MGAP else 1)
         out = []
         for k in range_constexpr(len(blks)):
             f = [fx.Int32(v[RW * k + i]).bitcast(fx.Float32) for i in range(0, RW, 2)]

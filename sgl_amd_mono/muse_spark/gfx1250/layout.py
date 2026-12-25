@@ -5,8 +5,22 @@ Plain Python, evaluated at build time: which CTA runs each stage's tasks, the
 scratch regions and the LDS sizes. Kept free of FlyDSL.
 """
 
+import os
+
 from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, pair_layout
+
+# SGLANG_AMD_MONO_K1_XDAF (merged launches; default 0): the FFN boundary hands the next layer's K1 its x as tagged
+# pairs (``k1_xmb``: pair i = x's bf16x2 word i, [token][HIDDEN / 2]), which K1's ring GEMV polls straight into its
+# WMMA operands: no release, x flag or x load between the boundary's norm and K1's WMMAs (``ffn.stage_bnd``,
+# ``pre_attn.stage_gemv_ring``). attn_out is still written (the four-launch form and the checks read it). 1: a
+# lane waits on one pair spec first, then polls the rest; 2: every spec polled from the start (``pre_attn.x_poll``).
+K1_XDAF = int(os.environ.get("SGLANG_AMD_MONO_K1_XDAF", "0"))
+assert K1_XDAF in (0, 1, 2), K1_XDAF
+# SGLANG_AMD_MONO_K1_XREP (with K1_XDAF; default 1): copies of the x pairs; K1 CTA b polls copy (b / K_PARTS) %
+# K1_XREP (fewer device-scope readers a line: they serialize at the memory side)
+K1_XREP = int(os.environ.get("SGLANG_AMD_MONO_K1_XREP", "1"))
+assert K1_XREP in (1, 2, 4), K1_XREP
 
 TRACE_SLOTS = 96  # stage stamps a CTA (``device.stamp``, 32) and its waves' (``device.wstamp``), an int64 pair each
 TRACE_LAYERS = 64  # stamp slots a layer: a trace region holds every layer's last launch
@@ -19,6 +33,8 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     Q_K,
     QKVG_ROWS,
 )
+
+K1_XMB_PAIRS = MAX_TOKENS * HIDDEN // 2  # a copy of the K1_XDAF x pairs
 
 # ---------------------------------------------------------------- K1 (pre_attn)
 ROWS = 16  # projection rows a WMMA tile: the WMMA's M
@@ -87,7 +103,8 @@ def k1_scratch_layout() -> dict:
             ("k1_xflag", MAX_TOKENS * 8),
             ("k1_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
             ("k1_done", (HEAD_TASKS + GATE_TASKS) * 8),
-        ],
+        ]
+        + ([("k1_xmb", K1_XREP * K1_XMB_PAIRS)] if K1_XDAF else []),
         align=256,
     )
 

@@ -24,12 +24,16 @@ STEPS = int(os.environ.get("SGLANG_AMD_MONO_CHECK_MOE_REF_STEPS", "8"))  # check
 K2_LAYERS = {int(x) for x in os.environ.get("SGLANG_AMD_MONO_CHECK_K2_REF", "").split(",") if x.strip()}
 # SGLANG_AMD_MONO_CHECK_K2_DUMP=<dir>: K2Ref also saves, per rank and checked (layer, step), its inputs (og, the stream
 # entering the layer, the live rows) and the kernel's ids / scores / xin, plus the layer's views (w_o; rank 0 also
-# w_pool / w_router / the norms) in its first file of each layer: CPU tensors for an offline float64 fold study
-# ~0.3 MB a (layer, step, rank); the weights ~34 MB a rank a layer (+75 MB on rank 0).
+# w_pool / w_router / the norms) in its first file of each layer: CPU tensors for the kernels agent's offline float64 study
+# (tp4mono/kwork/fold64.py). ~0.3 MB a (layer, step, rank); the weights ~34 MB a rank a layer (+75 MB on rank 0).
 K2_DUMP = os.environ.get("SGLANG_AMD_MONO_CHECK_K2_DUMP", "")
 # SGLANG_AMD_MONO_CHECK_K2_BANDS="lo-hi,lo-hi": K2Ref checks (and dumps) only the steps whose longest context (max
 # position + 1, ``set_ctx`` from spec.py) falls in a band, STEPS steps per band (the server's warm-up requests and other
-# prompts skip); the dump files carry the band (``_b<k>``) and the weights go once per layer. Unset: every step.
+# prompts skip); the dump files carry the band (``_b<k>``). The fixed weights go once per layer; the router and
+# expert_bias go per band and again whenever they changed since the last save: SGLang's online expert placement
+# (``rocm_muse_spark/expert_placement``, served on by default) renumbers both in place after its prefill / verify counts,
+# so a once-per-layer copy is wrong for every later step. Every file carries ``bias`` (1 KB) and ``w_router_from``,
+# the rank-0 file whose ``w_router`` is the router of this step. Unset: every step.
 K2_BANDS = [
     tuple(int(v) for v in b.split("-")) for b in os.environ.get("SGLANG_AMD_MONO_CHECK_K2_BANDS", "").split(",") if b.strip()
 ]
@@ -316,7 +320,8 @@ class K2Ref:
         self.runner, self.group = runner, group
         self.steps = 0
         self.band_steps = [0] * max(1, len(K2_BANDS))  # checked steps per band (K2_BANDS)
-        self.w_saved: set = set()  # the layers whose weights a dump file carries
+        self.w_saved: set = set()  # the layers whose fixed weights a dump file carries
+        self.router_saved: dict = {}  # layer -> (band, device copy of the router saved, its file): K2_DUMP
 
     def wants(self, i: int) -> bool:
         b = _band()
@@ -359,13 +364,24 @@ class K2Ref:
                 "o": r.o[:rows].cpu(), "g": g_in[:rows].cpu(), "stream_in": stream_in[:rows].cpu(),
                 "ids": r.ids[:rows].cpu(), "scores": r.scores[:rows].cpu(), "xin": r.xin[:rows].cpu(),
             }  # fmt: skip
+            name = f"k2_l{i}_b{b}_s{step}_r{r.rank}.pt"
             if i not in self.w_saved:
                 self.w_saved.add(i)
                 blob.update(w_o=L.w_o.cpu(), alpha=L.alpha.cpu(), beta=L.beta.cpu(), pre_w=L.pre_w.cpu(),
-                            xn_w=L.xn_w.cpu(), bias=L.bias.cpu())  # fmt: skip
+                            xn_w=L.xn_w.cpu())  # fmt: skip
                 if r.rank == 0:
-                    blob.update(w_pool=L.w_pool.cpu(), w_router=L.w_router.cpu())
-            torch.save(blob, os.path.join(K2_DUMP, f"k2_l{i}_b{b}_s{step}_r{r.rank}.pt"))
+                    blob.update(w_pool=L.w_pool.cpu())
+            # the router and bias in force this step (placement renumbers them in place): bias in every file, the
+            # router (rank 0) per band and whenever it changed since its last save
+            blob["bias"] = L.bias.cpu()
+            last = self.router_saved.get(i)
+            if last is None or last[0] != b or not torch.equal(last[1], L.w_router):
+                last = (b, L.w_router.clone(), f"k2_l{i}_b{b}_s{step}_r0.pt")
+                self.router_saved[i] = last
+                if r.rank == 0:
+                    blob["w_router"] = L.w_router.cpu()
+            blob["w_router_from"] = last[2]
+            torch.save(blob, os.path.join(K2_DUMP, name))
         ref = k2_64(r.o[:rows], g_in[:rows], stream_in, L.w_o, L.alpha, L.beta, L.pre_w, L.w_router, L.bias,
                     L.w_pool, L.xn_w, og=o_is_og, all_reduce=all_reduce, head_dim=C.HEAD_DIM)
         x, ids_ref, margin, sc_ref, xin_ref = ref.x, ref.ids, ref.margin, ref.scores, ref.xin

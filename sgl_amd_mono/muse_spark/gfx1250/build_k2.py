@@ -7,6 +7,7 @@ rank order). To be merged into ``layer.py`` with the other builders."""
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
+from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
@@ -17,7 +18,7 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS, TP
-from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, PEER_GAP, step_tag
+from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, FEW_GAP, OG_GAP, PEER_GAP, role_bid, step_tag
 from sgl_amd_mono.muse_spark.gfx1250.stages import post_attn
 from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import (
     k2_scratch_layout,
@@ -39,7 +40,8 @@ K2_ARGS = (
     "beta",  # fp32 [HIDDEN]: its branch coefficient
     "pre_w",  # bf16 [HIDDEN]: pre_feedforward_layernorm's effective weight
     "w_router",  # fp32 [HIDDEN, EXPERTS]: the router's weight, the model's own tensor
-    "arg_pad",  # unused (pass 0): eight bytes that keep the argument block at the size the merged launch is fast with
+    "arg_pad",  # unused (pass 0): eight bytes that keep the argument block at the size the merged launch is fast with;
+    # with ``fold`` the layer's fold weights (``post_attn.fold_weights``: FOLD_BYTES, this rank's)
     "bias",  # fp32 [EXPERTS]: expert_bias
     "w_pool",  # bf16 [MOE_HIDDEN, HIDDEN]: pre_expert_proj (``pshard``: the rank's row slice), read in place
     "xn_w",  # bf16 [MOE_HIDDEN]: pre_expert_norm's effective weight
@@ -97,6 +99,16 @@ class K2Build(msgspec.Struct, frozen=True):
     # (pshard) the boundary CTAs take no router / pooler job (their tiles spread over the part's other CTAs): their
     # pred task starts right after the boundary part, not behind a pass that waited for x late. Bit-identical
     bfree: bool = False
+    # the pooler and router folded into the o GEMV's all-reduce (``post_attn.fold_ok``: TP4, 2 .. 16 rows): the layer's
+    # fold weights in ``arg_pad``, ``w_pool`` the whole pooler (read in place). Changes the arithmetic on purpose
+    # (closer to float64 than the unfolded chain: tp4mono/kwork/fold64.py)
+    fold: bool = False
+    # (test hook) ``o`` holds the og rows already (the merged launch's ``device.OG_ONCE`` form) and no o flags: a K2
+    # launch on its own fed a merged launch's og rows
+    og_in: bool = False
+    # (S3, sliding merged launches; needs post_attn.O_TILE) each o CTA merges its head pair's rows from the
+    # attention's TGP partials (``attention.merge_rows``) instead of polling the merge's og rows. Bitwise
+    part_k2: bool = False
 
 
 def k2_context(
@@ -118,11 +130,24 @@ def k2_context(
     sy = sym_layout(key.npes)
     assert key.rlocal in (0, 16, 32) and (not key.rlocal or key.tokens <= 16), key
     assert key.msplit in (1, 2, 4) and (not key.og_tag or post_attn.OG_ONCE), key
+    assert not key.fold or (
+        post_attn.fold_ok(key.tokens, key.npes)
+        and not (key.pshard or key.bfree or key.pfirst or key.rlocal or key.fp8_pool)
+    ), key
+    assert not key.og_in or (post_attn.OG_ONCE and not key.og_tag), key
+    assert not ((post_attn.O_SELF or post_attn.O_TILE) and key.fold), "O_SELF / O_TILE: not with the fold"
+    assert not key.part_k2 or (post_attn.O_TILE and not key.og_in), "part_k2: O_TILE builds"
+    # the fold's partials: two layer-parity copies of [source][token][FOLD_W] fp32 words a region, in K3's layout
+    # (``ffn.k3_sym_layout``: one layout for every launch, so K3 alone finds the guard flags where K2 does)
+    fold_bytes = 2 * key.npes * post_attn.MAX_TOKENS * post_attn.FOLD_W * 4
+    assert not key.fold or all(sy.get(r, (0, 0))[1] == fold_bytes for r in ("k2p_s", "k2s_s")), (
+        "K2Build.fold: ffn.k3_sym_layout has no k2p_s / k2s_s regions of the fold's size (SGLANG_AMD_MONO_MUSE_FOLD)"
+    )
     c = {
         "S": key.tokens,
         "W": key.npes,
         "tid": tid,
-        "bid": fx.block_idx.x,
+        "bid": role_bid(),
         "lane": tid % WAVE,
         "wave": tid // WAVE,
         "xs": lds.xs.ptr,
@@ -130,12 +155,22 @@ def k2_context(
         "misc": lds.misc.ptr,
         "sig": lds.sig.ptr,
         "ring": lds.ring.ptr,
-        "rdump": post_attn.k2_rdump(lds, key.tokens),
+        "rdump": lds.xs.ptr if key.fold else post_attn.k2_rdump(lds, key.tokens),  # (the fold has no router dump)
         "put": mb.put,
         "put_bf": mb.put_bf,
         "put_words": mb.put_words,
+        "put_sent_bf": mb.put_sent_bf,  # (post_attn.O_SENT)
+        "poll_sent_words": mb.poll_sent_words,
+        "mb": mb,
         "poll": mb.poll,
+        "poll_few": mb.poll if FEW_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=FEW_GAP).poll,
         "poll_masked": mb.poll_masked,
+        # (device.OG_GAP) the og tagged pairs' poll (post_attn.stage_og_rows)
+        "poll_og": mb.poll_masked if OG_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=OG_GAP).poll_masked,
+        # (post_attn.O_SELF) the own rank's o rows from L2: device scope, re-polled at the peer polls' gap
+        "mb_self": Mailbox(tag, peer_gap=PEER_GAP, dev_gap=PEER_GAP),
+        # (post_attn.O_TILE) the head-pair partials' poll: one reader a line, re-polled at gap 2
+        "mb_otile": Mailbox(tag, peer_gap=PEER_GAP, dev_gap=2),
         "args": args,
         "rank": rank,
         "sym": sym,
@@ -154,9 +189,14 @@ def k2_context(
         "rw_early": key.rw_early,
         "pfirst": key.pfirst,
         "og_tag": key.og_tag,
+        "part_k2": key.part_k2,
         "msplit": key.msplit,
         "og_skew": key.og_skew,
         "bfree": key.bfree,
+        "fold": key.fold,
+        "og_in": key.og_in,
+        # (fold) the stream's loads: plain, it is an earlier launch's (the layer loop sets CM_DEV: its K3 wrote it)
+        "res_cm": 0,
         "sy": sy,
         "own_kss": preg(sym, sy["kss"][0], "kss"),
         "own_vx2": preg(sym, sy["vx2"][0], "vx2"),
@@ -164,6 +204,9 @@ def k2_context(
         "own_poolq": sym + fx.Int64(sy["poolq"][0]),
         "own_poolf": sym + fx.Int64(sy["poolf"][0]),
     }
+    if key.fold:
+        c["ring_n"] = post_attn.fold_ring(key.tokens)
+        c["aw"] = lds.aw.ptr
     c["own_ared"] = preg(sym, sy["ared"][0], "ared")
     c["own_poolr"] = preg(sym, sy["poolr"][0], "poolr")
     c["peer_poolr"] = [preg(base, sy["poolr"][0], "poolr") for base in c["bases"]]
@@ -215,12 +258,15 @@ def build_k2(key: K2Build):
         **({"ms": key.msplit} if key.msplit != 1 else {}),
         **({"sk": 1} if key.og_skew else {}),
         **({"bfr": 1} if key.bfree else {}),
+        **({"fd": 1} if key.fold else {}),
+        **({"pk": 1} if key.part_k2 else {}),
+        **({"oi": 1} if key.og_in else {}),
     )
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     flags_offset = sym_bytes(W)
     layout = k2_scratch_layout()
-    Lds = post_attn.k2_lds(S)
+    Lds = post_attn.k2_lds(S, key.fold, key.og_in)  # (no o flags: og_in alone takes the og rows as given)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2(
@@ -266,6 +312,8 @@ def build_k2(key: K2Build):
                 "pre_w": pre_w, "w_router": w_router, "bias": bias, "w_pool": w_pool,
                 "xn_w": xn_w, "ids": ids, "scores": scores, "xin": xin,
             }  # fmt: skip
+            if const_expr(key.fold):
+                args["fold_w"] = arg_pad
             c = k2_context(
                 key,
                 lds,

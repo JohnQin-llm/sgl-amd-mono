@@ -168,7 +168,7 @@ def test_k3_bf16_exp(rows, last, zero_local):
         scratch_bytes(ffn.k3_scratch_layout()), dtype=torch.uint8, device=dev
     )
     sym = torch.zeros(
-        scratch_bytes(ffn.k3_sym_layout(1)) + guard.FLAG_BYTES,
+        ffn.k3_sym_bytes(1),
         dtype=torch.uint8,
         device=dev,
     )

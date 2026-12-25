@@ -67,9 +67,11 @@ docker exec -e MODEL=/models/Muse-Spark-Open-816B-A42B-Quark-MXFP4 -e DRAFT=/mod
 3. It starts the server with `--enable-amd-monokernel`.
 
 One server serves every measured point: c=1, c=8 and c=32 differ only in the client's concurrency (`CONC` in
-`agentx.sh`). The point argument (`c1`, `c8`, `c32`) is accepted and changes nothing. The scheduler runs one request
-at a time: MRR 1, decode graphs up to bs 8, chunk 8192, prefill-decode interval 64, min-free-slots delay 1, stream
-interval 20, no graph padding. Every decode step runs the monokernel graph, and the other requests queue.
+`agentx.sh`). The point argument (`c1`, `c8`, `c32`) changes one thing: `c32` adds
+`SGLANG_AMD_MONO_MUSE_CREC=1`, an observe-only log of the merged launches' dispatch rotation (the outputs are
+unchanged), which the measured c=32 run had on. The scheduler runs one request at a time: MRR 1, decode graphs up to
+bs 8, chunk 8192, prefill-decode interval 64, min-free-slots delay 1, stream interval 20, no graph padding. Every
+decode step runs the monokernel graph, and the other requests queue.
 
 Other settings:
 
@@ -81,8 +83,9 @@ Other settings:
 - `DRY_RUN=1` prints the environment and the server command instead of starting the server.
 - `EXTRA_ARGS` appends server flags.
 
-At every point the scripts reproduce the environment variables and server flags of the measured runs (the image's
-own environment variables aside).
+At c=1 and c=32 the scripts reproduce the environment variables and server flags of this update's measured runs (the
+image's own environment variables aside). The c=8 row below ran the previous update (`812cfcd`), whose `env/mono.env`
+lacked this update's monokernel knobs (see Knobs); c=8 was not measured on this update.
 
 ## AgentX benchmark (InferenceX metric)
 
@@ -108,21 +111,25 @@ adds.
 
 ### Measured (4x MI455X)
 
-The best result at each concurrency. Every row ran this branch pair's code (comments aside) and the server that
-`launch.sh` starts, with the official agentx scenario of `agentx.sh`, the simulated acceptance length 4.05 (`SIM=1`)
-and a 900 s window. Only the client's concurrency differs between the rows.
+The results of this update and of the previous one (`812cfcd`), by concurrency. Every row ran its update's code on
+this branch (comments aside) with the SGLang branch `mi455x/tp4-serving` and the server that its `launch.sh` starts,
+with the official agentx scenario of `agentx.sh`, the simulated acceptance length 4.05 (`SIM=1`) and a 900 s window.
+Within an update only the client's concurrency differs between the rows (and the c=32 CREC log, see Launch).
 
-| args | throughput_per_chip(toks/s/gpu) | p90 interactivity(toks/s/user) |
-| --- | --- | --- |
-| TP=4, EP=4, CONC=1 | 6747 | 657.9 |
-| TP=4, EP=4, CONC=8 | 12321 | 668.1 |
-| TP=4, EP=4, CONC=32 | 18934 | 665.5 |
+| build | date | args | throughput_per_chip(toks/s/gpu) | p90 interactivity(toks/s/user) |
+| --- | --- | --- | --- | --- |
+| this update | 12-22 | TP=4, EP=4, CONC=1 | 6818 | 673.1 |
+| this update | 12-22 | TP=4, EP=4, CONC=32 | 18718 | 677.5 |
+| previous (`812cfcd`) | 12-22 | TP=4, EP=4, CONC=1 | 6747 | 657.9 |
+| previous (`812cfcd`) | 12-22 | TP=4, EP=4, CONC=8 | 12321 | 668.1 |
+| previous (`812cfcd`) | 12-22 | TP=4, EP=4, CONC=32 | 18934 | 665.5 |
 
 - **agentx (official)** is the scenario `agentx.sh` runs: trajectory start 25-75%, 10 warm-up requests a lane. The
   server runs one request at a time (MRR 1); at c=8 and c=32 the other requests queue.
 - `SIM=1` fixes the acceptance at InferenceX's golden 4.05, so these numbers do not depend on the draft's real
   acceptance (see Numerics).
 - One run per point. Short windows read differently from the full hour.
+- c=8 was not measured on this update; its row is the previous update's.
 
 ## Numerics
 
@@ -140,15 +147,20 @@ End to end:
 - This code at real acceptance: on 22 probe prompts the same greedy tokens as the reference build and graph replay
   equal to eager; GSM8K (50 long-generation questions) 49 of 50.
 - GSM8K-200 at real acceptance scores 0.970, against 0.975 for stock (an earlier whole-layer build). Each later tree
-  produced the same greedy tokens as its predecessor on 22-24 probe prompts.
+  produced the same greedy tokens as its predecessor on 22-24 probe prompts. This update (all its served knobs on)
+  gives the same greedy tokens as the previous update on the 22 probe prompts.
 - Real acceptance length with the mono draft is 5.06. The stock draft gives 5.05-5.11.
 
 **Bit-identical TP4 defaults.** The code documents these TP4 defaults as bit-identical to their off forms: the tagged
 og hand-off (`OG_TAG`), the merge split (`MSPLIT`), `OG_SKEW`, `K2_BFREE`, `K2_RSKIP`, `K2_RW_EARLY`, `K3_SENT=3`,
 `K3_UNPW_BAR`, `K3_XFIRST` and the poll sleeps. `ATTN_LV` and `K3_BAL` change the reduction order and are graded as
-above. The served non-default knobs are bit-identical to their off forms too: `ATTN_LV` bits 10 (early K), 28 (CO)
-and 30 (LA), `K3_PFX=2` (issue order only), `MUSE_AUX_FOLD` (the same bits as the copy), `MUSE_K1_RV` (the same
-values in the same wave order) and `PEER_MEM=fabric` (the memory kind only).
+above. The served non-default knobs are bit-identical to their off forms too: `ATTN_LV` bits 10 (early K), 20 (one
+row tile a task: every row's keys, key splits, fold and merge as before), 28 (CO) and 30 (LA), `K3_PFX=2` (issue
+order only), `MUSE_AUX_FOLD` (the same bits as the copy), `MUSE_K1_RV` (the same values in the same wave order),
+`K1_XDAF` (x handed over as tagged pairs, the same bits), `MUSE_ROT=0` (CTA placement only: every role computes what
+it always did) and `PEER_MEM=fabric` (the memory kind only). `K1_RES` (when K1's weight tiles are copied),
+`MUSE_NOVOPD` (instruction pairing), `MUSE_MGAP` (a poll's sleep) and `MUSE_CREC` (an observe-only record) change
+scheduling only.
 
 **Draft.** `DOWN_HEAD_LATE_ROWS` 8 (was 16): bitwise vs the previous draft at every draft width (8 rows bit-equal
 across prefixes 100-13500; 16 rows compile to the same binary). The TP sum's push from the CTA's idle waves at up to
@@ -172,7 +184,7 @@ across prefixes 100-13500; 16 rows compile to the same binary). The TP sum's pus
 ## Knobs
 
 The Served column gives the value as served; bold marks a value other than the TP4 default. "(env)" marks values
-`env/mono.env` sets, the same at every point.
+`env/mono.env` sets, the same at every point; "(c32)" marks a value `launch.sh` sets at c32 only.
 "TP4 default" is the code default when `SGLANG_AMD_MONO_MUSE_TP=4`. TP8 keeps the upstream defaults.
 
 | Knob | TP4 default | Served | What |
@@ -183,17 +195,22 @@ The Served column gives the value as served; bold marks a value other than the T
 | `SGLANG_AMD_MONO_K3_WAVE` | 2 (set by the spec) | 2 (env) | K3's item form: a wave streams whole items through its own LDS ring |
 | `SGLANG_AMD_MONO_MUSE_OG_TAG`, `_MSPLIT` | 1, 2 | 1, 2 (env) | merged launch: the tagged og hand-off and merge jobs per row tile |
 | `SGLANG_AMD_MONO_DRAFT_KERNELS` | 1 | 1 (env) | runs the DFlash2 draft on D-draft |
-| `SGLANG_AMD_MONO_ATTN_LV` | 196671 | **1342374975** (env) | K-attention loop variant bits (TP8: 0, the reference loop); served: the default plus the early-K bit (bit 10: a chunk's K and V copied apart, the next chunk's K issued as soon as a chunk's K is read), bit 28 (CO, the key-split merge tree on LDS of its own) and bit 30 (LA, the tree's addresses from an opaque lane) |
+| `SGLANG_AMD_MONO_ATTN_LV` | 196671 | **1343423551** (env) | K-attention loop variant bits (TP8: 0, the reference loop); served: the default plus the early-K bit (bit 10: a chunk's K and V copied apart, the next chunk's K issued as soon as a chunk's K is read), bit 20 (sliding-only builds: one row tile a task, twice the tasks, each with half the rows' chunk math; this update), bit 28 (CO, the key-split merge tree on LDS of its own) and bit 30 (LA, the tree's addresses from an opaque lane) |
 | `SGLANG_AMD_MONO_K3_PFX` | 0 | **2** (env) | K3 plans from the tagged picks and issues the ug ring prologue before the expert input's wait; 2: wave 0 polls with no copies of its own in flight |
 | `SGLANG_AMD_MONO_MUSE_AUX_FOLD` | 0 | **1** (env) | the DFlash aux capture stored by the merged launch's FFN boundary, not copied after the launch |
 | `SGLANG_AMD_MONO_PEER_MEM` | ipc | **fabric** (env) | peer memory: `ipc`, hipIpc buffers (one host); `fabric`, VMM buffers with FABRIC handles (the hosts of one UALink / UALoE pod). Every rank must set the same |
 | `SGLANG_AMD_MONO_MUSE_K1_RV` | 0 | **1** (env) | K1's ring GEMV sums its waves' accumulators a WMMA lane vector a thread (8 rows of a token from two 16 B LDS loads a wave) instead of a row a thread; the same values in the same wave order |
+| `SGLANG_AMD_MONO_K1_RES` | 0 | **1** (env) | merged launches: every weight tile of a K1 GEMV CTA resident in its LDS before the x wait (the copies have landed before the poll, and the WMMAs need no ring refill after x); this update |
+| `SGLANG_AMD_MONO_K1_XDAF` | 0 | **2** (env) | merged launches: the FFN boundary hands the next layer's K1 its x as tagged pairs, which K1's ring GEMV polls straight into its WMMA operands (no release, x flag or x load in between); 1: a lane waits on one pair first, 2: every pair polled from the start; `K1_XREP` (default 1) sets the pairs' copies; this update |
+| `SGLANG_AMD_MONO_MUSE_ROT` | unset | **0** (env) | the merged layer's CTA roles rotated against the hardware's dispatch rotation (read from HW_ID2), so a role lands on the same XCD in every process; placement only; `w` / `x` are probes; this update |
+| `SGLANG_AMD_MONO_MUSE_NOVOPD`, `_MUSE_MGAP` | 0 | **1** (env) | the merged layer compiled without VOPD pairing; the sliding merge's tagged-record poll re-polls at the device gap instead of the shortest sleep; this update |
+| `SGLANG_AMD_MONO_MUSE_CREC` | 0 | **1** (c32) | observe-only: block 0 of every merged launch records the dispatch rotation and the runner logs per rank the rotations of sampled steps (`[muse c-record]`); the outputs are unchanged |
 | `SGLANG_AMD_MONO_MUSE_K2_BFREE`, `_K2_RSKIP`, `_K2_RW_EARLY`, `_OG_SKEW` | 1 | default | K2: boundary CTAs take no router / pooler job; CTAs without a router job skip its weights; router weight loads before the x wait; skewed og LDS pitch |
 | `SGLANG_AMD_MONO_MUSE_PEER_GAP`, `_DEV_GAP` | 8, 16 | default | sleep between re-polls of a peer / device-scope flag |
 | `SGLANG_AMD_MONO_K3_SENT` | 3 | default | sentinel-word fin partials and unpooled rows |
 | `SGLANG_AMD_MONO_K3_UNPW_BAR`, `_K3_PLAIN`, `_K3_BAL`, `_K3_FREP` | 1 | default | unpooler weights after a CTA barrier; plain loads of earlier launches' data; K-split rounds at 3-16 rows; fin buffer copies |
 | `SGLANG_AMD_MONO_K3_XFIRST` | 1 | default | the ug's x loads go out ahead of the ug ring prologue |
-| `SGLANG_AMD_MONO_MUSE_K2_RLOCAL`, `_MUSE_K3_BUDDY`, `_BND_DRES`, `_K3_FINQ`, `_K3_FINV`, `_K3_FSYM`, `_K3_UROT`, `_K3_MIDFIRST`, `_K3_FIN_GAP`, `_K3_BND_GAP`, `_K3_FFL_GAP`, `_K3_FCHUNK`, `_K3_UP3`, `_MUSE_LOOP_VERIFY`, `_MUSE_LOOP_SPLIT` | 0 | off | opt-in alternative forms kept for A/B work (`MUSE_LOOP_VERIFY`: the persistent layer loop in DFLASH verify; `MUSE_LOOP_SPLIT`: DFLASH verify's runs of sliding layers as loop launches on the split sliding build) |
+| `SGLANG_AMD_MONO_MUSE_K2_RLOCAL`, `_MUSE_K3_BUDDY`, `_MUSE_IPF_KB`, `_BND_DRES`, `_K3_FINQ`, `_K3_FINV`, `_K3_FSYM`, `_K3_UROT`, `_K3_MIDFIRST`, `_K3_FIN_GAP`, `_K3_BND_GAP`, `_K3_FFL_GAP`, `_K3_FCHUNK`, `_K3_UP3`, `_MUSE_LOOP_VERIFY`, `_MUSE_LOOP_SPLIT` | 0 | off | opt-in alternative forms kept for A/B work (`MUSE_LOOP_VERIFY`: the persistent layer loop in DFLASH verify; `MUSE_LOOP_SPLIT`: DFLASH verify's runs of sliding layers as loop launches on the split sliding build) |
 | `SGLANG_AMD_MONO_K3_NOMATH`, `_K3_PROBE_TILES`, `_K3_PUBX`, `_K3_PUBXP` | off (4, 1, 1) | default | timing probes; `K3_NOMATH` and `K3_PROBE_TILES` below 4 give wrong results |
 | `SGLANG_AMD_MONO_K3_UP3_GUARD`, `_K3_UGROT`, `_K3_WPAD`, `_K3_SPAD` | 0 | off | diagnostics (a bounds-checked `K3_UP3`, rotated ug item ranges) and bench-only weight / scale stride padding |
 | `SGLANG_AMD_MONO_CKPT_SHARDS`, `_CKPT_PATH` | unset | unset | checkpoint guard: with `CKPT_SHARDS=<n>` startup refuses unless the index names exactly n shard files and every one exists and is listed (retried on transient read errors) |

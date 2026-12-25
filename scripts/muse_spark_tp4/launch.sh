@@ -5,10 +5,11 @@
 #   launch.sh [c1|c8|c32]
 #
 # Run it inside the serving container (README: image, overlay of the SGLang branch, devices).
-# One server serves every measured point: c=1, c=8 and c=32 differ only in the client's concurrency, so the point
-# argument changes nothing. The scheduler runs one request at a time (MRR 1; decode graphs up to bs 8, chunk 8192,
-# prefill-decode interval 64, min-free-slots delay 1, stream interval 20, no graph padding): every decode step runs
-# the monokernel graph, and the other requests queue.
+# One server serves every measured point: c=1, c=8 and c=32 differ only in the client's concurrency. The point
+# argument changes one thing: c32 adds SGLANG_AMD_MONO_MUSE_CREC=1 (an observe-only log of the launches' dispatch
+# rotation, the outputs unchanged), as the measured c=32 run had it. The scheduler runs one request at a time (MRR 1;
+# decode graphs up to bs 8, chunk 8192, prefill-decode interval 64, min-free-slots delay 1, stream interval 20, no
+# graph padding): every decode step runs the monokernel graph, and the other requests queue.
 # Environment:
 #   MODEL, DRAFT   checkpoint directories (Muse-Spark-Open-816B-A42B-Quark-MXFP4, Muse-Spark-Open-DFlash2)
 #   PORT           server port (30000)
@@ -42,6 +43,9 @@ set -a
 . "$HERE/env/mono.env"
 . "$HERE/env/sglang.env"
 set +a
+if [ "${1:-}" = c32 ]; then
+  export SGLANG_AMD_MONO_MUSE_CREC=1
+fi
 SCHED=(--max-running-requests "$MRR" --cuda-graph-max-bs-decode 8 --chunked-prefill-size 8192
   --prefill-decode-interval 64 --min-free-slots-delay 1 --disable-cuda-graph-padding --stream-interval 20)
 if [ "${SIM:-1}" = 1 ]; then

@@ -181,7 +181,8 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         "xflag": xflag,
     }  # xflag: the previous layer's out (from the second layer)
     shard = npes >= D.COEF_SHARD_NPES
-    if not shard:
+    s1 = D.s1_mode(npes)  # (``S1SHARD``: 1 side 1 sharded, D-post polls it; 2 EMU, perf-only: no coef_out)
+    if not shard and not s1:
         extra["coef_out"] = a["coef"]  # (else D-post polls each rank's share)
     cp = DH._common(
         DH.DPreBuild(S, fs, fa, tr, tp=tp), members, p_args, tag, extra, layer=layer
@@ -197,6 +198,11 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
             preg(a["sym_post"], dpc, "dpc"),
             [preg(b, dpc, "dpc") for b in post_peers],
         )
+    elif s1 == 1:
+        # side 0 whole, this rank's share of side 1 pushed to every rank (``D.coef_shard_s1``)
+        D.coef_shard_s1(cp, npes, a["rank"], preg(a["sym_post"], dpc, "dpc"), [preg(b, dpc, "dpc") for b in post_peers])  # fmt: skip
+    elif s1 == 2:
+        D.coef_shard_s1(cp, npes, a["rank"])
     else:
         D.coef_shard(cp, 1, 0)
     DH.run_dpre(_own_lanes(cp))
@@ -215,8 +221,10 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         extra.update(o_flag=obox, o_flags=n_oflags)
     else:
         extra["o_box"] = obox
-    if shard:
+    if shard or s1 == 1:
         extra["coef_box"] = preg(a["sym_post"], dpc, "dpc")
+    elif s1 == 2:
+        extra["s1_emu_coef"] = cp["coef"]  # (EMU: D-post reads side 1 from D-pre's scratch, no tag check)
     if npes >= D.RS_NPES:
         dao = DH.do_sym_layout(npes)["dao"][0]
         extra.update(

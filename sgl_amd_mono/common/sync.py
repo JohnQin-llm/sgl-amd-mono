@@ -11,6 +11,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -28,6 +29,16 @@ from sgl_amd_mono.common.ops import (
 POLL_MAX = 12  # mailbox specs polled per batch (bounds live registers)
 MASK_OOB = 0x7FFFFFF0  # a masked poll's buffer size (bytes): its skipped loads' offset
 CHECK_POLLS = 64  # a pending wait checks its deadline and the failure flags this often
+# (opt-in, trace time) the instruction-prefetch window, in KB, a wait issues before its first poll, so the code it
+# runs when the wait ends is in the I$ by then (s_prefetch_inst_pc_rel, 4 KB a request; ROCm/ATOM 989796dea,
+# adbd20c42). A build's body sets IPF_KB[0] while it traces; 0 (default): nothing is emitted. Every prefetched byte
+# must stay inside the loaded code image (a window past its end faults): check the built ISA.
+IPF_KB = [0]
+
+
+def _ipf():
+    for off in range(0, IPF_KB[0] * 1024, 4096):
+        llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, 31", "", has_side_effects=True)
 
 
 def _first_load(load_all, first):
@@ -47,6 +58,7 @@ def _spin(load_all, pending, guarded=True, first=None, gap=1):
     launch stops (``guard.stop_launch``): it never runs on with words that did not
     come. ``guarded=False``: a wait the guard need not bound"""
     g = guard.current()
+    _ipf()
     if const_expr(g is None or not guarded):
         v = _first_load(load_all, first)
         while pending(v):
@@ -118,6 +130,7 @@ def _spin_masked(load, pending, gap, first=None):
     g = guard.current()
     if const_expr(g is None or not g.stop or g.fault_site == g._sites + 1):
         return _spin(lambda: load(None), pending, first=first, gap=gap)
+    _ipf()
     site = g.next_site()
     scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
     stopped, fail, note_peer = g.stopped, g.fail, g.note_peer
@@ -137,6 +150,45 @@ def _spin_masked(load, pending, gap, first=None):
                 if stopped():
                     note_peer()
     return v
+
+
+@flyc.jit
+def _spin_masked_pipe(issue, merge, pending, gap):
+    """``_spin_masked`` with two rounds in flight: round i + 2 goes out (masked by what rounds <= i returned) before
+    round i + 1 is read, so a round goes out about every half round trip instead of every round trip and a sleep.
+    ``issue(k)``: a round's raw words, loads of the specs not current in state ``k`` (``None``: every spec), nothing
+    read; ``merge(k, f)``: state ``k`` with raw round ``f``'s current specs taken in (``k`` None: round ``f`` alone).
+    The last round may still be in flight at exit (its registers are dead; the waitcnt pass orders any reuse).
+    Guarded as ``_spin_masked``'s stopping branch; a fault-injection site, an unguarded wait or a non-stopping guard
+    re-poll every spec through ``_spin`` (as ``_spin_masked`` does)."""
+    g = guard.current()
+    if const_expr(g is None or not g.stop or g.fault_site == g._sites + 1):
+        return _spin(lambda: merge(None, issue(None)), pending, gap=gap)
+    _ipf()
+    site = g.next_site()
+    scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
+    stopped, fail, note_peer = g.stopped, g.fail, g.note_peer
+    k = merge(None, issue(None))
+    # round 2, masked by round 1 (every load out of bounds, no traffic, when round 1 found every spec current), in
+    # flight while round 1 is checked
+    f = issue(k)
+    t0 = fx.Int64(0)
+    polls = fx.Int32(0)
+    while pending(k):
+        rocdl.s_sleep(gap)
+        n = issue(k)  # round i + 2, issued before round i + 1 is read
+        k = merge(k, f)
+        f = n
+        polls = uniform(polls + 1)
+        if (polls & (CHECK_POLLS - 1)) == 0:
+            now = guard.clock()
+            t0 = (polls == CHECK_POLLS).select(now, t0)
+            if fx.Int32((now - t0) >> guard.TICK_SHIFT) > scalar_deadline():
+                fail(site)
+            if const_expr(has_peers):
+                if stopped():
+                    note_peer()
+    return k
 
 
 class Space(Enum):
@@ -171,6 +223,40 @@ def shift(a, delta):
 _SCOPE_CM = {Space.SCRATCH: CM_DEV, Space.PEER: CM_SYS}
 
 
+def _masked_load(specs, tag, cm):
+    """``Mailbox.poll_masked``'s round: ``load(prev)`` re-loads (cache policy ``cm``) only the
+    specs of ``prev`` whose tags are not ``tag`` yet (the others read past the buffer: no
+    traffic); ``load(None)`` loads every spec."""
+    bases = [a.value for a, _, _ in specs]
+
+    def load(prev):
+        # every spec's load issued before any select (``poll_masked``)
+        ws, dones, e = [], [], 0
+        for b, (_, i, n) in zip(bases, specs):
+            off = fx.Int32(i) * 2
+            if const_expr(prev is not None):
+                done = prev[e + 1] == tag
+                for q in range_constexpr(1, n):
+                    done = done & (prev[e + 2 * q + 1] == tag)
+                off = done.select(fx.Int32(MASK_OOB // 4), off)
+                dones.append(done)
+            ws.append(fx.Vector(bo.buffer_load(rsrc(b, MASK_OOB), off, vec_width=2 * n, dtype=T.i32, cache_modifier=cm)))
+            e += 2 * n
+        if const_expr(prev is not None):
+            rocdl.sched_barrier(0)
+        words, e = [], 0
+        for k, (_, _, n) in enumerate(specs):
+            for q in range_constexpr(2 * n):
+                if const_expr(prev is None):
+                    words.append(ws[k][q])
+                else:
+                    words.append(dones[k].select(prev[e + q], ws[k][q]))
+            e += 2 * n
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    return load
+
+
 class Mailbox:
     """Tagged-pair hand-off between CTAs or GPUs: each value is stored next to the launch tag.
     ``peer_gap``: the ``s_sleep`` between the re-polls of a peer (system-scope) batch; ``dev_gap``: of a
@@ -192,6 +278,17 @@ class Mailbox:
             fx.Vector.from_elements([bits, self.tag], fx.Int32),
             rsrc(a.value),
             i * 2,
+            cache_modifier=_SCOPE_CM[a.space],
+        )
+
+    def put_live(self, a, i, v, live):
+        """``put`` where ``live`` (a traced flag) holds; elsewhere the store's offset is past the buffer
+        (``MASK_OOB``, the masked polls' size), which the hardware drops: no traffic, no branch."""
+        bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
+        bo.buffer_store(
+            fx.Vector.from_elements([bits, self.tag], fx.Int32),
+            rsrc(a.value, MASK_OOB),
+            live.select(fx.Int32(i) * 2, fx.Int32(MASK_OOB // 4)),
             cache_modifier=_SCOPE_CM[a.space],
         )
 
@@ -228,21 +325,36 @@ class Mailbox:
         load_all, pending, unpack = self._batch(specs)
         return unpack(_spin(load_all, pending, gap=self._gap(specs)))
 
-    def poll_masked(self, specs, gap=1, limit=POLL_MAX):
+    def poll_masked(self, specs, gap=1, limit=POLL_MAX, first_cm=None, plain_first=False, first=None):
         """``poll(specs)`` (one batch) whose re-polls skip the specs already current:
         their loads read past the buffer (no traffic), so a wait on many producers
         re-reads only the late ones' words instead of every word every round (a wide
         wait's re-polls at full width flood the fabric). ``limit``: the specs a batch
-        may hold (its live registers)."""
+        may hold (its live registers). ``first_cm`` (None: the space's scope): the first
+        round's cache policy. A pair whose tag is current holds this launch's value at
+        any scope (each pair is stored once a tag, value and tag in one store), so a
+        reader that comes after the producers may take its first round from a cache;
+        the stale pairs are re-polled at the space's scope.
+        ``plain_first``: the first round with plain loads (no device-scope serialization on lines many CTAs
+        read), the stale pairs then re-polled at the space's scope: exact by the tag (a stale copy fails it).
+        ``first``: the first round's words (every spec's 2 n words in order, e.g. copied to LDS by the caller),
+        checked by the tag as a plain round's."""
         assert 0 < len(specs) <= limit, len(specs)
         spaces = {a.space for a, _, _ in specs}
         assert len(spaces) == 1, f"one poll batch spans {spaces}"
         cm = _SCOPE_CM[spaces.pop()]
+        cm0 = cm if first_cm is None else first_cm
         bases = [a.value for a, _, _ in specs]
         tag = self.tag
         _, pending, unpack = self._batch(specs)
+        if const_expr(first is None and plain_first):
+            ws0 = [
+                fx.Vector(bo.buffer_load(rsrc(b), fx.Int32(i) * 2, vec_width=2 * n, dtype=T.i32))
+                for b, (_, i, n) in zip(bases, specs)
+            ]
+            first = fx.Vector.from_elements([w[q] for w, (_, _, n) in zip(ws0, specs) for q in range(2 * n)], fx.Int32)
 
-        def load(prev):
+        def load(prev, lcm=cm):
             # every spec's load issued before any select: the selects into the loop's
             # registers otherwise each waited for their load (a round trip a spec)
             ws, dones, e = [], [], 0
@@ -261,7 +373,7 @@ class Mailbox:
                             off,
                             vec_width=2 * n,
                             dtype=T.i32,
-                            cache_modifier=cm,
+                            cache_modifier=lcm,
                         )
                     )
                 )
@@ -278,7 +390,63 @@ class Mailbox:
                 e += 2 * n
             return fx.Vector.from_elements(words, fx.Int32)
 
-        return unpack(_spin_masked(load, pending, self._gap(specs, gap)))
+        # (first_cm: the first round issued here, so every re-poll, the guard's fallback loops' too, is at cm)
+        if const_expr(first is None and first_cm is not None):
+            first = load(None, cm0)
+        return unpack(_spin_masked(load, pending, self._gap(specs, gap), first=first))
+
+    def poll_masked_pipe(self, specs, gap=1, limit=POLL_MAX):
+        """``poll_masked(specs)`` with two rounds in flight (``_spin_masked_pipe``). The state between rounds is the
+        specs' value words and a current-spec bit mask (one word), not the tagged pairs: three rounds' registers
+        would not fit beside the rest of a stage."""
+        assert 0 < len(specs) <= min(limit, 31), len(specs)
+        spaces = {a.space for a, _, _ in specs}
+        assert len(spaces) == 1, f"one poll batch spans {spaces}"
+        cm = _SCOPE_CM[spaces.pop()]
+        bases = [a.value for a, _, _ in specs]
+        tag = self.tag
+        nv = sum(n for _, _, n in specs)
+        full = (1 << len(specs)) - 1
+
+        def issue(k):
+            ws = []
+            for s, (b, (_, i, n)) in enumerate(zip(bases, specs)):
+                off = fx.Int32(i) * 2
+                if const_expr(k is not None):
+                    off = ((k[nv] & (1 << s)) != 0).select(fx.Int32(MASK_OOB // 4), off)
+                w = fx.Vector(
+                    bo.buffer_load(rsrc(b, MASK_OOB), off, vec_width=2 * n, dtype=T.i32, cache_modifier=cm)
+                )
+                ws += [w[q] for q in range(2 * n)]
+            return fx.Vector.from_elements(ws, fx.Int32)
+
+        def merge(k, f):
+            vals, mask, e, v = [], fx.Int32(0), 0, 0
+            for s, (_, _, n) in enumerate(specs):
+                cur = f[e + 1] == tag
+                for q in range_constexpr(1, n):
+                    cur = cur & (f[e + 2 * q + 1] == tag)
+                if const_expr(k is None):
+                    vals += [f[e + 2 * q] for q in range(n)]
+                else:
+                    had = (k[nv] & (1 << s)) != 0  # a spec current in k keeps k's words (f skipped it)
+                    vals += [had.select(k[v + q], f[e + 2 * q]) for q in range(n)]
+                mask = mask | cur.select(fx.Int32(1 << s), fx.Int32(0))
+                e += 2 * n
+                v += n
+            if const_expr(k is not None):
+                mask = mask | k[nv]
+            return fx.Vector.from_elements(vals + [mask], fx.Int32)
+
+        def pending(k):
+            return k[nv] != full
+
+        k = _spin_masked_pipe(issue, merge, pending, self._gap(specs, gap))
+        outs, v = [], 0
+        for _, _, n in specs:
+            outs.append([k[v + q] for q in range(n)])
+            v += n
+        return outs
 
     def poll_issue(self, specs):
         """Issue the first loads of ``poll(specs)`` (at most ``POLL_MAX``) now, ahead of
@@ -291,6 +459,31 @@ class Mailbox:
         """``poll(specs)`` from the words ``poll_issue(specs)`` returned."""
         load_all, pending, unpack = self._batch(specs)
         return unpack(_spin(load_all, pending, first=first, gap=self._gap(specs)))
+
+    def poll_issue_masked(self, specs, plain=False, limit=POLL_MAX):
+        """The first round of a masked poll of ``specs`` (one space, at most ``limit``) issued now, ahead of
+        loads and async copies that would otherwise hold its results back; ``poll_wait_masked`` checks it.
+        ``plain``: plain loads (no device-scope serialization on lines many CTAs read; a stale copy fails
+        the tag and is re-polled at the space's scope)."""
+        assert 0 < len(specs) <= limit, len(specs)
+        spaces = {a.space for a, _, _ in specs}
+        assert len(spaces) == 1, f"one poll batch spans {spaces}"
+        kw = {} if plain else {"cache_modifier": _SCOPE_CM[spaces.pop()]}
+        ws = [
+            fx.Vector(bo.buffer_load(rsrc(a.value), fx.Int32(i) * 2, vec_width=2 * n, dtype=T.i32, **kw))
+            for a, i, n in specs
+        ]
+        return fx.Vector.from_elements([w[q] for w, (_, _, n) in zip(ws, specs) for q in range(2 * n)], fx.Int32)
+
+    def poll_wait_masked(self, specs, first, gap=1, limit=POLL_MAX):
+        """``poll_masked(specs)`` from the words ``poll_issue_masked(specs)`` returned: the re-polls load
+        only the specs still stale."""
+        assert 0 < len(specs) <= limit, len(specs)
+        spaces = {a.space for a, _, _ in specs}
+        assert len(spaces) == 1, f"one poll batch spans {spaces}"
+        _, pending, unpack = self._batch(specs)
+        load = _masked_load(specs, self.tag, _SCOPE_CM[spaces.pop()])
+        return unpack(_spin_masked(load, pending, self._gap(specs, gap), first=first))
 
     # ------------------------------------------------ sentinel words: half a tagged pair's bytes
     # A bulk hand-off (a partial row to every rank) as plain words in a sentinel region (``SENT`` below): no tag

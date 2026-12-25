@@ -67,6 +67,8 @@ logger = logging.getLogger(__name__)
 
 # check mode's attention check (``_attn_check``): the full layers of steps from this context on, this many checks
 # (SGLANG_AMD_MONO_CHECK_ATTN="<min context>,<checks>", default "50000,96")
+# SGLANG_AMD_MONO_L0_TABLE (default 0; bit-identical): layer 0's prologue and K1 as the runner's table front
+L0_TABLE = os.environ.get("SGLANG_AMD_MONO_L0_TABLE", "0") == "1"
 ATTN_CHECK_MIN_CTX, ATTN_CHECKS = (int(x) for x in os.environ.get("SGLANG_AMD_MONO_CHECK_ATTN", "50000,96").split(","))
 
 # The TP sizes the kernels build for (attention TP = expert EP: SGLang's Muse MoE takes expert TP 1). A process
@@ -547,6 +549,43 @@ class _Built:
             )  # fmt: skip
         return self._table
 
+    def _l0_table_front(self, ids, positions, forward_batch):
+        """(SGLANG_AMD_MONO_L0_TABLE) The step's fp32 stream with layer 0's K1 already run by the runner's table
+        front, else None (``_embed_norm`` and the standalone K1 run as served). The tables are built at the first
+        eager step that reads the embedding table, on every rank together, and serve the widths every rank's K1
+        builds reproduce bit for bit."""
+        r, m = self.runner, self.model
+        if not (L0_TABLE and ids is not None and not self.check and hasattr(r, "l0_table_front")):
+            return None
+        if r.l0t is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            import torch.distributed as dist
+            from sglang.srt.runtime_context import get_parallel
+
+            norm = m.layers[0].self_attn.pre_attn_norm
+            served = r.build_l0_table(
+                embed_norm=lambda i: _embed_norm(None, norm, m.residual_dtype, ids=i, table=self._table)[1],
+                embed=self._table,
+                widths=self.widths,
+            )
+            group = get_parallel().tp_group
+            every = [None] * group.world_size
+            dist.all_gather_object(every, sorted(served), group=group.cpu_group)
+            common = set(every[0]).intersection(*map(set, every[1:]))
+            if r.l0t and common:
+                r.l0t["widths"] = frozenset(common)
+            else:
+                r.l0t = False
+            if r.rank == 0:
+                logger.info("Muse Spark monokernels: the L0 table front serves widths %s (every rank: %s)", sorted(common), every)  # fmt: skip
+        if not r.l0t:
+            return None
+        stream = torch.empty((ids.shape[0], self._table.shape[1]), dtype=torch.float32, device=ids.device)
+        if not r.l0_table_front(ids=ids, positions=positions, forward_batch=forward_batch, stream=stream):
+            return None
+        return stream
+
     def _backbone(self, plan, positions, forward_batch, input_embeds, ids=None):
         """``MuseSpark1xModel.forward`` on a decode-phase step (no sequence
         parallelism): every layer one launch, the DFlash aux after the listed ones;
@@ -555,10 +594,15 @@ class _Built:
         if r.backend is None:
             self._bind()
         rows, q_len = plan.key.rows, plan.key.tokens_per_request
-        stream, attn_input = _embed_norm(
-            input_embeds, m.layers[0].self_attn.pre_attn_norm, m.residual_dtype,
-            ids=ids, table=self._table if ids is not None else None,
-        )  # fmt: skip
+        stream = self._l0_table_front(ids, positions, forward_batch)
+        if stream is not None:
+            # (SGLANG_AMD_MONO_L0_TABLE) the first layer's K1 ran in the table front: nothing reads this input
+            attn_input = torch.empty(stream.shape, dtype=torch.bfloat16, device=stream.device)
+        else:
+            stream, attn_input = _embed_norm(
+                input_embeds, m.layers[0].self_attn.pre_attn_norm, m.residual_dtype,
+                ids=ids, table=self._table if ids is not None else None,
+            )  # fmt: skip
         last = len(m.layers) - 1
         aux = (
             self._aux_buffer(forward_batch, stream.shape)
@@ -1032,7 +1076,10 @@ SPEC = MonoSpec(
             widths=WIDTHS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS
         )
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.EXPERT_PARALLEL}),
+    # TP8S 12-24 03:2xZ: TEP8 = TP 8 over 2 gfx1250 nodes (4 GPUs each), peer memory SGLANG_AMD_MONO_PEER_MEM=fabric
+    # (UALink vPod); SGLang's guard needs the spec to accept MULTI_NODE_TP (nnodes > 1), else it refuses the setup
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.EXPERT_PARALLEL}
+                       | ({Feature.MULTI_NODE_TP} if GFX1250 and hasattr(Feature, "MULTI_NODE_TP") else set())),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"aiter"}),

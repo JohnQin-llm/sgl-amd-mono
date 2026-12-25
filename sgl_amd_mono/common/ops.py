@@ -352,13 +352,17 @@ def row_sum(red, r, t, waves=None):
     return tot
 
 
-def wmma_row_sum(red, r, t, waves=None):
+def wmma_row_sum(red, r, t, waves=None, stride=None):
     """Row r, token t of the waves' WMMA accumulators in LDS, summed in wave order:
     wave w's tile at ``red + w * WAVE * 8``, lane l's 8 floats contiguous
-    (``fx.ptr_store(acc, red + (w * WAVE + l) * 8)``)."""
+    (``fx.ptr_store(acc, red + (w * WAVE + l) * 8)``). ``stride``: floats between the waves' tiles instead of
+    WAVE * 8 (each wave's tile in a place of its own, e.g. its consumed ring slot)."""
     tot = fx.Float32(0.0)
     for w in waves if waves is not None else range(WAVES):
-        tot = tot + fx.ptr_load(red + ((w * WAVE + 16 * (r // 8) + t) * 8 + r % 8))
+        if stride is None:
+            tot = tot + fx.ptr_load(red + ((w * WAVE + 16 * (r // 8) + t) * 8 + r % 8))
+        else:
+            tot = tot + fx.ptr_load(red + (w * stride + (16 * (r // 8) + t) * 8 + r % 8))
     return tot
 
 

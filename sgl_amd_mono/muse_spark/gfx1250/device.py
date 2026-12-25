@@ -29,6 +29,105 @@ def step_tag(epoch_ptr, layer):
     return step * LAYER_SLOTS + layer + 1
 
 
+# ---------------------------------------------------------------- CTA role rotation (opt-in)
+# The hardware places block b of a launch on XCD (b + c) & 7 (FCD = XCD >> 2), c = (4 - PIPE - 4 QUEUE) & 7 from
+# HW_ID2 (QUEUE bits 3:0, PIPE 5:4; analysis/handoff_rootcause.md 5b): c follows the queue state, so which roles
+# share an XCD / FCD changes from process to process. SGLANG_AMD_MONO_MUSE_ROT set: the merged layer's stage roles
+# take role = (b + c + r) & (BLOCKS - 1), so role R runs on XCD (R - r) & 7 whatever c is (each role computes what
+# it always did: the outputs are the same bits). "w": r is epoch word ROT_WORD (the host writes it; probe), and
+# block 0 stores c + 16 to word ROT_SEEN; "0".."7": r is that constant; "x" (probe): roles by block id (not
+# rotated) and block 0 ORs bit c into word ROT_SEEN every launch. "" (default): roles by block id.
+ROT = os.environ.get("SGLANG_AMD_MONO_MUSE_ROT", "")
+assert ROT in ("", "w", "x") or ROT in tuple("01234567"), ROT
+ROT_WORD = 6  # epoch buffer words past the guard's (guard.py: 0-5 used, GUARD_WORDS 8)
+ROT_SEEN = 7
+# SGLANG_AMD_MONO_MUSE_CREC=1 (observe-only c record, with any ROT but "w"): block 0 of every merged-layer launch ORs
+# bit c into epoch word ROT_SEEN (the outputs are the same bits); the runner copies the word to the host and clears
+# it at each step's end and logs per rank the c sets of sampled steps ("[muse c-record]"): which placement class the
+# served graph stream gets (unrotated roles: class (-c) & 3, best 0; ROT=0 makes it 0 for any c).
+CREC = os.environ.get("SGLANG_AMD_MONO_MUSE_CREC", "0") == "1"
+assert not (CREC and ROT == "w"), "SGLANG_AMD_MONO_MUSE_CREC and ROT=w both use epoch word ROT_SEEN"
+_ROLE: list = []  # the role index the stage contexts read (``role_bid``), set by a build's body at trace time
+# SGLANG_AMD_MONO_MUSE_IPF_KB (opt-in): "<kb>[,<k1 kb>]": every wait of the merged layer prefetches the next kb KB of
+# code into the I$ before its first poll (common.sync.IPF_KB); the next layer's K1 (the launch's tail: a window past
+# the loaded image faults) takes <k1 kb> (default kb). "": off. SGLANG_AMD_MONO_MUSE_NOVOPD=1: the merged layer is
+# compiled without VOPD pairing (amdgpu-enable-vopd=False, ROCm/ATOM 7e9a491db).
+IPF = os.environ.get("SGLANG_AMD_MONO_MUSE_IPF_KB", "")
+NOVOPD = os.environ.get("SGLANG_AMD_MONO_MUSE_NOVOPD", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_MGAP=1 (opt-in): the sliding merge's tagged-record poll (attention.tagged_recs) re-polls at
+# DEV_GAP like every other device-scope poll, not s_sleep 1 (analysis/sync_hygiene_audit.md (D))
+MGAP = os.environ.get("SGLANG_AMD_MONO_MUSE_MGAP", "0") == "1"
+
+
+def ipf_windows(ipf: str):
+    """(main window, K1 window) in KB of an IPF string."""
+    if not ipf:
+        return 0, 0
+    w = [int(x) for x in ipf.split(",")]
+    assert all(x % 4 == 0 and 0 <= x <= 32 for x in w), ipf
+    return w[0], (w[1] if len(w) > 1 else w[0])
+
+
+def role_bid():
+    """This CTA's stage-role index: the rotated one inside ``role_enter`` / ``role_exit``, else the block id."""
+    return _ROLE[-1] if _ROLE else fx.block_idx.x
+
+
+def hw_rotation():
+    """The launch's dispatch rotation c (wave-uniform: every block of a launch reports the same queue)."""
+    v = fx.Int32(
+        llvm.inline_asm(
+            ir.IntegerType.get_signless(32), [], "s_getreg_b32 $0, hwreg(24, 0, 32)", "=s", has_side_effects=True
+        )
+    )
+    return (fx.Int32(4) - ((v >> 4) & 3) - ((v & 15) << 2)) & 7
+
+
+@flyc.jit
+def _rot_seen(epoch_ptr, c):
+    """(probe) block 0 stores the launch's c + 16 to epoch word ROT_SEEN, for the host to read."""
+    if (fx.block_idx.x == 0) & (fx.thread_idx.x == 0):
+        bo.buffer_store(c + 16, rsrc(epoch_ptr), ROT_SEEN, cache_modifier=CM_DEV)
+
+
+@flyc.jit
+def _rot_mask(epoch_ptr, c):
+    """(probe "x") block 0 ORs bit c into epoch word ROT_SEEN: the set of every launch's c since the host cleared it."""
+    if (fx.block_idx.x == 0) & (fx.thread_idx.x == 0):
+        ptr = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(epoch_ptr) + fx.Int64(ROT_SEEN * 4))).result
+        llvm.AtomicRMWOp(
+            llvm.AtomicBinOp._or, ptr, as_ir_value(fx.Int32(1) << c), llvm.AtomicOrdering.monotonic, syncscope="agent"
+        )
+
+
+def role_enter(epoch_ptr, rot: str, crec: bool = False):
+    """Start the rotated roles (``rot`` as ``ROT``) for the stage contexts built after it; returns the role index.
+    ``role_exit`` ends them (a build's body calls both at trace time). ``crec`` (as ``CREC``): record c (word
+    ROT_SEEN)."""
+    _ROLE.clear()
+    b = fx.block_idx.x
+    if not rot and not crec:
+        return b
+    assert not (crec and rot == "w"), "CREC and ROT=w both use epoch word ROT_SEEN"
+    c = hw_rotation()
+    if rot == "x" or crec:
+        _rot_mask(epoch_ptr, c)
+    if rot in ("", "x"):
+        return b
+    if rot == "w":
+        r = uniform(bo.buffer_load(rsrc(epoch_ptr), ROT_WORD, vec_width=1, dtype=T.i32))
+        _rot_seen(epoch_ptr, c)
+    else:
+        r = fx.Int32(int(rot))
+    role = (b + c + r) & (BLOCKS - 1)
+    _ROLE.append(role)
+    return role
+
+
+def role_exit():
+    _ROLE.clear()
+
+
 def release_stores():
     """Order this wave's earlier device-scope stores before a flag that other CTAs
     poll: wait for them (a workgroup release fence alone does not wait for global
@@ -54,6 +153,11 @@ WTRACE_BIDS = tuple(
     for x in os.environ.get("SGLANG_AMD_MONO_WTRACE_BIDS", "8,40,72").split(",")
     if x
 )
+# Trace builds are timing-neutral by default: no stamp waits for stores / loads to complete (trace_release, lstamp,
+# draft stamp 12). Such waits held the 128 unpool CTAs ~4.2 us until their pushes were acked (stage_unpool stamp
+# 11 -> 26), so traced K3-tail / unpool / K1 spans were wrong. SGLANG_AMD_MONO_TRACE_WAITS=1 restores the waits (store /
+# load completion stamps; NOT timing-neutral). Untraced builds are unchanged either way.
+TRACE_WAITS = os.environ.get("SGLANG_AMD_MONO_TRACE_WAITS", "0") == "1"
 TRACE_SLOTS = 96  # stamps a CTA: int64 clock ticks (100 MHz) at trace[((layer % TRACE_LAYERS) BLOCKS + bid) TRACE_SLOTS + idx]
 TRACE_LAYERS = 64  # a layer's own stamp slots (``c["layer"]``): a server snapshot keeps every layer's last launch
 TRACE_BLOCKS = BLOCKS  # CTAs a launch
@@ -116,10 +220,11 @@ OG_ONCE = os.environ.get("SGLANG_AMD_MONO_OG_ONCE", "1") == "1"
 
 def _push_set():
     """SGLANG_AMD_MONO_PUSH_ALL: the exchanges whose pushes go out from every wave of the CTA, a wave to one
-    rank (``wave_rank``): "o" (the attention all-reduce, the default), "pred" (the pooled slices), "fin" (the
-    experts' all-reduce), "unp" (the unpooled rows); "1" / "all": every one, "0": none (the first forms: a thread
-    stores its values to the ranks in turn)."""
-    v = os.environ.get("SGLANG_AMD_MONO_PUSH_ALL", "o")
+    rank (``wave_rank``): "o" (the attention all-reduce), "pred" (the pooled slices), "fin" (the experts'
+    all-reduce), "unp" (the unpooled rows); "1" / "all": every one, "0": none (the first forms: a thread stores
+    its values to the ranks in turn). Default: "o" at TP 4, every one from TP 8 (seven peers: a thread's stores in
+    turn put a fan-out's last peer seven stores behind its first)."""
+    v = os.environ.get("SGLANG_AMD_MONO_PUSH_ALL", "o" if TP <= 4 else "all")
     if v in ("1", "all"):
         return frozenset(("o", "pred", "fin", "unp"))
     if v in ("0", ""):
@@ -130,6 +235,17 @@ def _push_set():
 
 
 PUSH_SET = _push_set()
+# SGLANG_AMD_MONO_MUSE_FANOUT (A/B probes, default none; read at import, not in a key: a cache dir an arm. Bitwise: the
+# same stores and the same sums in the same order, from other waves or to the ranks in another order). A wave's later
+# loads and its release (``s_wait_storecnt 0``) wait for its earlier remote stores' round trips, and pushes that start
+# at rank 0 on every rank queue on one link first. "rot": an all-waves push's wave group g stores to rank
+# (rank + 1 + g) % npes, and a thread's serial pushes (the pred task's first form) go to the ranks in that order;
+# "split": the o tasks push from waves 0 .. WAVES / 2 only, and the attention boundary (its poll of the ranks' partial
+# o rows, the sums and x halves, the norm sums, the stream update) runs on waves WAVES / 2 .. with two threads'
+# columns a thread (``post_attn.bsplit``); "msk": the boundary's poll re-polls only the words not yet current
+# (``Mailbox.poll_masked``); "xfw": K1's x-flag poll from the last wave (the unpool pushes leave from the first).
+FANOUT = frozenset(x for x in os.environ.get("SGLANG_AMD_MONO_MUSE_FANOUT", "").split(",") if x)
+assert FANOUT <= {"rot", "split", "msk", "xfw"}, FANOUT
 # SGLANG_AMD_MONO_ATTN_CM (default 1; 0: the first layout): the attention all-reduce's region CTA-major,
 # [source][o CTA][token][the CTA's task slot][16 columns], instead of [source][token][column]. A remote store
 # instruction is fast when its lanes fill whole 128 B blocks and several times slower when it writes a block in
@@ -144,12 +260,26 @@ ATTN_COLS = (
 )  # columns a (source, token) of ``attn``
 
 
-def wave_rank(c, npes: int):
+def wave_rank(c, npes: int, waves: int = WAVES):
     """The rank this thread's wave stores to in an all-waves push (THREADS / npes threads a rank: whole waves),
-    as a wave-uniform scalar, and the thread's index among the rank's threads."""
-    tpd = THREADS // npes
-    assert THREADS % npes == 0 and tpd % WAVE == 0, npes
-    return uniform(c["tid"] // tpd), c["tid"] % tpd, tpd
+    as a wave-uniform scalar, and the thread's index among the rank's threads. ``waves`` < WAVES: only the first
+    ``waves`` waves push (waves * WAVE / npes threads a rank; the caller masks the other threads). FANOUT "rot":
+    wave group g stores to rank (rank + 1 + g) % npes (every rank starts at its next peer)."""
+    nt = waves * WAVE
+    tpd = nt // npes
+    assert nt % npes == 0 and tpd % WAVE == 0 and npes & (npes - 1) == 0, (npes, waves)
+    g = uniform(c["tid"] // tpd)
+    if "rot" in FANOUT and npes > 1 and "rank" in c:
+        g = uniform((c["rank"] + 1 + g) & (npes - 1))
+    return g, c["tid"] % tpd, tpd
+
+
+def peer_order(c, npes: int, j: int):
+    """The rank a thread's j-th serial push goes to: j, or with FANOUT "rot" (rank + 1 + j) % npes (a wave-uniform
+    scalar: pick the base with ``rank_base``)."""
+    if "rot" in FANOUT and npes > 1:
+        return uniform((c["rank"] + 1 + j) & (npes - 1))
+    return j
 
 
 def rank_base(bases, dest):
@@ -164,9 +294,10 @@ def rank_base(bases, dest):
 FLAG_STRIDE = 8  # pairs between a broadcast flag and the next: a 64 B line each (every CTA polls them)
 # the s_sleep between a peer (cross-GPU) poll's re-polls (``Mailbox.peer_gap``): with s_sleep 1 the waves of
 # every CTA re-polling the fabric back to back starved the producers' stores and hung a persistent MI455X MoE
-# kernel (an earlier MI455X K2); 32 is ~1 us at most a wait. TP4 defaults to 8 (~0.25 us a wait): K3 alone -0.9 us/layer at
-# 8 rows (4x MI455X), bit-identical, 100k-call stress clean at 8; TP8 keeps 32 (its ISA unchanged). The env overrides.
-PEER_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_PEER_GAP", "8" if TP == 4 else "32"))
+# kernel (the fork's K2); 32 is ~1 us at most a wait. The default is 8 (~0.25 us a wait) at every TP size: K3 alone
+# -0.9 us/layer at 8 rows (4x MI455X), bit-identical, 100k-call stress clean at 8 (TP4; TP8 unmeasured: its first
+# npes-8 runs gate it). The env overrides.
+PEER_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_PEER_GAP", "8"))
 # the s_sleep between a device-scope (in-launch) poll's re-polls (``Mailbox.dev_gap``): the waits every CTA polls
 # (K2's x, K3's entry flags, the merged launch's stage hand-offs) re-polled with s_sleep 1 serialized on their few
 # lines and starved the producers: a merged TP4 layer took 849 us at 1, 686 at 4, 118 at 16 and 119 at 32 (8 rows, 4x MI455X)
@@ -175,6 +306,21 @@ DEV_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DEV_GAP", "16"))
 # (``pre_attn.stage_gemv_ring``: 8 rows from two 16 B LDS loads a wave, no bank conflicts) instead of a row a thread
 # (eight 4 B loads a row, four lanes on a bank); the same wave order: bit-identical
 K1_RV = os.environ.get("SGLANG_AMD_MONO_MUSE_K1_RV", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_FEW_GAP (A/B probe; default DEV_GAP: off): the device-scope re-poll sleep at the waits few
+# CTAs poll (K2's pred task on the pooler partials, K1's head / gate tasks on the GEMV partials). Read at import and
+# not in a build key: an A/B takes a cache directory an arm.
+FEW_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_FEW_GAP", str(DEV_GAP)))
+# SGLANG_AMD_MONO_MUSE_XF_GAP (A/B probe; default DEV_GAP: off): the re-poll sleep at K1's x-flag wait (one coarse
+# line a token, one wave of every CTA polling). Read at import and not in a build key: a cache directory an arm.
+XF_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_XF_GAP", str(DEV_GAP)))
+# SGLANG_AMD_MONO_MUSE_OG_HINT (A/B; default 1): with og_tag, K2's o CTAs wait for the merge's hint flags (one
+# thread a flag, then a CTA barrier) before they poll the tagged og pairs. 0: no hint wait, every thread polls its
+# tagged pairs at once (the flags carry no release, so the og words were never ordered behind them). Bitwise: the
+# same words. OG_GAP (default DEV_GAP): the re-poll sleep of that og poll. Root-cause jA4 (1 GPU, 8 producers ->
+# 256 CTAs, served placement): hint + tagged 3.48 us a hand-off, tagged without the hint 2.64. Both read at import
+# and not in a build key: an A/B takes a cache directory an arm.
+OG_HINT = os.environ.get("SGLANG_AMD_MONO_MUSE_OG_HINT", "1") == "1"
+OG_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_OG_GAP", str(DEV_GAP)))
 
 
 @flyc.jit
@@ -271,9 +417,11 @@ def async_copy4(gaddr, lds_addr, policy: int = 0):
 
 def async_copy16_at(lds_reg, g64, off: int, nt: bool = False):
     """``global_load_async_to_lds_b128`` as written: 16 B a lane, LDS[``lds_reg`` + ``off``] <- memory[``g64`` +
-    ``off``] (the instruction adds its one offset field to both addresses; ``lds_reg`` an i32 and ``g64`` an i64
-    lane value, taken as they are: nothing is rebuilt around the copy). Counted by ``wait_lds_dma``."""
-    assert 0 <= off < (1 << 20), off
+    ``off``] (``lds_reg`` an i32 and ``g64`` an i64 lane value, taken as they are: nothing is rebuilt around the
+    copy). The instruction's one offset field reaches both addresses only below 64 KB: the global address takes
+    the whole 24-bit signed field, the LDS address only its low 16 bits (zero-extended). Counted by
+    ``wait_lds_dma``."""
+    assert 0 <= off <= 0xFFFF, off  # gfx1250: the LDS address takes the low 16 bits of the offset only
     th = " th:TH_LOAD_NT" if nt else ""
     llvm.inline_asm(
         None,
@@ -286,7 +434,7 @@ def async_copy16_at(lds_reg, g64, off: int, nt: bool = False):
 
 def async_copy4_at(lds_reg, g64, off: int, nt: bool = False):
     """``global_load_async_to_lds_b32`` as written: 4 B a lane, ``async_copy16_at``'s rules."""
-    assert 0 <= off < (1 << 20), off
+    assert 0 <= off <= 0xFFFF, off  # gfx1250: the LDS address takes the low 16 bits of the offset only
     th = " th:TH_LOAD_NT" if nt else ""
     llvm.inline_asm(
         None,
@@ -303,6 +451,33 @@ def wait_xcnt():
     does not see the raw copies (``async_copy16_at``), so the code that renews or drops their operand registers
     waits here."""
     llvm.inline_asm(None, [], "s_wait_xcnt 0x0", "", has_side_effects=True)
+
+
+# SGLANG_AMD_MONO_MUSE_IPF (A/B probe; default 0: off): KB of code ``iprefetch`` pulls into the instruction cache
+# before the o all-reduce waits (the boundary's partials, the norm sums) and the pooled-row wait. Read at import and
+# not in a build key: an A/B takes a cache directory an arm.
+IPF_KB = int(os.environ.get("SGLANG_AMD_MONO_MUSE_IPF", "0"))
+IPF_CHUNK = 32 * 128  # bytes one s_prefetch_inst_pc_rel covers (32 lines of 128 B, its maximum)
+
+
+def iprefetch(kb: int = IPF_KB):
+    """Instruction prefetch of the ``kb`` KB of code after this point, issued before a wait so the stage after it
+    starts warm (the layer's code is larger than the instruction cache). A prefetch past the end of the code object
+    faults, so each chunk is prefetched only once a compare with ``.Lfunc_end0`` (the kernel's end: one kernel a
+    module) proves it lies inside; +512 covers the distance from the base label to the prefetch. No code at 0."""
+    if kb <= 0:
+        return
+    uid = "${:uid}"
+    asm = [f".Lipf_base{uid}:", f"s_mov_b32 $0, .Lfunc_end0-.Lipf_base{uid}"]
+    for i in range((kb * 1024 + IPF_CHUNK - 1) // IPF_CHUNK):
+        off = i * IPF_CHUNK
+        asm += [
+            f"s_cmp_lt_i32 $0, {off + IPF_CHUNK + 512}",
+            f"s_cbranch_scc1 .Lipf_done{uid}",
+            f"s_prefetch_inst_pc_rel {off}, null, {IPF_CHUNK // 128 - 1}",
+        ]
+    asm.append(f".Lipf_done{uid}:")
+    llvm.inline_asm(T.i32, [], "\n".join(asm), "=s,~{scc}", has_side_effects=True)
 
 
 def pin_add(v, const: int):

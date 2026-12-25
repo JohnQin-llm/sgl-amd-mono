@@ -100,6 +100,7 @@ from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import (
     lds_rows_b,
     stage_coef,
     stage_coef_reduce,
+    stage_coef_reduce_s1,
     stage_conv0,
     stage_norm,
     symbol_params,
@@ -395,7 +396,10 @@ def run_dpre(c):
     stage_coef(c, bid, True)
     b0 = conv0_base(c, kp)
     stamp(c, 2)
-    stage_coef_reduce(c, bid)
+    if const_expr(c.get("s1_peers") is not None):
+        stage_coef_reduce_s1(c, bid)  # (``S1SHARD`` shard)
+    else:
+        stage_coef_reduce(c, bid)
     stamp(c, 3)
     # (over conv0's waits; not over the reduce's: its polls would queue behind the copies)
     kpart_head(c, bid, a["w_qkv"], c["QKV_ROWS"])
@@ -474,12 +478,15 @@ def stage_post(c, bid):
     more) a reduce-scatter and an all-gather (``draft_mlp.tp_sum_conv1``)."""
     a = c["args"]
     box = c.get("coef_box")
+    emu = c.get("s1_emu_coef")  # (``S1SHARD`` EMU, perf-only: D-pre's coefficient scratch as it is; WRONG OUTPUTS)
 
     def coef_cf1(idx, g_lo):
         t, tap, g = cf1_item(idx)
         at = t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g
         if const_expr(box is not None):
             return c["poll"]([(box, at, 1)])[0][0].bitcast(fx.Float32)
+        if const_expr(emu is not None):
+            return fx.Float32(bo.buffer_load(rsrc(emu.value), at * 2, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV))  # fmt: skip
         return fx.Float32(
             bo.buffer_load(
                 rsrc(a["coef"]), at, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV

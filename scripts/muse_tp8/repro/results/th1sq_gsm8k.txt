@@ -1,0 +1,7 @@
+# T-H1s GSM8K-200 (step th1sq: the same tree / overlay / env with SIM 0), node 0
+2026-12-24T20:19:55Z [s5 node 0] GSM8K start: dataset /k/data/gsm8k/test.jsonl md5 6493e22fc90d (1319 lines), 200 questions, 5 shots (default), T 0, port 30300, cap 600 s
+2026-12-24T20:20:22Z [s5 node 0] GSM8K [M] accuracy=0.965 invalid=0.000 latency_s=22.604 wall_s=26.5 accept_len_real=4.989 (mean of 97 TP0 Decode lines) rc=0 kit=bstth1 sim=0
+[METRIC] gsm8k_accuracy=0.965 labels={"eval": "few_shot_gsm8k", "num_shots": 5}
+[METRIC] gsm8k_invalid=0.0 labels={"eval": "few_shot_gsm8k", "num_shots": 5}
+[METRIC] gsm8k_latency=22.60367105700425 labels={"eval": "few_shot_gsm8k", "num_shots": 5, "unit": "s"}
+[METRIC] gsm8k_output_throughput=832.2099517622822 labels={"eval": "few_shot_gsm8k", "num_shots": 5, "unit": "token/s"}

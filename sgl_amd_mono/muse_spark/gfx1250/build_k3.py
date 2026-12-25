@@ -18,8 +18,7 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS, TP
-from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, PEER_GAP, step_tag
-from sgl_amd_mono.muse_spark.gfx1250.layout import scratch_bytes
+from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, PEER_GAP, role_bid, step_tag
 from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
 
 BRIDGE = compat.install()
@@ -60,6 +59,28 @@ class K3Build(msgspec.Struct, frozen=True):
     buddy: bool = False
 
 
+def yd_build(key) -> bool:
+    """Whether a K3 / layer build takes ``K3_YD``'s y-direct form: TP4 at npes 4 (or 1: the one-GPU dry run, whose
+    routing must keep every pick on rank 0's experts: a slot of a rank that does not run is never pushed), the item
+    form's ring dn (MXFP4 experts, ``dn_epilogue``), the fin's 8-row form (``WA == TOP_K``), the tokens within a
+    parity half, no buddy."""
+    if not ffn.K3_YD:
+        return False
+    s = key.tokens
+    ap = ffn.ar_parts(s)
+    wa = (ffn.MOE_HIDDEN // ap) // (2 * ffn.fin_ppt(ap) * WAVE)
+    return (
+        key.npes in (1, 4)
+        and ffn.K3_WAVE == 2
+        and not key.bf16_exp
+        and not getattr(key, "buddy", False)
+        and not key.tpx
+        and ffn.dnq_max(s) == 0
+        and wa == ffn.TOP_K
+        and s <= ffn.YD_HALF
+    )
+
+
 def k3_context(
     key: K3Build,
     lds,
@@ -91,7 +112,7 @@ def k3_context(
         "S": s,
         "W": npes,
         "tid": tid,
-        "bid": fx.block_idx.x,
+        "bid": role_bid(),
         "lane": tid % WAVE,
         "wave": tid // WAVE,
         "red": lds.red.ptr,
@@ -104,6 +125,7 @@ def k3_context(
         "nt": lds.nt.ptr,
         "pw": lds.pw.ptr,
         "ring": lds.ring.ptr,
+        **({"ystg": lds.ystg.ptr} if ffn.K3_YDBM else {}),
         "put": mb.put,
         "put_bf": mb.put_bf,
         "put_words": mb.put_words,
@@ -114,7 +136,7 @@ def k3_context(
         "trace_on": key.trace,
         "layer": layer,
         "fp8_unpool": key.fp8_unpool,
-        "bases": ffn.k3_bases(s, npes),
+        "bases": ffn.k3_bases(s, npes, yd_build(key)),
         "ar_parts": ffn.ar_parts(s),
         "own_ffn": preg(sym, ffn_off, "ffn"),
         "own_unp": preg(sym, unp_off, "unp"),
@@ -123,7 +145,7 @@ def k3_context(
         "own_fred": preg(sym, sym_layout["fred"][0], "fred"),
         **({"fbs": preg(sym, sym_layout["fbs"][0], "fbs")} if "fbs" in sym_layout else {}),
         "mb": mb,
-        **{  # (``K3_SENT``'s sentinel regions present: TP4 both, past TP4 ``ffn_s`` with bit 1)
+        **{  # (``K3_SENT``'s sentinel regions: ``k3_sym_layout`` holds both at every TP size)
             f"{p}{r}_s": (
                 preg(sym, sym_layout[f"{r}_s"][0], f"{r}_s")
                 if p == "own_"
@@ -134,6 +156,18 @@ def k3_context(
             if f"{r}_s" in sym_layout
         },
         "peer_fred": [preg(base, sym_layout["fred"][0], "fred") for base in bases],
+        # ``K3_YD`` (y-direct) on the builds whose dn is ``dn_epilogue``'s and whose fin is the 8-row form
+        **(
+            {
+                "yd": True,
+                "own_yd_s": preg(sym, sym_layout["yd_s"][0], "yd_s"),
+                "own_ssd": preg(sym, sym_layout["ssd"][0], "ssd"),
+                "peer_yd_s": [preg(base, sym_layout["yd_s"][0], "yd_s") for base in bases],
+                "peer_ssd": [preg(base, sym_layout["ssd"][0], "ssd") for base in bases],
+            }
+            if yd_build(key)
+            else {}
+        ),
         "tpx": key.tpx,
         "defer_k1": key.defer_k1,
         "xq_pre": key.xq_pre,
@@ -162,7 +196,6 @@ def build_k3(key: K3Build):
     last-layer rule, when the build did not compile it in)."""
     S, npes = key.tokens, key.npes
     assert 1 <= S <= MAX_TOKENS and 1 <= npes <= WAVES, (S, npes)
-    assert not key.buddy or ffn.K3_BUDTAB, (key, "buddy past TP4: SGLANG_AMD_MONO_MUSE_K3_BUDDY=1 (k3_budtab)")
     # gfx1250: the experts as SGLang holds them there (aiter's A8W4 layout); the
     # gfx950 TP-expert slices, FP8 unpooler copies and ug queue are not built
     if key.tpx or key.fp8_unpool or key.ug_dyn:
@@ -188,10 +221,11 @@ def build_k3(key: K3Build):
         **({"bud": 1} if key.buddy else {}),
     )
     keyed = key_tuple(key, SOURCES)
+    ffn.k3_raw_cover(S)  # this width's raw async copies: offsets, LDS regions and buffers (refused here, not run)
     fault_site, fault_after = key.fault_site, key.fault_after
     layout = ffn.k3_scratch_layout()
     sym_layout = ffn.k3_sym_layout(npes)
-    sym_bytes = scratch_bytes(sym_layout)
+    sym_bytes = ffn.k3_sym_flags(npes)  # (the guard flags' offset)
     Lds = ffn.k3_lds(S, bf16_exp=key.bf16_exp, buddy=key.buddy)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])

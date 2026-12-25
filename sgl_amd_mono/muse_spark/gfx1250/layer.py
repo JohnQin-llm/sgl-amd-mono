@@ -15,16 +15,29 @@ from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.epoch import kernel_symbol
 from sgl_amd_mono.common.ops import CM_DEV, KernArgs
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
+from sgl_amd_mono.common import sync as csync
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import LAYER_SLOTS, MAX_TOKENS, TP
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     DEV_GAP,
+    FEW_GAP,
+    XF_GAP,
     FLAG_STRIDE,
+    IPF,
+    CREC,
+    MGAP,
+    NOVOPD,
     PEER_GAP,
+    ROT,
     acquire_loads,
     global_atomic,
+    ipf_windows,
+    pin_add,
     poll_flags,
+    role_bid,
+    role_enter,
+    role_exit,
     step_tag,
 )
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
@@ -80,13 +93,15 @@ def k1_context(
     c = {
         "S": s,
         "tid": tid,
-        "bid": fx.block_idx.x,
+        "bid": role_bid(),
         "lane": tid % WAVE,
         "wave": tid // WAVE,
         "red": lds.red.ptr,
         "put": mb.put,
         "put_words": mb.put_words,
         "poll": mb.poll,
+        "poll_few": mb.poll if FEW_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=FEW_GAP).poll,
+        "poll_x": mb.poll if XF_GAP == DEV_GAP else Mailbox(tag, peer_gap=PEER_GAP, dev_gap=XF_GAP).poll,
         "args": args,
         "x_cm": CM_DEV
         if merged
@@ -198,8 +213,10 @@ def build_k1(key: K1Build):
 # import, so in the build key. Default 196671 at TP4: 63 (pk8 upcast, the scale in the exponent's FMA, the tree row
 # sum, one key bound a tile, key-major copies, Q by async copy), 65536 (tagged partials: sliding builds only,
 # other builds ignore it) and 131072 (TH = NT on the fp8 KV copies: a long full layer's KV sweep leaves the stages
-# after it more of L2 / the memory-side cache); 0 (the reference loop) at TP8, its ISA unchanged
-ATTN_LV = int(os.environ.get("SGLANG_AMD_MONO_ATTN_LV", "196671" if TP == 4 else "0"))
+# after it more of L2 / the memory-side cache). TP8 adds CO (bit 28) and LA (bit 30): 1342373951, the set attention
+# gated at TP8 (npes 1, fp64 / bitwise); the reference loop (lv 0, TP8's old default) spills 41 VGPRs in the full
+# merged layer at TP8 (LA / CO: 0)
+ATTN_LV = int(os.environ.get("SGLANG_AMD_MONO_ATTN_LV", "196671" if TP == 4 else "1342373951"))
 
 
 class KAttnBuild(msgspec.Struct, frozen=True):
@@ -230,6 +247,9 @@ class KAttnBuild(msgspec.Struct, frozen=True):
     og_tag: bool = False
     msplit: int = 1  # merge jobs a row tile (1, 2, 4: each takes 16 / msplit rows; K2 polls msplit o flags a tile)
     orep: int = 1  # a merged launch's o flags in orep copies (K2's CTA b polls copy b % orep; k2_oflag holds orep x)
+    # (S3, sliding merged launches; K2Build.part_k2 drives both) K2 merges the TGP partials itself: the attention
+    # runs no merge jobs, o flags or og puts
+    part_k2: bool = False
 
 
 def _attn_views(lds):
@@ -251,7 +271,7 @@ def kattn_context(
         "QL": key.q_len,
         "NT": min(key.nt, (attn_rows(key.q_len) + 15) // 16),
         "tid": tid,
-        "bid": fx.block_idx.x,
+        "bid": role_bid(),
         "lane": tid % WAVE,
         "wave": tid // WAVE,
         **attention.lds_views(*_attn_views(lds)),
@@ -272,6 +292,7 @@ def kattn_context(
         "OG_TAG": key.og_tag,
         "MSPLIT": key.msplit,
         "OREP": key.orep,
+        "PART_K2": key.part_k2,
         "put_words": mb.put_words,
     }
     for region in (
@@ -316,6 +337,7 @@ def build_kattn(key: KAttnBuild):
         **({"ogt": 1} if key.og_tag else {}),
         **({"ms": key.msplit} if key.msplit != 1 else {}),
         **({"or": key.orep} if key.orep != 1 else {}),
+        **({"pk": 1} if key.part_k2 else {}),
     )
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
@@ -402,18 +424,23 @@ class PlanBuild(msgspec.Struct, frozen=True):
     pre: bool = False
 
 
+def _plan_shape(key: PlanBuild):
+    """A plan build's (tokens, q_len, row tiles): all from ``key``, which ``keyed`` holds."""
+    S, QL = key.tokens, key.q_len
+    return S, QL, min(key.nt, (attn_rows(QL) + 15) // 16)
+
+
 def build_attn_plan(key: PlanBuild):
     """``@flyc.jit`` launcher of the step's attention plan (``attention.run_attn_plan``): one wave computes the
     partition and every request's partition count of both layer kinds and stores them in K-attn's scratch
     (``attn_plan``), where the step's attention launches built with ``plan_in`` load them. Once a step, ahead of
     its first attention."""
-    S, QL = key.tokens, key.q_len
+    S, QL, NT = _plan_shape(key)
     assert QL in (1, 8) and S % QL == 0 and 1 <= S <= MAX_TOKENS
-    NT = min(key.nt, (attn_rows(QL) + 15) // 16)
     assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
     if key.pre:
         assert QL == 8, key  # (the blocks follow the q_len 8 builds' job map)
-        return _build_attn_plan_pi(key, S, QL, NT)
+        return _build_attn_plan_pi(key)
     name = kernel_symbol(
         "muse_spark_attn_plan",
         **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, n=NT)
@@ -456,9 +483,10 @@ def build_attn_plan(key: PlanBuild):
     return launch
 
 
-def _build_attn_plan_pi(key: PlanBuild, S: int, QL: int, NT: int):
+def _build_attn_plan_pi(key: PlanBuild):
     """(PlanBuild.pre) The plan launch with the staged prologue blocks: BLOCKS CTAs; the plan launch's arguments,
     then the full and the sliding layers' page tables (address, row stride in ids, bytes)."""
+    S, QL, NT = _plan_shape(key)
     name = kernel_symbol(
         "muse_spark_attn_plan",
         **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, n=NT, pi=1)
@@ -523,15 +551,16 @@ def _build_attn_plan_pi(key: PlanBuild, S: int, QL: int, NT: int):
     return launch
 
 
-def k1_late(tokens: int, npes: int) -> list:
+def k1_late(tokens: int, npes: int, yd: bool = True) -> list:
     """A merged launch's CTAs that reach the next K1 late, [(first CTA, count)]: the
     boundary CTAs and, where the others can hold their tiles, the active unpool CTAs
     (``ffn.k3_bases``); the GEMV spreads over the others (``pre_attn.spread_tiles``)."""
     from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
     from sgl_amd_mono.muse_spark.gfx1250.stages.pre_attn import spread_max_tiles
 
-    b = ffn.k3_bases(tokens, npes)
-    late = [(b["bnd0"], tokens), (b["unp0"], b["unp_jobs"])]
+    b = ffn.k3_bases(tokens, npes, yd)  # (yd: the K3 key's ``build_k3.yd_build``; K3_DRF only)
+    # (K3_DRF: the first 2 S fin CTAs hold the bnd tasks and as many re-arming die-0 copies)
+    late = [(b["bnd0"], tokens * (2 if b.get("drf", False) and b["bnd0"] else 1)), (b["unp0"], b["unp_jobs"])]
     # Where the fin CTAs are few (plain decode below 8 rows) the unpool CTAs fit below BLOCKS, and the rule below
     # would leave the GEMV to the few CTAs left (slower than with every CTA but the boundary's); the unpool ends
     # well before the boundary's x. SGLANG_AMD_MONO_K1_LATE_UNP=1 keeps the unpool CTAs out.
@@ -548,6 +577,85 @@ def k1_late(tokens: int, npes: int) -> list:
 
 
 SPREAD_TILES_MAX = 14  # row tiles a CTA's GEMV holds in flight at most (two VGPR quads a tile and k-step)
+
+# SGLANG_AMD_MONO_MUSE_TB (merged layer ``build_layer``; opt-in, default 0; a bit mask: 1 K2, 2 K3, 4 the next K1):
+# the stage's tid / lane / wave from an opaque copy of the thread id taken at the stage's start (the loop's
+# ``_rebind_tb``), so the compiler cannot merge a stage's thread-derived values (tid & 3, lane, ...) with the ones
+# the attention computes at the entry and keep them live, spilled, through the earlier stages. The same values in
+# the same order: bitwise.
+MUSE_TB = int(os.environ.get("SGLANG_AMD_MONO_MUSE_TB", "0"))
+assert 0 <= MUSE_TB <= 7, MUSE_TB
+
+
+def rebind_tid(c) -> None:
+    """``c``'s tid / lane / wave from an opaque copy of the thread id (``MUSE_TB``), masked to the block so the
+    divisions stay shifts."""
+    t = pin_add(fx.thread_idx.x, 0) & fx.Int32(THREADS - 1)
+    c["tid"] = t
+    c["lane"] = t & fx.Int32(WAVE - 1)
+    c["wave"] = t >> fx.Int32(WAVE.bit_length() - 1)
+
+
+# ---------------------------------------------------------------- the role table (campaign contract 7)
+# One source, per hand-off window of a merged layer, of which CTAs GATE the window and which are BULK. A gating CTA has
+# no async copies or bulk loads of its own in flight when it polls the window's gate (contracts.md 8.3 / 8.4: its poll
+# would return only after them, ~72 GB/s/CU); a bulk CTA may stream weights for a later window meanwhile. gating and
+# bulk partition range(BLOCKS) in every window. A window not listed below has every CTA gating (no bulk until its owner
+# measures one). Lanes take their roles from here, not from bid constants of their own.
+ROLE_WINDOWS = ("k1_x", "k1_gemv", "attn", "k2_o", "k2_front", "k3_stream", "k3_tail")
+
+
+def _bids(spans) -> frozenset:
+    return frozenset(b for a0, n in spans for b in range(a0, min(a0 + n, BLOCKS)))
+
+
+def role_table(kind: str, S: int, npes: int = TP) -> dict:
+    """{window: {"gating": frozenset of bids, "bulk": frozenset of bids}} of a merged layer at ``S`` rows (``kind``:
+    "sliding" / "full" / ""). Host-side and static.
+    - k1_x (the bnd's x -> the next K1): gating = the bnd CTAs (and the active unpool CTAs where ``k1_late`` keeps them
+      out): they poll the unpool AG and run the norms; bulk = every other CTA: its K1 tiles stream into its LDS before
+      x (pre_attn.K1_RES) and it polls x with nothing of its own in flight.
+    - k1_gemv (the GEMV partials -> the head / gate tasks): gating = the head and gate CTAs (they poll the partials);
+      bulk = the rest (free for the next attention's prefetch).
+    - attn (sliding, <= 8 rows): gating = bids 0 .. 39 and 224 .. 255 (the attention CTAs in the s14 sliding trace,
+      kernels 08:2xZ); bulk = 40 .. 223. Under S1 (ATTN_LV bit 20) 0 .. 79 and 224 .. 255."""
+    from sgl_amd_mono.muse_spark.gfx1250.layout import GATE_TASKS, HEAD_TASKS, HT0
+
+    every = frozenset(range(BLOCKS))
+    gate = {
+        "k1_x": _bids(k1_late(S, npes)),
+        "k1_gemv": _bids([(HT0, HEAD_TASKS + GATE_TASKS)]),
+    }
+    if kind == "sliding" and S <= 8:
+        # (S1, attention lv bit 20: one row tile a task, twice the tasks -> 80 attention CTAs, bids 0 .. 79. In a
+        # merged layer they run at the next launch's entry, K1_RES's slots at this launch's end: no shared window)
+        na = 80 if ATTN_LV & (1 << 20) else 40
+        gate["attn"] = frozenset(range(na)) | frozenset(range(224, BLOCKS))
+    out = {}
+    for w in ROLE_WINDOWS:
+        g = gate.get(w, every)
+        out[w] = {"gating": g, "bulk": every - g}
+    return out
+
+
+def is_gating(c, window: str, kind: str = ""):
+    """The traced test ``bid in role_table(kind, S)[window]["gating"]`` (contiguous spans compare as ranges)."""
+    g = sorted(role_table(kind, c["S"])[window]["gating"])
+    bid = c["bid"]
+    if not g:
+        return bid < 0
+    spans, a0, prev = [], g[0], g[0]
+    for b in g[1:]:
+        if b != prev + 1:
+            spans.append((a0, prev + 1))
+            a0 = b
+        prev = b
+    spans.append((a0, prev + 1))
+    t = None
+    for lo, hi in spans:
+        u = (bid >= lo) & (bid < hi)
+        t = u if t is None else (t | u)
+    return t
 
 
 class LayerBuild(msgspec.Struct, frozen=True):
@@ -596,13 +704,20 @@ class LayerBuild(msgspec.Struct, frozen=True):
     msplit: int = 1
     og_skew: bool = False  # the og rows' LDS token pitch skewed by 16 B (K2Build.og_skew)
     bfree: bool = False  # (pshard) the boundary CTAs without a router / pooler job (K2Build.bfree)
+    part_k2: bool = False  # (S3; KAttnBuild and K2Build.part_k2) K2 merges the attention's TGP partials itself
     # the DFlash aux capture in the FFN boundary (``ffn.store_aux``): the aux row stride in bf16 elements (the
     # captures x HIDDEN), the layer's slot address in ``arg_pad`` (0: the layer captures nothing). 0: not built
     aux_ld: int = 0
+    fold: bool = False  # the pooler / router folded into the o all-reduce (K2Build.fold; the fold weights in arg_pad)
     tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
     k3_wave: int = K3_WAVE  # SGLANG_AMD_MONO_K3_WAVE (K3's item form: 2 served): read at import, so in the key
     peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
     dev_gap: int = DEV_GAP  # device.DEV_GAP (the device-scope polls' s_sleep): read at import, so in the key
+    rot: str = ROT  # device.ROT (the CTA role rotation, SGLANG_AMD_MONO_MUSE_ROT): read at import, so in the key
+    ipf: str = IPF  # device.IPF (the waits' I$ prefetch windows, SGLANG_AMD_MONO_MUSE_IPF_KB): read at import, so in the key
+    novopd: bool = NOVOPD  # device.NOVOPD (no VOPD pairing): read at import, so in the key
+    mgap: bool = MGAP  # device.MGAP (the sliding merge poll's s_sleep at DEV_GAP): read at import, so in the key
+    crec: bool = CREC  # device.CREC (observe-only c record, word ROT_SEEN): read at import, so in the key
 
 
 # The code prefetch's table, past K1's scratch: entry (tokens, layer) = the code (address, bytes) of the kernel the
@@ -648,6 +763,46 @@ def prefetch_code(entry, lds_ptr, bid):
             lds_dma_4(addr, lds_ptr, voff)
 
 
+@flyc.jit
+def prefetch_code_at(entry, lds_byte, bid, lim: int):
+    """``prefetch_code`` with its dead words at LDS byte address ``lds_byte`` (Int32, 4 B a lane), on the CTAs
+    below ``lim`` only (``pre_attn.pf_alias``: K1_RES's slot tail)."""
+    from flydsl._mlir import ir
+    from flydsl._mlir.dialects import llvm
+    from flydsl.expr.typing import as_ir_value
+
+    from sgl_amd_mono.muse_spark.gfx1250.device import async_copy4
+
+    tid = fx.thread_idx.x
+    if (tid < WAVE) & (bid < lim):
+        v4 = llvm.inline_asm(
+            ir.VectorType.get([4], ir.IntegerType.get_signless(32)),
+            [as_ir_value(fx.Int64(entry))],
+            "s_load_b128 $0, $1, 0x0\n\ts_wait_kmcnt 0x0",
+            "=s,s",
+            has_side_effects=True,
+        )
+        w = fx.Vector(v4, (4,), fx.Int32)
+        addr = (fx.Int64(w[1]) << 32) | fx.Int64(fx.Uint32(w[0]))
+        voff = (bid * WAVE + tid) * 128
+        if voff < w[2]:
+            async_copy4(addr + fx.Int64(voff), lds_byte + tid * 4)
+
+
+PF_ALIAS_SITE = 4000  # the error word's site of the fail-stop below (not a wait site: none is consumed)
+
+
+def pf_alias_stop():
+    """A CTA that prefetches holds a tile in slot RES_RING - 1 (``pre_attn.pf_alias``'s build-time spread disagrees
+    with the launch's): the prefetch's words would land in a tile it reads. Fail-stop (the guard's error word and
+    the peers' flags, or the null-page store without a guard)."""
+    g = guard.current()
+    if g is None:
+        guard.stop_launch()
+    else:
+        g.fail(PF_ALIAS_SITE)
+
+
 def build_layer(key: LayerBuild):
     """``@flyc.jit`` launcher of a whole MXFP4 layer: the attention, K2, K3 and,
     with ``key.next_k1``, the next layer's K1, in one launch for ``key.tokens``
@@ -664,7 +819,7 @@ def build_layer(key: LayerBuild):
     outputs are written after every read of this layer's.
     """
     from sgl_amd_mono.muse_spark.gfx1250.build_k2 import K2Build, k2_context
-    from sgl_amd_mono.muse_spark.gfx1250.build_k3 import K3Build, k3_context
+    from sgl_amd_mono.muse_spark.gfx1250.build_k3 import K3Build, k3_context, yd_build
     from sgl_amd_mono.muse_spark.gfx1250.stages import ffn, post_attn
     from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import (
         k2_scratch_layout,
@@ -681,9 +836,11 @@ def build_layer(key: LayerBuild):
     assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
     assert key.k3_wave == K3_WAVE and key.peer_gap == PEER_GAP and key.dev_gap == DEV_GAP, (
         key, K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip
+    assert (key.rot, key.ipf, key.novopd, key.mgap, key.crec) == (ROT, IPF, NOVOPD, MGAP, CREC), key  # (read by the stages)
+    ipf_main, ipf_k1 = ipf_windows(key.ipf)
     name = kernel_symbol(
         "muse_spark_layer",
-        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}))  # fmt: skip
+        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}), **({"rot": key.rot} if key.rot else {}), **({"ipf": key.ipf.replace(",", "_")} if key.ipf else {}), **({"nvd": 1} if key.novopd else {}), **({"mg": 1} if key.mgap else {}), **({"cr": 1} if key.crec else {}), **({"fd": 1} if key.fold else {}), **({"pk": 1} if key.part_k2 else {}))  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
     defer = key.defer_k1 and next_k1
@@ -711,6 +868,7 @@ def build_layer(key: LayerBuild):
         og_tag=getattr(key, "og_tag", False),
         msplit=getattr(key, "msplit", 1),
         orep=getattr(key, "orep", 1),
+        part_k2=getattr(key, "part_k2", False),
     )
     # K2's half of the o hand-off polls what only the attention's half writes: both halves or neither
     assert (getattr(ka_key, "og_tag", False), getattr(ka_key, "msplit", 1)) == (key.og_tag, key.msplit), (
@@ -739,7 +897,10 @@ def build_layer(key: LayerBuild):
         msplit=key.msplit,
         og_skew=key.og_skew,
         bfree=key.bfree,
+        fold=key.fold,
+        part_k2=key.part_k2,
     )
+    assert not key.part_k2 or key.kind == "sliding", "part_k2: sliding merged launches (TGP partials) only"
     ugd = key.ug_dyn and xq and S >= 16  # (it pays from 16 rows on: more items a CTA)
     k3_key = K3Build(
         S,
@@ -764,7 +925,7 @@ def build_layer(key: LayerBuild):
         min(ka_key.nt, (attn_rows(QL) + 15) // 16), key.kv5d, own_comb=bool(ka_key.lv & (1 << 28))
     )
     K2Lds, K3Lds, K1Lds = (
-        post_attn.k2_lds(S),
+        post_attn.k2_lds(S, key.fold),
         ffn.k3_lds(S, bf16_exp=key.bf16_exp, buddy=key.buddy),
         pre_attn.k1_lds(S),
     )
@@ -819,10 +980,13 @@ def build_layer(key: LayerBuild):
             lds_alloc = fx.SharedAllocator()
             lds = lds_alloc.allocate(Lds)
             pf = key.pf and next_k1
-            if const_expr(pf):
+            # K1_RES: the prefetch's words in K1's slot tail, not an LDS symbol of their own (``pre_attn.pf_alias``)
+            pf_alias = pf and not defer and pre_attn.k1_res_on(S, k1_late(S, W, yd_build(k3_key)))
+            if const_expr(pf and not pf_alias):
                 pfl = lds_alloc.allocate(PfLds)
             tag = step_tag(epoch, layer)
-            bid = fx.block_idx.x
+            bid = role_enter(epoch, key.rot, key.crec)  # (ROT: the stage roles rotated; else the block id. CREC: c recorded)
+            csync.IPF_KB[0] = ipf_main  # (IPF: the waits' I$ prefetch window while this body traces)
             if const_expr(ugd):
                 # K3's ug queue starts at 0: CTA 0 zeroes it before its xn task (token 0),
                 # whose flag (after a release) every K3 CTA polls before its first ticket
@@ -863,6 +1027,12 @@ def build_layer(key: LayerBuild):
                 "w_pool": a2.w_pool, "xn_w": a2.xn_w, "ids": a2.ids, "local_start": a2.local_start,
                 "scores": a2.scores, "xin": a2.xin, "npw": a2.npw, "alpha2": a2.alpha2,
             }  # fmt: skip
+            if const_expr(key.fold):
+                k2_args["fold_w"] = ka("arg_pad").arg_pad  # (K2Build.fold: the layer's fold weights)
+            if const_expr(key.part_k2):
+                # (S3) attention.sl_nparts reads the request keys and the window; merge_rows the partials
+                apk = ka("seq_lens", "lens64", "extra", "window", "scratch_a")
+                k2_args.update(seq_lens=apk.seq_lens, lens64=apk.lens64, extra=apk.extra, window=apk.window)
             c2 = k2_context(
                 k2_key,
                 lds.k2.peek(),
@@ -875,7 +1045,12 @@ def build_layer(key: LayerBuild):
                 k2_layout,
                 layer=a2.layer,
             )
+            if const_expr(key.part_k2):
+                c2["part"] = sreg(apk.scratch_a, ka_layout["attn_part"][0], "attn_part")
+                c2["QL"] = QL
             ffn.lds_barrier()  # this CTA is done with the attention's LDS
+            if const_expr(MUSE_TB & 1):
+                rebind_tid(c2)
             post_attn.run_k2(
                 c2,
                 route_flag=c2["rflag"],
@@ -919,6 +1094,8 @@ def build_layer(key: LayerBuild):
             resflag3 = sreg(a3.scratch2, k2_layout["k2_resflag"][0], "k2_resflag")
             idx3 = sreg(a3.scratch2, k2_layout["k2_idx"][0], "k2_idx")
             ffn.lds_barrier()
+            if const_expr(MUSE_TB & 2):
+                rebind_tid(c3)
             if const_expr(next_k1):
                 tag1 = tag + 1
                 xflag3 = sreg(a3.scratch1, k1_layout["k1_xflag"][0], "k1_xflag")
@@ -959,7 +1136,8 @@ def build_layer(key: LayerBuild):
                     merged=True,
                     layer=a1.layer + 1,
                 )
-                c1["late"] = k1_late(S, W)
+                c1["late"] = k1_late(S, W, yd_build(k3_key))
+                c1["npes"] = W  # (pre_attn.k1_plan: K3's CTA map)
                 if const_expr(bool(ka_key.lv & (1 << 24)) and not (ka_key.lv & (1 << 25))):
                     # (attention lv bit 24, QH) the next attention builds its q rows (bit 25: K1 keeps its heads, the
                     # QH q check: the attention's q rows from the partials, everything else as without QH)
@@ -972,7 +1150,25 @@ def build_layer(key: LayerBuild):
                         d_nscal=sreg(a1.scratch3, k3_layout["k3_nscal"][0], "k3_nscal"),
                     )
                 ffn.lds_barrier()
-                if const_expr(pf):
+                csync.IPF_KB[0] = ipf_k1  # (the launch's tail: K1's waits)
+                if const_expr(pf_alias):
+                    from sgl_amd_mono.muse_spark.gfx1250.device import lds_addr
+
+                    c1["pf_alias"] = True
+                    pf_off, pf_lim = pre_attn.pf_alias(S, c1["late"])
+                    _, pf_cnt = pre_attn.spread_tiles(c1, bid)
+                    # the launch's spread against the build's: a prefetching CTA holds no tile in the words' slot
+                    if (bid < pf_lim) & (pf_cnt >= pre_attn.RES_RING):
+                        pf_alias_stop()
+                    prefetch_code_at(
+                        a1.scratch1
+                        + fx.Int64(pf_entry(S, 0))
+                        + fx.Int64(a1.layer) * 16,
+                        lds_addr(lds.k1.peek().red.ptr) + pf_off,
+                        bid,
+                        pf_lim,
+                    )
+                elif const_expr(pf):
                     prefetch_code(
                         a1.scratch1
                         + fx.Int64(pf_entry(S, 0))
@@ -990,6 +1186,8 @@ def build_layer(key: LayerBuild):
                     ids_mb=idx3,
                     sc_mb=c3.get("own_scx"),
                 )
+            role_exit()
+            csync.IPF_KB[0] = 0
 
     ka = KernArgs(
         [
@@ -1034,10 +1232,11 @@ def build_layer(key: LayerBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
     preload = int(os.environ.get("SGLANG_AMD_MONO_KERNARG_PRELOAD", "8"))
-    if preload > 0:
-        launch = flyc.compile[
-            {"llvm_options": {"amdgpu-kernarg-preload-count": preload}}
-        ](launch)
+    opts = {"amdgpu-kernarg-preload-count": preload} if preload > 0 else {}
+    if key.novopd:  # (no VOPD pairing: v_dual_* off)
+        opts["amdgpu-enable-vopd"] = False
+    if opts:
+        launch = flyc.compile[{"llvm_options": opts}](launch)
     return launch
 
 
@@ -1070,13 +1269,15 @@ DESC_FIELDS = (
     ("cos_sin1", 8),
     ("k_cache1", 8),
     ("v_cache1", 8),
-    # 6 Int32 scalars (bytes 200..223; padded to 256 B)
+    # 6 Int32 scalars (bytes 200..223)
     ("window", 4),
     ("is_swa", 4),
     ("scale_bits", 4),
     ("last_in", 4),
     ("use_rope1", 4),
     ("use_swa1", 4),
+    # (K2Build.fold) the layer's fold weights (``post_attn.fold_weights``), 0 otherwise (bytes 224..231)
+    ("fold_w", 8),
 )
 K1_DONE_COUNT = HEAD_TASKS + GATE_TASKS  # 20 head + 16 gate = 36 flags
 
@@ -1147,10 +1348,18 @@ class LayerLoopBuild(msgspec.Struct, frozen=True):
     msplit: int = 1
     og_skew: bool = False  # the og rows' LDS token pitch skewed by 16 B (K2Build.og_skew)
     bfree: bool = False  # (pshard) the boundary CTAs without a router / pooler job (K2Build.bfree)
+    # K3 in ``ffn.K3_PFX``'s order (the plan and the ug prologue ahead of the expert input's wait); False: the plain
+    # order whatever K3_PFX is (bitwise the same; the runner's ``LOOP_LEAN`` builds, whose registers it would spill)
+    pfx: bool = True
     # "sliding" (q_len 8, at most 7 requests: the shapes of the runner's split builds): every layer of the launch is
     # a sliding one and runs the split sliding build's attention (KAttnBuild.kind "sliding": the runner's
     # sliding-only segments, SGLANG_AMD_MONO_MUSE_LOOP_SPLIT); "": the general build's attention for any layer
     kind: str = ""
+    fold: bool = False  # the pooler / router folded into the o all-reduce (K2Build.fold; the fold weights in arg_pad)
+    # both kinds' attention in the loop (q_len 8, at most 7 requests: the shapes of the runner's split builds): a
+    # layer's descriptor is_swa picks the sliding build's attention (KAttnBuild.kind "sliding") or the full one's
+    # ("full") at run time, each the bits of the general build; else the general build's for every layer
+    dual: bool = False
     tp: int = TP  # the TP size the shapes are built for (config.TP): keys the FlyDSL cache, which hashes sources only
     k3_wave: int = K3_WAVE  # SGLANG_AMD_MONO_K3_WAVE (K3's item form: 2 served): read at import, so in the key
     peer_gap: int = PEER_GAP  # device.PEER_GAP (the peer polls' s_sleep): read at import, so in the key
@@ -1169,7 +1378,7 @@ def build_layer_loop(key: LayerLoopBuild):
     from sgl_amd_mono.common.ops import uniform
     from sgl_amd_mono.common.plan import WAVES
     from sgl_amd_mono.muse_spark.gfx1250.build_k2 import K2Build, k2_context
-    from sgl_amd_mono.muse_spark.gfx1250.build_k3 import K3Build, k3_context
+    from sgl_amd_mono.muse_spark.gfx1250.build_k3 import K3Build, k3_context, yd_build
     from sgl_amd_mono.muse_spark.gfx1250.stages import ffn, post_attn
     from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import (
         k2_scratch_layout,
@@ -1214,11 +1423,15 @@ def build_layer_loop(key: LayerLoopBuild):
         **({"ms": key.msplit} if key.msplit != 1 else {}),
         **({"sk": 1} if key.og_skew else {}),
         **({"bfr": 1} if key.bfree else {}),
+        **({"npf": 1} if not key.pfx else {}),
         **({"k": key.kind} if key.kind else {}),
+        **({"fd": 1} if key.fold else {}),
+        **({"dk": 1} if key.dual else {}),
     )
     keyed = key_tuple(key, SOURCES)
     assert key.kind in ("", "sliding") and (not key.kind or (QL == 8 and S // QL <= 7)), (
         "kind: the split sliding build's shapes only", key)  # fmt: skip
+    assert not key.dual or (QL == 8 and S // QL <= 7), ("dual: the split builds' shapes only", key)
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
     defer = key.defer_k1
     k1_key = K1Build(
@@ -1273,6 +1486,7 @@ def build_layer_loop(key: LayerLoopBuild):
         msplit=key.msplit,
         og_skew=key.og_skew,
         bfree=key.bfree,
+        fold=key.fold,
     )
     ugd = key.ug_dyn and xq and S >= 16
     k3_key = K3Build(
@@ -1298,7 +1512,7 @@ def build_layer_loop(key: LayerLoopBuild):
         min(ka_key.nt, (attn_rows(QL) + 15) // 16), key.kv5d, own_comb=bool(ka_key.lv & (1 << 28))
     )
     K2Lds, K3Lds, K1Lds = (
-        post_attn.k2_lds(S),
+        post_attn.k2_lds(S, key.fold),
         ffn.k3_lds(S, bf16_exp=False, buddy=key.buddy),
         pre_attn.k1_lds(S),
     )
@@ -1506,7 +1720,15 @@ def build_layer_loop(key: LayerLoopBuild):
                 )
                 ca["og"] = sreg(aa.scratch2, k2_layout["k2_og"][0], "k2_og")
                 _rebind_tb(ca, li_u, uwave=uwave_stage)
-                attention.run_kattn(ca, o_flag=oflag_a)
+                if const_expr(key.dual):
+                    # the layer's kind from its descriptor (wave-uniform): the split builds' attention, as the
+                    # runner's ``_kind`` picks them (is_swa: "sliding", else "full")
+                    if use_swa_pt:
+                        attention.run_kattn({**ca, "KIND": "sliding"}, o_flag=oflag_a)
+                    else:
+                        attention.run_kattn({**ca, "KIND": "full"}, o_flag=oflag_a)
+                else:
+                    attention.run_kattn(ca, o_flag=oflag_a)
             # ---- Stage 2: K2 (reloaded before barrier so scalar loads hide under it)
             a2 = ka_at(
                 li_u, "desc_table", "o", "g", "res", "ids", "local_start", "scores", "xin",
@@ -1522,6 +1744,8 @@ def build_layer_loop(key: LayerLoopBuild):
                 "w_pool": d2.w_pool, "xn_w": d2.xn_w, "ids": a2.ids, "local_start": a2.local_start,
                 "scores": a2.scores, "xin": a2.xin, "npw": d2.npw, "alpha2": d2.alpha2,
             }  # fmt: skip
+            if const_expr(key.fold):
+                k2_args["fold_w"] = da(a2.desc_table, li_u, "fold_w").fold_w  # (K2Build.fold)
             with stage_guard(a2):
                 c2 = k2_context(
                     k2_key,
@@ -1536,6 +1760,7 @@ def build_layer_loop(key: LayerLoopBuild):
                     layer=li_u,
                 )
                 _rebind_tb(c2, li_u, uwave=uwave_stage)
+                c2["res_cm"] = CM_DEV  # (fold) the stream: the previous layer's K3 wrote it in this launch
                 ffn.lds_barrier()
                 post_attn.run_k2(
                     c2,
@@ -1576,6 +1801,8 @@ def build_layer_loop(key: LayerLoopBuild):
                     layer=li_u,
                 )
                 _rebind_tb(c3, li_u, uwave=uwave_k3)
+                if not key.pfx:
+                    c3["no_pfx"] = True  # (``ffn.run_k3``: the plain order)
                 rflag3 = sreg(a3.scratch2, k2_layout["k2_rflag"][0], "k2_rflag")
                 xinflag3 = sreg(a3.scratch2, k2_layout["k2_xinflag"][0], "k2_xinflag")
                 resflag3 = sreg(a3.scratch2, k2_layout["k2_resflag"][0], "k2_resflag")
@@ -1626,7 +1853,8 @@ def build_layer_loop(key: LayerLoopBuild):
                     layer=li_u + 1,
                 )
                 bid1 = _rebind_tb(c1, li_u, uwave=uwave_stage)
-                c1["late"] = k1_late(S, W)
+                c1["late"] = k1_late(S, W, yd_build(k3_key))
+                c1["npes"] = W  # (pre_attn.k1_plan: K3's CTA map)
                 if const_expr(defer):
                     c1.update(
                         d_poll=Mailbox(tag1 - 1, peer_gap=PEER_GAP, dev_gap=DEV_GAP).poll,

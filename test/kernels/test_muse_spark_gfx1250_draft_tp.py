@@ -35,8 +35,9 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-NP = 4
-TP = 4
+# the TP group, one process a GPU: 4 here; a launcher's group over nodes sets MUSE_DRAFT_NP (8: two nodes)
+NP = int(os.environ.get("MUSE_DRAFT_NP", "4"))
+TP = NP
 H = 8192
 INTER = 28672
 DEADLINE_S = 10.0
@@ -68,7 +69,7 @@ class _Group:
         from sgl_amd_mono.muse_spark.gfx1250.layout import scratch_bytes
 
         self.T1, self.D, self.DH, self.DA, self.DL, self.DFC = T1, D, DH, DA, DL, DFC
-        dev = self.dev = torch.device("cuda", rank)
+        dev = self.dev = torch.device("cuda", torch.cuda.current_device())  # the rank's GPU (its worker set it)
         self.rank, self.S = rank, rows
         g = torch.Generator(device=dev)
         g.manual_seed(seed)
@@ -247,11 +248,28 @@ class _Group:
             int(v) for v in self.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1]
         ] + [int(v) for v in self.fc_epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1]]
 
-    def pre_coef(self):
-        """D-pre's coefficients of the last layer (a group that shards them: in D-post's
-        peer buffer's ``dpc``; else the plain ``coef`` tensor)."""
+    def _s1_coef(self, scratch, s_off, peer, p_off):
+        """(``S1SHARD`` shard) a projection's coefficients [S, COEF_ROWS]: side 0 from the launch's scratch
+        region at byte ``s_off``, side 1 (every rank's pushed shares) from its peer buffer's region at ``p_off``."""
         from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
 
+        D, n = self.D, MAX_TOKENS * self.D.COEF_ROWS
+
+        def words(buf, off):
+            pairs = buf[off : off + 8 * n].view(torch.int32).reshape(-1, 2)
+            return pairs[:, 0].contiguous().view(torch.float32).reshape(MAX_TOKENS, D.COEF_ROWS)[: self.S]
+
+        s0, s1 = words(scratch, s_off), words(peer, p_off)
+        return torch.cat([s0[:, : D.S1_ROW0], s1[:, D.S1_ROW0 :]], 1)
+
+    def pre_coef(self):
+        """D-pre's coefficients of the last layer (a group that shards them: in D-post's
+        peer buffer's ``dpc``; ``S1SHARD``: side 0 in D-pre's scratch, side 1 in ``dpc``;
+        else the plain ``coef`` tensor)."""
+        from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
+
+        if getattr(self.D, "s1_mode", lambda n: 0)(NP) == 1:
+            return self._s1_coef(self.s_pre, self.DH.dp_scratch_layout(TP)["dp_coef"][0], self.p_post.bytes, self.DH.do_sym_layout(NP)["dpc"][0])  # fmt: skip
         if NP < getattr(self.D, "COEF_SHARD_NPES", 2):
             return self.coef
         off, nbytes = self.DH.do_sym_layout(NP)["dpc"]
@@ -320,10 +338,13 @@ class _Group:
 
     def mlp_coef(self):
         """D-MLP's coefficients of the last layer (a group that shards them: in its peer
-        buffer's ``dmc``; else its scratch's ``dm_coef``)."""
+        buffer's ``dmc``; ``S1SHARD``: side 0 in its scratch, side 1 in ``dmc``; else its
+        scratch's ``dm_coef``)."""
         from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
 
         D = self.D
+        if getattr(D, "s1_mode", lambda n: 0)(NP) == 1:
+            return self._s1_coef(self.s_mlp, D.dm_scratch_layout(TP)["dm_coef"][0], self.p_mlp.bytes, D.dm_sym_layout(NP)["dmc"][0])  # fmt: skip
         if NP < getattr(D, "COEF_SHARD_NPES", 2):
             off, nbytes = D.dm_scratch_layout(TP)["dm_coef"]
             buf = self.s_mlp

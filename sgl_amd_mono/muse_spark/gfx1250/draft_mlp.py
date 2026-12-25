@@ -29,6 +29,8 @@ the stage's LDS rows. Every fp32 partial is summed in a fixed order (wave order,
 K-part order, rank order) and rounded where the gfx950 kernels round.
 """
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
@@ -135,6 +137,11 @@ PRE = True
 # D-MLP's ring depth where its LDS has room (the K-part down stages a part's activations only): the gate / up
 # and down GEMVs keep MLP_RING units a wave in flight (``mlp_ring``)
 MLP_RING = 4
+# SGLANG_AMD_MONO_MUSE_MLPC=1 (lane DR2 C ring "k8m", default 0 = off): D-MLP's weight stream runs on across its
+# GEMVs: the gate / up head goes out with the coefficients' at the stage start (into the ring slots the coefficient
+# GEMV leaves free) and into its slots as it frees them, the down head into the gate / up GEMV's last slots as it
+# frees them (``gemv``'s ``chain``). Bitwise vs knob off: the same copies and the same arithmetic, earlier.
+MLPC = os.environ.get("SGLANG_AMD_MONO_MUSE_MLPC", "0") == "1"
 # from this many rows the down GEMV's head goes out after the act stage, not before it: the act's polls
 # (gate / up partials of every row) would queue behind the CTA's head copies; below it the head hides the waits
 DOWN_HEAD_LATE_ROWS = 8
@@ -154,6 +161,26 @@ RS_NPES = 16
 # and pushes it to every rank: a cross-rank hand-off before conv0); a smaller group computes
 # every row on every rank (the weights are replicated)
 COEF_SHARD_NPES = 8
+# SGLANG_AMD_MONO_MUSE_FDR_C1 (lane FDR "C1", default 0 = off): the kernel projections whole on every rank at TP 8
+# (no shard, no push / poll before conv0; the TP 4 form). 1 (C1w): the whole GEMV's own K split (``gemv_wk`` of 8
+# tiles a CTA: 2 waves a K part), a reduction-order change vs the TP 8 shard. 2 (C1p): whole rows, the K split pinned
+# to the TP 8 shard's (``coef_wk``: 4 waves a K part), so each row's sum is the shard's, bitwise.
+FDR_C1 = int(os.environ.get("SGLANG_AMD_MONO_MUSE_FDR_C1", "0"))
+assert FDR_C1 in (0, 1, 2), FDR_C1
+if FDR_C1:
+    COEF_SHARD_NPES = 16
+# SGLANG_AMD_MONO_MUSE_S1SHARD (lane DR2 "s1", default 0 = off): side 1 of the kernel projections (D-pre's and
+# D-MLP's: conv1's deltas, read only at the end of the half) sharded in a group of fewer than COEF_SHARD_NPES ranks.
+# 1 (2 <= npes < COEF_SHARD_NPES; elsewhere off): a rank computes side 0 whole (conv0's, on the path) and side 1's
+# rows S1_ROW0 + rank S1_ROWS / npes .. only, pushes those to every rank's ``own`` coefficient region (D-MLP ``dmc``,
+# D-pre ``dpc``: the TP 8 shard's regions), and conv1 polls side 1 there (``coef_shard_s1``; bitwise, see there).
+# 2 = EMU: PERF-ONLY SIZING ARM, WRONG OUTPUTS, never in a digest or check gate; npes 1 only: rank 0's rows of a
+# 4-rank shard (side 0 + 256), no push, and conv1 reads side 1 with plain loads (the rows no rank computed: stale).
+S1SHARD = int(os.environ.get("SGLANG_AMD_MONO_MUSE_S1SHARD", "0"))
+assert S1SHARD in (0, 1, 2), S1SHARD
+S1_ROW0 = 1 * TAPS * GROUPS  # 1024: side 1's first coefficient row
+S1_ROWS = COEF_ROWS - S1_ROW0
+S1_EMU_NPES = 4  # the group EMU sizes rank 0's share for
 # up to this many rows the TP sum's push goes out from the CTA's idle waves, a wave to one rank (16 B, four columns
 # a store), where the polling threads leave W waves idle (K3's ``fin_push_idle``): a wave's loads wait for the
 # acknowledgements of the cross-GPU stores it issued before them, so a thread that pushed to every rank in turn saw
@@ -204,6 +231,14 @@ def col_block(bid):
     """CTA ``bid``'s column block of the hidden (the down / o GEMV rows, the TP sum and
     conv1): whole convolution groups, (first group, groups)."""
     return span(bid, GROUPS, BLOCKS)
+
+
+def _wk(max_tiles: int, klen: int, wk=None) -> int:
+    """``gemv_wk``, or a pinned ``wk`` (``coef_wk``): K ranges of whole KC units, WAVES / wk tile strides."""
+    if wk is None:
+        return gemv_wk(max_tiles, klen)
+    assert klen % (wk * KC) == 0 and WAVES % wk == 0, (klen, wk)
+    return wk
 
 
 def gemv_wk(max_tiles: int, klen: int) -> int:
@@ -276,9 +311,73 @@ def coef_shard(c: dict, npes: int, rank, own=None, peers=None) -> dict:
     c.update(c_rows=rows, c_tiles=rows // ROWS)
     if peers is None:
         c.update(coef_row0=0, coef_puts=[c["coef"]])
+        if FDR_C1 == 2 and c["tp"] == 8:
+            # (C1p) the TP 8 shard's K split: its CTAs' row tiles, 8 ranks' share
+            c["coef_wk"] = gemv_wk(-(-(COEF_ROWS // 8) // ROWS // RGS), K_PART)
     else:
         c.update(coef_row0=rank * rows, coef=own, coef_puts=peers)
     return c
+
+
+def s1_mode(npes: int) -> int:
+    """The ``S1SHARD`` mode a launch of ``npes`` ranks builds: 0 off, 1 the side 1 shard, 2 EMU (npes 1 only)."""
+    if S1SHARD == 2:
+        assert npes == 1, "S1SHARD=2 (EMU) is the npes 1 perf-only sizing arm (WRONG OUTPUTS)"
+        return 2
+    return 1 if S1SHARD == 1 and 2 <= npes < COEF_SHARD_NPES else 0
+
+
+def coef_shard_s1(c: dict, npes: int, rank, own=None, peers=None) -> dict:
+    """(``S1SHARD``) ``c`` with its coefficient GEMV's share in a group of fewer than ``COEF_SHARD_NPES`` ranks:
+    side 0 whole (rows 0 .. S1_ROW0, conv0's: to ``c["coef"]`` as without the knob) and side 1's rows S1_ROW0 +
+    rank sh .. + sh (sh = S1_ROWS / npes), pushed to every rank's ``own`` region (``peers``; the reduce's masked
+    puts, ``stage_coef_reduce_s1``); conv1 polls side 1 in ``own`` (``c["coef1"]``). The GEMV and the reduce run
+    over S1_ROW0 + sh "virtual" rows: v < S1_ROW0 is row v, else row v + rank sh (``s1_row`` / ``coef_tmap``: whole
+    16-row tiles). EMU (no ``peers``, npes 1): rank 0's rows of an ``S1_EMU_NPES`` shard, contiguous (no map), no
+    push (``stage_coef_reduce`` as without the knob), ``s1_emu``: conv1 reads ``c["coef"]`` with plain loads.
+
+    Bitwise vs the knob off (b): a row's value depends only on its own arithmetic, and the row count does not
+    change it. The GEMV (``stage_coef``): CTA bid takes K part bid % K_PARTS and a contiguous range of the row
+    tiles, 8 a CTA in b (128 tiles / RGS 16) and 5 here at TP 4 (80 / 16); ``gemv_wk`` gives WK = 2 for both (16
+    waves / 2 >= 8 and >= 5; WK = 4 would need <= 4 tiles), asserted below. So in both, wave pair wt takes one
+    tile (one round, MAXW = 1) and its two waves the K part's halves (wave wk: K 256 wk .. + 256, units j = 0, 1 of
+    128, each four WMMA K steps in order into an accumulator from 0), the halves summed 0 + half 0 + half 1 through
+    ``red``. The same A tile (the shard is whole tiles: a row keeps its tile and its place in it), the same B
+    operand (h of the K part), the same steps in the same order: b's fp32 partial [kp][token][row]. Which CTA and
+    wave pair take a tile, and the waves past a CTA's tiles (they load its last tile again, unpublished, as in
+    every ``gemv``), do not enter a value. The reduce: the K_PARTS partials of a (row, token) summed in part order
+    0 .. 15 whichever CTA takes the row: b's value; side 0 is put to ``c["coef"]`` as b puts it, side 1 is pushed as
+    its 32-bit word next to the tag (``put``: the bits as they are) and polled back as that word, so conv0 and conv1
+    consume b's fp32 values."""
+    emu = peers is None
+    assert emu == (npes == 1), (npes, emu)
+    sh = S1_ROWS // (S1_EMU_NPES if emu else npes)
+    assert sh % ROWS == 0 and S1_ROWS % sh == 0, (npes, sh)
+    rows = S1_ROW0 + sh
+    wk = gemv_wk(-(-COEF_ROWS // ROWS // RGS), K_PART)
+    assert gemv_wk(-(-rows // ROWS // RGS), K_PART) == wk, "S1SHARD: the shard's GEMV must keep b's K split"
+    c.update(c_rows=rows, c_tiles=rows // ROWS, coef_row0=0, coef_puts=[c["coef"]])
+    if emu:
+        c["s1_emu"] = True
+    else:
+        toff = rank * (sh // ROWS)  # the shard's tile offset past side 0 (traced)
+        c.update(s1_toff=toff, s1_off=toff * ROWS, coef1=own, s1_peers=peers, put_live=c["put"].__self__.put_live)
+    return c
+
+
+def s1_row(r, off):
+    """(``S1SHARD``) virtual coefficient row ``r``'s row (``off``: the shard's row offset past side 0; None: ``r``)."""
+    if off is None:
+        return r
+    return r + (r >= S1_ROW0).select(off, fx.Int32(0))
+
+
+def coef_tmap(c):
+    """(``S1SHARD``) the coefficient GEMV's virtual -> real row tile map, or None (the tiles as they are)."""
+    toff = c.get("s1_toff")
+    if toff is None:
+        return None
+    return lambda t: t + (t >= S1_ROW0 // ROWS).select(toff, fx.Int32(0))
 
 
 def dm_sym_bytes(npes: int) -> int:
@@ -376,12 +475,13 @@ def lds_rows_b(c, base, pitch):
     return xb_of
 
 
-def _gemv_units(c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int):
+def _gemv_units(c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int, slot0: int = 0, tmap=None, wk=None):
     """A ``gemv``'s weight stream on this wave: (WK, WT, its units (round i, K step
-    j), ``issue(u)``: unit u's async copies into its ring slot, the ring depth)."""
+    j), ``issue(u)``: unit u's async copies into its ring slot (u + ``slot0``) % RING,
+    the ring depth). ``tmap`` (``S1SHARD``): a tile index -> the row tile it loads."""
     lane, wave = c["lane"], c["wave"]
     RING = c.get("ring_depth", RING_DEFAULT)
-    WK = gemv_wk(max_tiles, klen)
+    WK = _wk(max_tiles, klen, wk)
     WT = WAVES // WK
     KW = klen // WK
     NKC = KW // KC
@@ -394,11 +494,12 @@ def _gemv_units(c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: in
 
     def issue(u):
         i, j = units[u]
-        row0 = (
-            fx.min(tile_lo + wt + WT * i, last) * ROWS
-        )  # (a tile past the range: the last, unused)
+        tile = fx.min(tile_lo + wt + WT * i, last)  # (a tile past the range: the last, unused)
+        if tmap is not None:
+            tile = tmap(tile)
+        row0 = tile * ROWS
         kk = k0 + wk * KW + j * KC
-        buf = mine + (u % RING) * UNIT_BYTES
+        buf = mine + ((u + slot0) % RING) * UNIT_BYTES
         for q in range_constexpr(COPIES):
             row = q * (WAVE // UNIT_CHUNKS) + lane // UNIT_CHUNKS
             ch = lane % UNIT_CHUNKS
@@ -412,17 +513,26 @@ def _gemv_units(c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: in
     return WK, WT, units, issue, RING
 
 
-def gemv_head(c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int):
+def gemv_head(
+    c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int, n_units=None, slot0: int = 0, tmap=None,
+    wk=None,
+):
     """The first ring's units of the ``gemv`` of the same arguments, issued ahead (before
     a stage's waits: the async copies land meanwhile; the ring is the GEMV's from here,
     and the ``gemv`` call takes ``pre=True``). The copies are not counted by the
     compiler, so the barriers in between do not wait for them."""
     if not PRE:
         return
-    _, _, units, issue, RING = _gemv_units(c, w, width, k0, klen, tile_lo, n_tiles, max_tiles)  # fmt: skip
-    for u in range_constexpr(min(RING, len(units))):
+    _, _, units, issue, RING = _gemv_units(c, w, width, k0, klen, tile_lo, n_tiles, max_tiles, slot0, tmap, wk)  # fmt: skip
+    for u in range_constexpr(min(RING, len(units)) if n_units is None else n_units):
         issue(u)
     rocdl.sched_barrier(0)
+
+
+def gemv_units_of(max_tiles: int, klen: int) -> int:
+    """The units a wave streams in a ``gemv`` of ``max_tiles`` row tiles over K ``klen``."""
+    WK = gemv_wk(max_tiles, klen)
+    return -(-max_tiles // (WAVES // WK)) * (klen // WK // KC)
 
 
 @flyc.jit
@@ -458,7 +568,8 @@ def publish_lines(c, rows_at, tile, acc):
 
 @flyc.jit
 def gemv(
-    c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int, xb_of, publish, pre=False, rows_at=None
+    c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int, xb_of, publish, pre=False, rows_at=None,
+    slot0: int = 0, chain=None, tmap=None, wk=None,
 ):  # fmt: skip
     """Rows ``16 tile_lo`` .. ``16 (tile_lo + n_tiles)`` of the row-major bf16 matrix
     ``w`` [*, width] over K ``k0`` .. ``k0 + klen`` against every token (``xb_of``:
@@ -472,11 +583,17 @@ def gemv(
     outputs go out as tagged pairs with rows contiguous instead (``publish_lines``),
     whole lines a store; ``publish`` is then the WK > 1 path's only. ``c["wt_gemv"]``:
     per-wave trace stamps (``wstamp``: 0 unit 0 landed, 1 unit RING landed, 2 the last
-    unit landed, 3 done)."""
+    unit landed, 3 done). ``slot0``: unit u's ring slot is (u + slot0) % RING. ``chain`` (``MLPC``):
+    (n_pre, issue_next, n_next) of the next GEMV on this ring: its units 0 .. n_pre - 1 are in flight
+    (issued after this GEMV's head, into the slots it leaves free); each slot this GEMV frees with no unit
+    of its own left takes the next GEMV's following unit, up to n_next in all (the next GEMV's slot0 =
+    (NU + slot0) % RING, its ``pre`` head). A unit's wait counts the next GEMV's copies issued so far. ``tmap``
+    (``S1SHARD``): tile index -> the row tile its units load (``publish`` gets the tile index's rows)."""
     S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     red = c["red"]
     wstamps = c.get("wt_gemv", False)
-    WK, WT, units, issue, RING = _gemv_units(c, w, width, k0, klen, tile_lo, n_tiles, max_tiles)  # fmt: skip
+    assert tmap is None or rows_at is None, "tmap: the publish callback maps its rows"
+    WK, WT, units, issue, RING = _gemv_units(c, w, width, k0, klen, tile_lo, n_tiles, max_tiles, slot0, tmap, wk)  # fmt: skip
     KW = klen // WK
     NKC = KW // KC
     TT = token_tiles(S)
@@ -488,18 +605,19 @@ def gemv(
         for u in range_constexpr(min(RING, NU)):
             issue(u)
     rocdl.sched_barrier(0)
+    nxt = 0 if chain is None else chain[0]  # the next GEMV's units issued so far
     acc = []
     for u in range_constexpr(NU):
         i, j = units[u]
         issued = min(NU, u + RING)
-        wait_lds_dma((issued - u - 1) * COPIES)
+        wait_lds_dma((issued - u - 1 + nxt) * COPIES)
         if const_expr(wstamps and u == 0):
             wstamp(c, 0)
         if const_expr(wstamps and u == RING):
             wstamp(c, 1)
         if const_expr(wstamps and u == NU - 1):
             wstamp(c, 2)
-        buf = mine + (u % RING) * UNIT_BYTES
+        buf = mine + ((u + slot0) % RING) * UNIT_BYTES
         if const_expr(j == 0):
             acc = [fx.Vector.filled(ACC, 0.0, fx.Float32) for _ in range(TT)]
         for kc in range_constexpr(KC // K_STEP):
@@ -513,6 +631,11 @@ def gemv(
                 0
             )  # this unit's reads are done before its slot's next copy
             issue(u + RING)
+            rocdl.sched_barrier(0)
+        if const_expr(chain is not None and u + RING >= NU and nxt < chain[2]):
+            rocdl.s_wait_dscnt(0)  # (this unit's slot -> the next GEMV's unit nxt)
+            chain[1](nxt)
+            nxt = nxt + 1
             rocdl.sched_barrier(0)
         if const_expr(j == NKC - 1):
             t_i = wt + WT * i  # the wave's tile of round i
@@ -570,7 +693,7 @@ def gemv(
 
 
 def gemv_prefetch(
-    c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int, n_units=None
+    c, w, width: int, k0, klen: int, tile_lo, n_tiles, max_tiles: int, n_units=None, tmap=None, wk=None
 ):
     """GL2 prefetches of this wave's first ``n_units`` (None: all) units of the ``gemv``
     of the same arguments, a line a lane (no data back, no counter): issued before a
@@ -578,7 +701,7 @@ def gemv_prefetch(
     if not L2PF:
         return
     lane, wave = c["lane"], c["wave"]
-    WK = gemv_wk(max_tiles, klen)
+    WK = _wk(max_tiles, klen, wk)
     WT = WAVES // WK
     KW = klen // WK
     NKC = KW // KC
@@ -592,7 +715,10 @@ def gemv_prefetch(
     wg = fx.Int64(w)
     for u in range_constexpr(n):
         i, j = units[u]
-        row0 = fx.min(tile_lo + wt + WT * i, last) * ROWS
+        tile = fx.min(tile_lo + wt + WT * i, last)
+        if tmap is not None:
+            tile = tmap(tile)
+        row0 = tile * ROWS
         kk = k0 + wk * KW + j * KC
         l2_prefetch(wg + (fx.Int64(row0) * width + fx.Int64(kk)) * 2 + lane_b)
 
@@ -603,7 +729,7 @@ def coef_prefetch(c, bid, w_kp, cc=None):
     cc = c if cc is None else cc
     kp, lo, n, mt = kpart_tiles(c, cc["c_tiles"], bid)
     w = fx.Int64(w_kp) + fx.Int64(cc["coef_row0"] * H * 2)
-    gemv_prefetch(c, w, H, kp * K_PART, K_PART, lo, n, mt)
+    gemv_prefetch(c, w, H, kp * K_PART, K_PART, lo, n, mt, tmap=coef_tmap(cc), wk=cc.get("coef_wk"))
 
 
 def kpart_prefetch(c, bid, w, rows: int, n_units=RING):
@@ -617,7 +743,7 @@ def coef_head(c, bid, w_kp):
     """``gemv_head`` of this CTA's ``stage_coef`` (``w_kp`` the projection's weights)."""
     kp, lo, n, mt = kpart_tiles(c, c["c_tiles"], bid)
     w = fx.Int64(w_kp) + fx.Int64(c["coef_row0"] * H * 2)
-    gemv_head(c, w, H, kp * K_PART, K_PART, lo, n, mt)
+    gemv_head(c, w, H, kp * K_PART, K_PART, lo, n, mt, tmap=coef_tmap(c), wk=c.get("coef_wk"))
 
 
 def kpart_head(c, bid, w, rows: int):
@@ -641,6 +767,42 @@ def down_head(c, bid):
     else:
         g_lo, n_g = col_block(bid)
         use(c, c["w_down"], c["I"], 0, c["I"] // c["DCH"], g_lo, n_g, MAXG)
+
+
+def down_args(c, bid):
+    """(``MLPC``) the stream arguments of this CTA's first down ``gemv`` (``down_head``'s)."""
+    if c["KD"] > 1:
+        kd, j = bid % c["KD"], bid // c["KD"]
+        IK, tiles = c["I"] // c["KD"], H // ROWS // (BLOCKS // c["KD"])
+        return (c["w_down"], c["I"], kd * IK, IK, j * tiles, fx.Int32(tiles), tiles)
+    g_lo, n_g = col_block(bid)
+    return (c["w_down"], c["I"], 0, c["I"] // c["DCH"], g_lo, n_g, MAXG)
+
+
+def mlpc_plan(c, bid):
+    """(``MLPC``) the ring's GEMV chain coef -> gate / up -> down on this CTA: per GEMV its units a
+    wave and ring slot0, the gate / up units issued with the coefficients' head (n_pre), and the
+    gate / up and down ``issue(u)`` into their own slots."""
+    RING = c.get("ring_depth", RING_DEFAULT)
+    _, _, _, mt_c = kpart_tiles(c, c["c_tiles"], bid)
+    nu_c = gemv_units_of(mt_c, K_PART)
+    kp_g, lo_g, n_g, mt_g = kpart_tiles(c, 2 * c["I"] // ROWS, bid)
+    nu_g = gemv_units_of(mt_g, K_PART)
+    s_g = nu_c % RING
+    _, _, ug, issue_g, _ = _gemv_units(c, c["w_gu"], H, kp_g * K_PART, K_PART, lo_g, n_g, mt_g, s_g)
+    da = down_args(c, bid)
+    s_d = (nu_g + s_g) % RING
+    _, _, ud, issue_d, _ = _gemv_units(c, *da, s_d)
+    assert len(ug) == nu_g, (len(ug), nu_g)
+    n_pre = max(0, RING - nu_c)
+    n_g_head = min(RING, nu_g)
+    n_d_head = min(RING, len(ud))
+    # every GEMV after the first finds exactly its head (min(RING, NU) units) in flight at its start
+    assert n_pre + min(nu_c, RING) >= n_g_head and min(nu_g, RING) >= n_d_head, (nu_c, nu_g, len(ud))
+    return {
+        "s_g": s_g, "s_d": s_d, "n_pre": min(n_pre, n_g_head), "issue_g": issue_g, "issue_d": issue_d,
+        "n_g_head": n_g_head, "n_d_head": n_d_head,
+    }  # fmt: skip
 
 
 @flyc.jit
@@ -792,18 +954,19 @@ def kpart_tiles(c, total_tiles: int, bid):
 
 
 @flyc.jit
-def stage_coef(c, bid, pre=False):
+def stage_coef(c, bid, pre=False, chain=None):
     """The coefficient GEMV task: this CTA's row tiles of this rank's W_kp rows over its
     K part against h; fp32 partials to ``cpart`` [kp][token][row] (``pre``: its head
     issued, ``coef_head``)."""
     put, cpart = c["put"], c["cpart"]
     kp, lo, n, mt = kpart_tiles(c, c["c_tiles"], bid)
     row0 = c["coef_row0"]
+    off = c.get("s1_off")  # (``S1SHARD``: ``r`` is a virtual row, ``coef_shard_s1``)
 
     def publish(r, tk, v):
-        put(cpart, (kp * MAX_TOKENS + tk) * COEF_ROWS + row0 + r, v)
+        put(cpart, (kp * MAX_TOKENS + tk) * COEF_ROWS + row0 + s1_row(r, off), v)
 
-    gemv(c, fx.Int64(c["w_kp"]) + fx.Int64(row0 * H * 2), H, kp * K_PART, K_PART, lo, n, mt, lds_rows_b(c, c["xh"], XP), publish, pre)  # fmt: skip
+    gemv(c, fx.Int64(c["w_kp"]) + fx.Int64(row0 * H * 2), H, kp * K_PART, K_PART, lo, n, mt, lds_rows_b(c, c["xh"], XP), publish, pre, chain=chain, tmap=coef_tmap(c), wk=c.get("coef_wk"))  # fmt: skip
 
 
 # ---------------------------------------------------------------- S1: the coefficients
@@ -837,6 +1000,38 @@ def stage_coef_reduce(c, bid):
             put(dst, t * COEF_ROWS + row, v)
         if const_expr(cout is not None):
             bo.buffer_store(v, rsrc(cout), t * COEF_ROWS + row, cache_modifier=CM_DEV)
+
+    poll_items_split(c, n * S, -(-rows // BLOCKS) * S, specs_of, use, 2)
+
+
+@flyc.jit
+def stage_coef_reduce_s1(c, bid):
+    """(``S1SHARD`` shard) ``stage_coef_reduce`` over the virtual rows (``coef_shard_s1``): this CTA's range of
+    them, each (row, token) the K parts' partials summed in part order as there; side 0's -> ``c["coef"]``, the
+    shard's side 1 rows -> every rank's ``own`` (``s1_peers``). One poll pass as there: a thread's item is of one
+    side or the other (a CTA's range may span both), so each put is masked (``Mailbox.put_live``: the other's store
+    goes past the buffer, no traffic)."""
+    S = c["S"]
+    put_live, cpart = c["put_live"], c["cpart"]
+    rows, off = c["c_rows"], c["s1_off"]
+    assert c["coef_row0"] == 0 and c.get("coef_out") is None
+    lo, n = span(bid, rows, BLOCKS)
+
+    def specs_of(idx):
+        j, t = idx % n, idx // n
+        row = s1_row(lo + j, off)
+        return [(cpart, (kp * MAX_TOKENS + t) * COEF_ROWS + row, 1) for kp in range(K_PARTS)]
+
+    def use(idx, got):
+        j, t = idx % n, idx // n
+        side0, side1 = lo + j < S1_ROW0, lo + j >= S1_ROW0
+        row = s1_row(lo + j, off)
+        v = got[0][0].bitcast(fx.Float32)
+        for kp in range_constexpr(1, K_PARTS):
+            v = v + got[kp][0].bitcast(fx.Float32)
+        put_live(c["coef"], t * COEF_ROWS + row, v, side0)
+        for dst in c["s1_peers"]:
+            put_live(dst, t * COEF_ROWS + row, v, side1)
 
     poll_items_split(c, n * S, -(-rows // BLOCKS) * S, specs_of, use, 2)
 
@@ -890,7 +1085,7 @@ def stage_conv0(c, kp, b0):
 
 
 @flyc.jit
-def stage_gu(c, bid, pre=False):
+def stage_gu(c, bid, pre=False, slot0=0, chain=None):
     """The gate / up GEMV task: this CTA's row tiles of W_gu over its K part against
     hc; fp32 partials to ``gpart`` [kp][token][row] (``pre``: its head issued)."""
     put, gpart, gu_rows = c["put"], c["gpart"], 2 * c["I"]
@@ -916,6 +1111,8 @@ def stage_gu(c, bid, pre=False):
         publish,
         pre,
         rows_at,
+        slot0=slot0,
+        chain=chain,
     )
     c["wt_gemv"] = False
 
@@ -966,7 +1163,7 @@ def stage_act(c, bid):
 
 # ---------------------------------------------------------------- S4: the down GEMV
 @flyc.jit
-def stage_down(c, bid, pre=False):
+def stage_down(c, bid, pre=False, slot0=0):
     """The down GEMV task: this CTA's column block of W_down rows over the whole K
     (I) against every token's activations (polled bf16 pairs, staged in LDS rows,
     ``DCH`` K chunks one after the other: a chunk's fp32 sums added to the previous
@@ -999,12 +1196,12 @@ def stage_down(c, bid, pre=False):
             else:
                 fx.ptr_store(fx.ptr_load(at) + v, at)
 
-        gemv(c, c["w_down"], I, ck * IC, IC, g_lo, n_g, MAXG, lds_rows_b(c, xa, XI), publish, pre and ck == 0)  # fmt: skip
+        gemv(c, c["w_down"], I, ck * IC, IC, g_lo, n_g, MAXG, lds_rows_b(c, xa, XI), publish, pre and ck == 0, slot0=slot0 if ck == 0 else 0)  # fmt: skip
     gpu.barrier()
 
 
 @flyc.jit
-def stage_down_kp(c, bid, pre=False):
+def stage_down_kp(c, bid, pre=False, slot0=0):
     """The down GEMV task in K parts (``KD``): part ``bid % KD`` of the K (IK = I / KD)
     of row tiles ``tiles (bid / KD)`` .. + tiles (H / (BLOCKS / KD) rows) against every
     token's activations of the part (polled bf16 pairs, staged in LDS rows); the fp32
@@ -1043,7 +1240,7 @@ def stage_down_kp(c, bid, pre=False):
     def rows_at(tk):
         return dpart, (kd * MAX_TOKENS + tk) * H
 
-    gemv(c, c["w_down"], I, k0, IK, j * tiles, fx.Int32(tiles), tiles, lds_rows_b(c, xa, XI), publish, pre, rows_at)  # fmt: skip
+    gemv(c, c["w_down"], I, k0, IK, j * tiles, fx.Int32(tiles), tiles, lds_rows_b(c, xa, XI), publish, pre, rows_at, slot0=slot0)  # fmt: skip
     gpu.barrier()
 
 
@@ -1248,8 +1445,15 @@ def run_dmlp(c):
     bid, n = c["bid"], c["stages"]
     kp = bid % K_PARTS
     stamp(c, 0)
+    mc = MLPC and n > 7
     if const_expr(n > 1):
         coef_head(c, bid, c["w_kp"])  # (in flight over the waits of the norm)
+    if const_expr(mc):
+        # the gate / up head's first units into the ring slots the coefficients leave free
+        pl = mlpc_plan(c, bid)
+        for u in range_constexpr(pl["n_pre"]):
+            pl["issue_g"](u)
+        rocdl.sched_barrier(0)
     aflag = c.get("aflag")
     if const_expr(aflag is not None):
         # res and attn_out from this launch (D-pre's and D-post's CTAs of this K part)
@@ -1258,36 +1462,45 @@ def run_dmlp(c):
     stamp(c, 14)  # the K part's input flags in
     stage_norm(c, kp)
     stamp(c, 1)
-    if const_expr(n > 1):
+    if const_expr(mc):
+        stage_coef(c, bid, True, chain=(pl["n_pre"], pl["issue_g"], pl["n_g_head"]))
+    elif const_expr(n > 1):
         stage_coef(c, bid, True)
     b0 = conv0_base(c, kp)
     stamp(c, 2)
-    if const_expr(n > 2):
+    if const_expr(n > 2 and c.get("s1_peers") is not None):
+        stage_coef_reduce_s1(c, bid)
+    elif const_expr(n > 2):
         stage_coef_reduce(c, bid)
     stamp(c, 3)
-    if const_expr(n > 4):
+    if const_expr(n > 4 and not mc):
         # (over conv0's waits; not over the reduce's: a CTA's polls queue behind its copies
         # issued before them, here MLP_RING units a wave)
         kpart_head(c, bid, c["w_gu"], 2 * c["I"])
     if const_expr(n > 3):
         stage_conv0(c, kp, b0)
     stamp(c, 4)
-    if const_expr(n > 4):
+    if const_expr(mc):
+        stage_gu(c, bid, True, slot0=pl["s_g"], chain=(0, pl["issue_d"], pl["n_d_head"]))
+    elif const_expr(n > 4):
         stage_gu(c, bid, True)
     stamp(c, 5)
     late = c["S"] >= DOWN_HEAD_LATE_ROWS
-    if const_expr((n > 6) and not late):
+    if const_expr((n > 6) and not late and not mc):
         down_head(c, bid)  # (over the activations' waits)
     if const_expr(n > 5):
         stage_act(c, bid)
     stamp(c, 6)
-    if const_expr((n > 6) and late):
+    if const_expr((n > 6) and late and not mc):
         down_head(c, bid)  # (over the staged activations' waits only)
+    s_d = 0
+    if const_expr(mc):
+        s_d = pl["s_d"]
     if const_expr(n > 6):
         if const_expr(c["KD"] > 1):
-            stage_down_kp(c, bid, True)
+            stage_down_kp(c, bid, True, slot0=s_d)
         else:
-            stage_down(c, bid, True)
+            stage_down(c, bid, True, slot0=s_d)
     stamp(c, 7)
     if const_expr(n > 7):
         if const_expr(c["KD"] > 1):
@@ -1296,9 +1509,13 @@ def run_dmlp(c):
 
         def coef_cf1(idx, g_lo):
             t, tap, g = cf1_item(idx)
+            if const_expr(c.get("s1_emu", False)):
+                # (``S1SHARD`` EMU, perf-only: side 1 as it is in ``coef``, no tag check; WRONG OUTPUTS)
+                at = t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g
+                return fx.Float32(bo.buffer_load(rsrc(c["coef"].value), at * 2, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV))  # fmt: skip
             got = c["poll"](
-                [(c["coef"], t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g, 1)]
-            )
+                [(c.get("coef1", c["coef"]), t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g, 1)]
+            )  # (``S1SHARD`` shard: side 1 in ``own``)
             return got[0][0].bitcast(fx.Float32)
 
         tp_sum_conv1(
@@ -1383,6 +1600,11 @@ def dmlp_context(key: DMLPBuild, lds, args: dict, scratch, sym, peers, rank, tag
             preg(sym, dmc, "dmc"),
             [preg(base, dmc, "dmc") for base in bases],
         )
+    s1 = s1_mode(npes)
+    if s1 == 1:
+        return coef_shard_s1(c, npes, rank, preg(sym, dmc, "dmc"), [preg(base, dmc, "dmc") for base in bases])
+    if s1 == 2:
+        return coef_shard_s1(c, npes, rank)
     return coef_shard(c, npes, rank)
 
 

@@ -100,6 +100,12 @@ def pack_layer(
     """Pack decoder layer ``i`` (``layer``; ``next_layer``'s input norm folds into the
     output) for rank ``rank``. ``cos_sin``: a rotary table for a NoPE layer."""
     attn, moe = layer.self_attn, layer.mlp
+    if getattr(moe, "expert_load", None) is not None:  # SGLang counts the load: its expert placement is on
+        raise RuntimeError(
+            f"Muse Spark TLX layer {i}: SGLang's expert placement is on; this pack copies the router columns and "
+            "expert_bias at load, which a re-placement would leave in the old expert numbering. Run the TLX "
+            "monokernel with SGLANG_ROCM_MUSE_EXPERT_PLACEMENT=0."
+        )
     own = slice(rank * OWNED, (rank + 1) * OWNED)
     pool_own = slice(rank * POOL_OWNED, (rank + 1) * POOL_OWNED)
     alpha1, beta1 = _gate_coefficients(layer.post_attention_residual_gate, i, "post_attention", copies)  # fmt: skip

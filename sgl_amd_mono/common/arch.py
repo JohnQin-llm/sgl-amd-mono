@@ -40,27 +40,47 @@ GFX1250 = ARCH.startswith("gfx125")
 WAVE = 32 if GFX1250 else 64
 
 
-def _no_retry() -> bool:
-    """The GPU driver runs with retry (XNACK) off: a page fault is fatal, never replayed."""
+NORETRY_PATH = "/sys/module/amdgpu/parameters/noretry"
+
+
+def _noretry() -> str:
+    """The amdgpu driver's ``noretry`` ("1": a page fault is fatal, never replayed), or why it is unreadable."""
     try:
-        with open("/sys/module/amdgpu/parameters/noretry") as f:
-            return f.read().strip() == "1"
-    except OSError:
-        return False
+        with open(NORETRY_PATH) as f:
+            return f.read().strip()
+    except OSError as e:
+        return f"unreadable ({e})"
+
+
+def xnack_recipe_errors(gfx1250: bool, no_xcnt: bool, noretry: str, env) -> list:
+    """Why this process cannot build or run its XNACK codegen (``XNACK_CODEGEN``); empty when it can."""
+    cg = env.get("LLVM_GFX1250_ANY_XNACK_CODEGEN")
+    if not gfx1250:
+        return []
+    if not no_xcnt:
+        return [f"LLVM_GFX1250_ANY_XNACK_CODEGEN={cg} without SGLANG_AMD_MONO_NO_XCNT=1"] if cg == "0" else []
+    why = [f"{NORETRY_PATH} = {noretry!r} (need '1')"] if noretry != "1" else []
+    if env.get("HSA_XNACK", "0") == "1":
+        why.append("HSA_XNACK=1 (need unset or 0)")
+    if cg not in (None, "0"):
+        why.append(f"LLVM_GFX1250_ANY_XNACK_CODEGEN={cg} (need unset or 0)")
+    return why
 
 
 # SGLANG_AMD_MONO_NO_XCNT=1 (opt-in): build gfx1250 code without XNACK replay safety, i.e.
-# no ``s_wait_xcnt`` before each register reuse, when the driver runs with retry off and
-# HSA_XNACK is not set. FlyDSL's LLVM reads LLVM_GFX1250_ANY_XNACK_CODEGEN when it builds
-# the gfx1250 subtarget; the setting is process-wide (every FlyDSL kernel of the process).
-NO_XCNT = (
-    GFX1250
-    and os.environ.get("SGLANG_AMD_MONO_NO_XCNT", "0") == "1"
-    and os.environ.get("HSA_XNACK", "0") != "1"
-    and _no_retry()
-)
+# no ``s_wait_xcnt`` before each register reuse. FlyDSL's LLVM reads LLVM_GFX1250_ANY_XNACK_CODEGEN
+# when it builds the gfx1250 subtarget; the setting is process-wide (every FlyDSL kernel of the
+# process). The recipe is explicit: the setting alone picks the codegen (``XNACK_CODEGEN``, in every
+# build's cache key: ``plan.key_tuple``), and a process that asks for it where a fault could be
+# replayed (the driver's retry on, HSA_XNACK=1), or sets the codegen variable apart from it, fails
+# here, at build and at serve alike, instead of building the other codegen under this one's name.
+NO_XCNT = GFX1250 and os.environ.get("SGLANG_AMD_MONO_NO_XCNT", "0") == "1"
+XNACK_CODEGEN = "off" if NO_XCNT else "safe"
+_why = xnack_recipe_errors(GFX1250, NO_XCNT, _noretry() if NO_XCNT else "", os.environ)
+if _why:
+    raise RuntimeError(f"gfx1250 XNACK codegen {XNACK_CODEGEN!r} (SGLANG_AMD_MONO_NO_XCNT): " + "; ".join(_why))
 if NO_XCNT:
-    os.environ.setdefault("LLVM_GFX1250_ANY_XNACK_CODEGEN", "0")
+    os.environ["LLVM_GFX1250_ANY_XNACK_CODEGEN"] = "0"
 
 
 def _blocks() -> int:

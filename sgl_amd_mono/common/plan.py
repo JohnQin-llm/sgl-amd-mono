@@ -20,7 +20,7 @@ from pathlib import Path
 import msgspec
 
 # ---------------------------------------------------------------- execution model
-from sgl_amd_mono.common.arch import BLOCKS, WAVE  # noqa: E402
+from sgl_amd_mono.common.arch import BLOCKS, NO_XCNT, WAVE  # noqa: E402
 
 THREADS = 512
 WAVES = THREADS // WAVE
@@ -193,10 +193,11 @@ def _key_pairs(prefix: str, items):
 
 
 def key_tuple(key, sources: str) -> tuple:
-    """Every build parameter in ``key`` as a (name, value) pair, then ("sources", ``sources``).
+    """Every build parameter in ``key`` as a (name, value) pair, then ("sources", ``sources``), then
+    ("xnack_codegen", "off") for an XNACK-off build (``arch.NO_XCNT``: process-wide, not a build parameter).
 
     ``key`` is a build Struct, or a builder's ``locals()`` before its first
     assignment; a nested Struct's or dataclass's fields are flattened, as FlyDSL
     leaves Structs, dataclasses and dicts a kernel closes over out of its key."""
     items = key.items() if isinstance(key, dict) else _fields(key)
-    return (*_key_pairs("", items), ("sources", sources))
+    return (*_key_pairs("", items), ("sources", sources), *((("xnack_codegen", "off"),) if NO_XCNT else ()))
