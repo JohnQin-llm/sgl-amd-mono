@@ -71,6 +71,10 @@ KVT0 = 96  # the first K1 CTA that touches a page (the CTAs from 96 have no head
 # its own die (a cross-die line costs ~0.6 us idle, ~1.1 us loaded [M XJ]). The same head tasks on other CTAs of
 # 0 .. 15: the same bits.
 QDIE = os.environ.get("SGLANG_AMD_MONO_MUSE_QDIE", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_CRFIX_PSN=1 (opt-in, CRFIX 12-25; in LayerBuild's key; layout.K1_PSN reads the same knob): the
+# merged launch's K1 partials as sentinel words (``layout.K1_PSN``). Same sums in the same order: bitwise on finite
+# values (a partial whose bits are all ones, a NaN, is stored as 0xFFFFFFFE: still NaN, only the payload changes).
+CRFIX_PSN = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_PSN", "0") == "1"
 # SGLANG_AMD_MONO_MUSE_CRFIX_OGR=1 (opt-in, CRFIX 12-25; in LayerBuild's key): a merged launch's non-fold o tasks take their
 # WMMA B operands straight from the og tagged pairs into VGPRs (``post_attn.og_frag_specs`` / ``og_frags``, OGREG's
 # fragments: 16 VGPRs a lane at TP8), not through ``xs``: no og LDS stores, no barrier, no LDS reads before the first o
@@ -81,6 +85,9 @@ CRFIX_OGR = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_OGR", "0") == "1"
 # 8 key eighths a row tile, one die-local record exchange, the combine + norm-gate on the same CTAs) instead of the task
 # loop and the merge jobs. NOT bitwise: the reduction order of the sliding softmax (fp64-judged; main 12-25 ~07:2xZ).
 ATTNX_RTE = os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_RTE", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_ATTNX_OSR=1 (opt-in, ATTNX 12-25; read at import, in LayerBuild's / K2Build's key and the symbols as
+# osr): the o all-reduce as sentinel words in two layer-parity copies of ``attn`` (``stages.post_attn.OSR``). Bitwise.
+ATTNX_OSR = os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_OSR", "0") == "1"
 # SGLANG_AMD_MONO_MUSE_CRFIX_K1F=1 (opt-in, CRFIX 12-25; read at import, in LayerBuild's key): the merged launch's K1 ring
 # GEMV at one K step a wave (TP8) waits for its own ring copies and reads every tile's WMMA A fragments into VGPRs
 # before the x poll, not after x lands: a CTA's ~160 KB of fragment reads (LDS-bound, ~0.65 us at 128 B/clk) leave the

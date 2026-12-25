@@ -397,6 +397,17 @@ assert 0 <= K3_UGROT < 256, K3_UGROT
 # (any TP size, opt-in: the remap reads BLOCKS and ROT only, the expert items per slot are the plan's at every EP size)
 K3_DIESLOT = os.environ.get("SGLANG_AMD_MONO_K3_DIESLOT", "0") == "1"
 assert not K3_DIESLOT or ROT in tuple("01234567"), f"K3_DIESLOT needs a constant SGLANG_AMD_MONO_MUSE_ROT (got {ROT!r})"
+# SGLANG_AMD_MONO_K3_FDIE (any TP size, the UNP_FULL=0 fin / unpool form without K3_DRF / K3_UP3, under a constant
+# SGLANG_AMD_MONO_MUSE_ROT; default 0): the roles after the dn (fin tasks, unpool jobs, bnd tasks) are numbered by die,
+# ``k3_fslot``: die FDIE - 1's CTAs take ids 0 .. BLOCKS / 2 - 1 in die rank order (``k3_slot``'s rank), the other
+# die's CTAs the rest. ``k3_bases``' fin tasks (ids S .. S + S AP) and unpool jobs (ids 0 .. S, S + S AP ..) then sit
+# on one die while they fit its BLOCKS / 2 CTAs (8 rows: 32 + 64), so an unpool CTA's poll of the S AP fin flags has
+# no cross-die producer (np8 traced b11 tr8: fin summed -> every unpool CTA's flags in, 2.0 us p50; a die-local fan-in
+# is ~0.9 us loaded and any cross-die member ~2.3 [M JOIN wscan]), and the staged fin rows were written on the same
+# die. Only the CU that runs a task moves: bitwise. 1 = die 0, 2 = die 1.
+K3_FDIE = int(os.environ.get("SGLANG_AMD_MONO_K3_FDIE", "0"))
+assert K3_FDIE in (0, 1, 2), K3_FDIE
+assert not K3_FDIE or ROT in tuple("01234567"), f"K3_FDIE needs a constant SGLANG_AMD_MONO_MUSE_ROT (got {ROT!r})"
 
 
 def k3_slot(bid):
@@ -407,6 +418,15 @@ def k3_slot(bid):
     x = (bid - fx.Int32(int(ROT))) & 7
     rank = (bid >> 3) * 4 + (x & 3)
     return (x < 4).select(rank + fx.Int32(BLOCKS // 2), rank)
+
+
+def k3_fslot(bid):
+    """(``K3_FDIE``) CTA role ``bid``'s id for the roles after the dn: die FDIE - 1's CTAs 0 .. BLOCKS / 2 - 1 in die
+    rank order (``k3_slot``'s), the other die's BLOCKS / 2 ..; a bijection on 0 .. BLOCKS - 1."""
+    x = (bid - fx.Int32(int(ROT))) & 7
+    rank = (bid >> 3) * 4 + (x & 3)
+    on = (x < 4) if K3_FDIE == 1 else (x >= 4)
+    return on.select(rank, rank + fx.Int32(BLOCKS // 2))
 # SGLANG_AMD_MONO_K3_WPAD / K3_SPAD (TP4; BENCH-ONLY, default 0): bytes added to the per-expert stride of the MXFP4
 # weights (w13 and w2) / of their E8M0 scales (s13 and s2), so the same expert items sit at other addresses (k3bench
 # --wpad / --spad lays the tables out to match): does a persistently late ug item stay late at another address?
@@ -1116,9 +1136,9 @@ def unp_gtask(c, k, before_fin=False):
     """CTA ``bid``'s k-th unpool job: (its index among the rank's jobs, its row tile of
     the unpooler, its token pass; outside the rank's jobs: the tile past the buffer, no
     traffic). ``UNP_FULL``: job bid + BLOCKS k of every row tile; ``before_fin``: a fin
-    CTA has none yet (its first job's weights go out after its fin task)."""
+    CTA has none yet (its first job's weights go out after its fin task). (``K3_FDIE``: ``bid`` = the post-dn id.)"""
     b = c["bases"]
-    bid = c["bid"]
+    bid = c.get("fbid", c["bid"])
     fin = (bid >= b["fin0"]) & (bid < b["unp0"])
     if UNP_FULL and not K3_UP3:
         job = bid + BLOCKS * k
@@ -3093,11 +3113,11 @@ K3_BND_GAP = int(os.environ.get("SGLANG_AMD_MONO_K3_BND_GAP", "0"))
 # the fin flags (S x parts flags, a thread each, device scope; the CTA's rows staging waits on it). K3_BND_GAP also
 # sets the tagged bnd poll's sleeps (UNP_FULL's own rows, device scope; SENT without bit 2: the peers' pushes).
 K3_FFL_GAP = int(os.environ.get("SGLANG_AMD_MONO_K3_FFL_GAP", "0"))
-# SGLANG_AMD_MONO_K3_FCHUNK (TP4; default 0): an unpool CTA stages the fin result a (token, AR part) piece at a time as
+# SGLANG_AMD_MONO_K3_FCHUNK (any TP size; default 0): an unpool CTA stages the fin result a (token, AR part) piece at a time as
 # each piece's fin flag lands (wave w: pieces w PPW ..), instead of every wave waiting for all S x parts flags and
 # then the whole 64 KB (at 8 rows; ~0.9 us on the CU's ~72 GB/s path) going out at once: the staging overlaps the
 # last fin tasks' (fin done p50 -> max ~0.6 us). The same rows in the same LDS places (bitwise).
-K3_FCHUNK = TP == 4 and os.environ.get("SGLANG_AMD_MONO_K3_FCHUNK", "0") == "1"
+K3_FCHUNK = os.environ.get("SGLANG_AMD_MONO_K3_FCHUNK", "0") == "1"  # (12-24 FK3: any TP size, opt-in; TP8 KT local)
 # SGLANG_AMD_MONO_K3_DRF (TP4 with K3_YD; default 0, lane JOIN): every fin task once a die, so an unpool CTA polls its
 # own die's fin flags and stages its own die's ``k3_fbuf`` copy (a fan-in from the other die costs ~1 us loaded on
 # gfx1250, whatever its width). Fin task j = t AP + part runs on die d's j-th block of CTAs fin0 .. fin0 + 2 S AP
@@ -5810,7 +5830,7 @@ def stage_unpool(c, first_w):
     assert S % unp_tokens(S) == 0, S  # a job is one whole pass
     task0, _, _ = unp_gtask(c, 0)
     live = (task0 >= 0) & (task0 < b["unp_jobs"])
-    bid = c["bid"]
+    bid = c.get("fbid", c["bid"])  # (K3_FDIE: the post-dn id)
     fin = (bid >= b["fin0"]) & (bid < b["unp0"])
     if const_expr(PF_UNP):
         # the CTAs without a fin task: the unpooler into GL2 once the rank's dn reads are over
@@ -6548,6 +6568,11 @@ def run_k3(
         (stage_dn2 if K3_SLOTS == 2 else stage_dn)(c, n_tiles, dn_first)
     stamp(c, 4)  # this CTA's dn items done
     drf = b.get("drf", False)
+    if const_expr(K3_FDIE):
+        # (K3_FDIE) the fin / unpool / bnd roles by die: every role test below takes the post-dn id
+        assert not (drf or UNP_FULL or K3_UP3 or yd_fin), "K3_FDIE: the UNP_FULL=0 stage_fin / stage_unpool form"
+        c["fbid"] = k3_fslot(bid)
+        bid = c["fbid"]
     if const_expr(drf):
         # (K3_DRF) the fin task a die: this CTA's role from its die (the launch's rotation, read once)
         assert yd_fin, "K3_DRF: the YD fin form"

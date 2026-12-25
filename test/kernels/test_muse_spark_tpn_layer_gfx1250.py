@@ -70,6 +70,14 @@ assert KIND in ("full", "sliding"), KIND
 # the embedding rows = res0 as bf16), then runs the table front on them. Its stream rows (res0 rounded to bf16) replace
 # res0: L0T digests compare with L0T digests only. For F-d / BND-XS with the table front (k1_done, the x re-arm).
 L0T = os.environ.get("MUSE_L0T", "0") == "1"
+# MUSE_HM=<rows> (kind full, the layer form): the full layers' KV caches head-major ([head][row][dim], the same values
+# as the NHD caches), and K1 / K-attn / the merged layer built with kv_rows = <rows> (key "hm"). <rows> must be the
+# chain's pool rows (16 x its pages: 164864 at ctx 163840 with one request); the precompile has no ctx, so it is given
+HM_ROWS = int(os.environ.get("MUSE_HM", "0"))
+# (KIND sliding: the runner builds every layer with kv_rows under hm; a sliding chain's pool is the SWA pool, NHD, so
+# its caches stay NHD and kv_rows is only in the builds' keys: the digests must equal the chain's without MUSE_HM)
+assert not HM_ROWS or KIND in ("full", "sliding"), "MUSE_HM: kind full, or sliding (kv_rows in the keys only)"
+HMK = {"kv_rows": HM_ROWS} if HM_ROWS else {}
 WINDOW_ = 2047 if KIND == "sliding" else 0
 ROPE, USE_SWA = (1, 1) if KIND == "sliding" else (0, 0)
 # MUSE_KINDS (the loop form's bench): the chain's layers of both kinds, as the model interleaves them: "model" = model
@@ -258,6 +266,9 @@ class LayerW:
         self.w_qkvg = (rn(QKVG_ROWS, HIDDEN, gen=gr) * 0.02).to(bf)
         self.k_cache = (rn(pages * 16, LOCAL_KV_HEADS, HEAD_DIM, gen=gr) * 2).to(torch.float8_e4m3fn)
         self.v_cache = rn(pages * 16, LOCAL_KV_HEADS, HEAD_DIM, gen=gr).to(torch.float8_e4m3fn)
+        if HM_ROWS and KIND == "full":  # (MUSE_HM) the same values head-major: [head][row][dim]
+            self.k_cache = self.k_cache.permute(1, 0, 2).contiguous()
+            self.v_cache = self.v_cache.permute(1, 0, 2).contiguous()
         self.w_o = (rn(HIDDEN, Q_K, gen=gr) * 0.02).to(bf)
         self.alpha = ru(HIDDEN) * 0.5 + 0.5
         self.beta = ru(HIDDEN) * 0.5
@@ -327,6 +338,7 @@ class Chain:
         g = torch.Generator(device=dev).manual_seed(seed)
         self.lens = [ctx + 997 * r for r in range(R)]
         pages = sum((n + 15) // 16 for n in self.lens) + 64
+        assert not HM_ROWS or KIND != "full" or HM_ROWS == pages * 16, f"MUSE_HM={HM_ROWS}: this chain's pool has {pages * 16} rows"
         perm = torch.randperm(pages - 1, device=dev, generator=g) + 1
         self.table = torch.zeros(R, MAX_BLOCKS, dtype=torch.int32, device=dev)
         slots, at = [], 0
@@ -415,6 +427,7 @@ def _kernels(S, ql, pshard, form="layer"):
         build_layer,
     )
 
+    assert not HM_ROWS or form == "layer", "MUSE_HM: the layer form only"
     if form == "moe":
         return {
             "k2": build_k2(K2Build(tokens=S, npes=NP, xq_pre=True, pshard=pshard, trace=TRACE, **SO)),
@@ -449,14 +462,14 @@ def _kernels(S, ql, pshard, form="layer"):
             } if KINDS else {}),
         }
     return {
-        "k1": build_k1(K1Build(tokens=S)),
-        "ka": build_kattn(KAttnBuild(tokens=S, q_len=ql)),
+        "k1": build_k1(K1Build(tokens=S, **HMK)),
+        "ka": build_kattn(KAttnBuild(tokens=S, q_len=ql, **HMK)),
         "k2": build_k2(K2Build(tokens=S, npes=NP, xq_pre=True, pshard=pshard, **SO)),
         "k3": build_k3(K3Build(tokens=S, npes=NP, xq_pre=True)),
         "layer": build_layer(
             LayerBuild(
                 tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN,
-                kind="sliding" if KIND == "sliding" else "", trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L,
+                kind="sliding" if KIND == "sliding" else "", trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L, **HMK,
             )  # fmt: skip
         ),
         **({
@@ -508,7 +521,7 @@ def _k1t_build(S):
     from sgl_amd_mono.muse_spark.gfx1250.k1_table import K1TBuild, build_k1t
 
     assert not B1, "MUSE_L0T: the merged layer form"
-    return build_k1t(K1TBuild(tokens=S))  # (NHD pools: not with MUSE_HM)
+    return build_k1t(K1TBuild(tokens=S, **HMK))  # (MUSE_HM: the table front writes the head-major pool too)
 
 
 def _l0t(K, C, epoch, stream):
@@ -1332,7 +1345,7 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
     K = {n: _Fast(f) for n, f in _kernels(S, ql, pshard, form).items()}
     from sgl_amd_mono.muse_spark.gfx1250.device import PEER_GAP
 
-    res = {"rank": rank, "form": form, "kind": KINDS or KIND, "plan_in": PLAN_IN, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "fold": FOLD, "og_tag": OG_TAG, "msplit": MSPLIT, "b1": int(B1) + int(B1H), "deadline_s": deadline,
+    res = {"rank": rank, "form": form, "kind": KINDS or KIND, "plan_in": PLAN_IN, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "fold": FOLD, "og_tag": OG_TAG, "msplit": MSPLIT, "hm": HM_ROWS, "b1": int(B1) + int(B1H), "deadline_s": deadline,
            "setup_s": round(time.time() - t0, 1)}  # fmt: skip
     if HC_NO_QG:
         res["hc_unchecked"] = ["q", "g"]  # (HC) declared: not outputs of the merged layers
