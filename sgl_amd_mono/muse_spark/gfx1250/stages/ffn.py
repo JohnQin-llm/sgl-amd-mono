@@ -83,7 +83,7 @@ from sgl_amd_mono.common.ops import (
     wmma_bf16,
 )
 from sgl_amd_mono.common.plan import BLOCKS, PAIR_BYTES, THREADS, WAVES, cdiv, pair_layout
-from sgl_amd_mono.common.sync import POLL_MAX, Addr, Mailbox, preg, shift
+from sgl_amd_mono.common.sync import POLL_MAX, Addr, Mailbox, _spin, preg, shift
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     TP,
     EXPERTS,
@@ -382,6 +382,15 @@ assert not (K3_DNPRE and K3_MIDFIRST), "K3_DNPRE splits the default order's prol
 K3_DNJ = int(os.environ.get("SGLANG_AMD_MONO_K3_DNJ", "0"))  # (any TP size, opt-in: the mids are this GPU's)
 assert K3_DNJ in (0, 1, 3), K3_DNJ
 assert not (K3_DNJ and K3_MIDFIRST == 2), "K3_MIDFIRST 2 issues the unmasked first round"
+# SGLANG_AMD_MONO_MUSE_FFNJ (lane FFNJ, default 0; bits; any TP size): the dn K-split rounds' mids hand-off in the
+# per-k-block form NVIDIA serves (TRT-LLM persistent_experts: an FC2 k-block waits only for the FC1 tiles it reads).
+# 1: the mids poll's first round goes out ahead of the dn ring prologue and is waited after it (FK3's K3_MIDK form,
+# masked under K3_DNJ): the poll's round trip no longer queues behind the prologue's copies. 2: a K range waits only
+# for its own mids: wave w stages the mid blocks of K quarter w // 4 (columns w % 4 and w % 4 + 4), counts itself in
+# its quarter's LDS word, and a K-split wave streams once the quarters of its K range are counted, with no workgroup
+# barrier. Bitwise: the same words land in the same LDS slots and the same products accumulate in the same order.
+FFNJ = int(os.environ.get("SGLANG_AMD_MONO_MUSE_FFNJ", "0"))
+assert FFNJ in (0, 1, 2, 3), FFNJ
 # SGLANG_AMD_MONO_K3_UGROT (TP4; DIAGNOSTIC, default 0): the ug item ranges rotated by this many CTA slots (CTA bid
 # takes slot (bid + UGROT) % BLOCKS's items), to tell whether a CTA's persistently late ug stream follows its items
 # (memory side) or stays with the CTA (CU side). Not bitwise at odd item counts (a moved item may change K split).
@@ -1787,27 +1796,89 @@ def stage_xq_cols(c, e, col0, n, xv=None):
     lds_barrier()
 
 
+# (FFNJ 2) the K quarters' mids counters: four LDS words in ``xcol``'s last column, which the dn never stages at
+# <= 8 rows; a quarter is in once its four staging waves have each added one a lane
+FFNJ_CNT = (TILE_COLS - 1) * XQP
+FFNJ_QUARTER = 4 * WAVE
+
+
+def ffnj_q_on(S: int, kp_val: int) -> bool:
+    """(FFNJ 2) whether a dn K-split round of ``kp_val`` waves an item at ``S`` rows takes the per-quarter mids
+    readiness: wave w stages K quarter w // 4 (``ffnj_v``), which needs 4 waves of 32 lanes a quarter of 32 blocks."""
+    return bool(FFNJ & 2) and kp_val in (2, 4) and tile_cols(S) <= 8 and UG_T == 4 * WAVE and WAVES == 16
+
+
+def ffnj_v(c, i: int):
+    """(FFNJ 2) the staged mid block of thread (wave w, lane l), round i, as ``stage_mid_q``'s index v (block
+    v % UG_T of column v / UG_T): block 32 (w // 4) + l of column w % 4 + 4 i."""
+    wave, lane = c["wave"], c["lane"]
+    return (wave // 4) * WAVE + lane + UG_T * (wave % 4 + 4 * i)
+
+
+def ffnj_arrive(c):
+    """(FFNJ 2) this wave's staged mids are in LDS: count them in its quarter's word (every lane adds one)."""
+    rocdl.s_wait_dscnt(0)
+    rocdl.sched_barrier(0)
+    llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.add, (c["xcol"] + (FFNJ_CNT + c["wave"] // 4)).llvm_ptr, as_ir_value(fx.Int32(1)),
+        llvm.AtomicOrdering.monotonic, syncscope="workgroup",
+    )  # fmt: skip
+    rocdl.s_wait_dscnt(0)
+
+
+def ffnj_wait(c, qs):
+    """(FFNJ 2) wait until the K quarters ``qs`` (traced indices) are staged: their counters at ``FFNJ_QUARTER``
+    (volatile LDS loads: the stream's operand loads are volatile too, so none moves above the wait)."""
+    base = lds_addr(c["xcol"]) + FFNJ_CNT * 4
+
+    def load_all():
+        return fx.Vector.from_elements([lds_load4(base + q * 4) for q in qs], fx.Int32)
+
+    def pending(v):
+        bad = v[0] < fx.Int32(FFNJ_QUARTER)
+        for k in range_constexpr(1, len(qs)):
+            bad = bad | (v[k] < fx.Int32(FFNJ_QUARTER))
+        return bad
+
+    _spin(load_all, pending)
+    rocdl.sched_barrier(0)
+
+
 @flyc.jit
-def stage_mid_q(c, e, col0, n, first=None, issue_only=False):
+def stage_mid_q(c, e, col0, n, first=None, issue_only=False, qmap=False):
     """Expert e's columns col0 .. col0 + n's mid blocks (MX FP8, from the ug items)
     into LDS in ``stage_xq_cols``' layout; every round polled in one spin (a column
     past n polls the last one's, its store skipped). ``issue_only``: issue the poll's
     first round and return its words (``Mailbox.poll_issue``); ``first``: those words
-    (``Mailbox.poll_wait``)."""
+    (``Mailbox.poll_wait``). ``qmap`` (FFNJ 2): the threads take ``ffnj_v``'s blocks and each wave
+    counts itself in its K quarter's word (``ffnj_arrive``) instead of the workgroup barrier."""
     S, tid, xcol, poll, mid = c["S"], c["tid"], c["xcol"], c["poll"], c["mid"]
     XR = cdiv(tile_cols(S) * UG_T, THREADS)
+    assert not qmap or XR <= 2, XR
+
+    def v_at(i):
+        return ffnj_v(c, i) if qmap else tid + THREADS * i
 
     def specs(i):
-        v = tid + THREADS * i  # block v % UG_T of column v / UG_T
+        v = v_at(i)  # block v % UG_T of column v / UG_T
         j = fx.min(v // UG_T, n - 1)
         base = (pick_at(c, e, col0 + j) * UG_T + v % UG_T) * MID_W
         return [(mid, base + 2 * w, 2) for w in range(4)] + [(mid, base + 8, 1)]
 
     all_specs = [sp for i in range(XR) for sp in specs(i)]
     if const_expr(issue_only):
+        if const_expr(K3_DNJ and FFNJ & 1):
+            return c["mb"].poll_issue_masked(all_specs, plain=(K3_DNJ & 2) != 0, limit=len(all_specs))
         return c["mb"].poll_issue(all_specs)
     if const_expr(first is not None):
-        got = c["mb"].poll_wait(all_specs, first)
+        if const_expr(K3_DNJ and FFNJ & 1):
+            # (the DNJ re-polls of the default order below, from the first round issued ahead of the prologue)
+            if const_expr(PIPE2 & 4):
+                got = c["mb"].poll_masked_pipe(all_specs, limit=len(all_specs), first=first)
+            else:
+                got = c["mb"].poll_wait_masked(all_specs, first, limit=len(all_specs))
+        else:
+            got = c["mb"].poll_wait(all_specs, first)
     elif const_expr(K3_DNJ):
         mb, ns = c["mb"], len(all_specs)
         w0 = mb.poll_issue_masked(all_specs, plain=(K3_DNJ & 2) != 0, limit=ns)
@@ -1818,7 +1889,7 @@ def stage_mid_q(c, e, col0, n, first=None, issue_only=False):
     else:
         got = poll(all_specs, batch=5 * XR)
     for i in range_constexpr(XR):
-        v = tid + THREADS * i
+        v = v_at(i)
         g = 5 * i
         blk = v % UG_T
         sw = butterfly((got[g + 4][0] & 0xFF) << (8 * (blk % 4)), (1, 2), bor)
@@ -1838,7 +1909,10 @@ def stage_mid_q(c, e, col0, n, first=None, issue_only=False):
                     sw.bitcast(fx.Float32),
                     xcol + (XS_BASE + (v // UG_T) * XSW + blk // 4),
                 )
-    lds_barrier()
+    if const_expr(qmap):
+        ffnj_arrive(c)
+    else:
+        lds_barrier()
 
 
 @flyc.jit
@@ -4018,6 +4092,10 @@ def stage_dn_r(c, n_tiles):
             c["yd_is_fin"] = (bid >= fin0) & (bid < fin0 + nfin)
     else:
         b0, step, n_dnm = sub_, my_cpt, None
+    if const_expr(ffnj_q_on(S, 4)):
+        assert tile_cols(S) < TILE_COLS, "FFNJ 2: the counters sit in a column the x / mids staging never writes"
+        if c["tid"] < 4:
+            fx.ptr_store(fx.Float32(0.0), c["xcol"] + (FFNJ_CNT + c["tid"]))  # (the K quarters' counters, before the barrier)
     lds_barrier()  # every wave is done with the staged x (and its ring)
 
     def _run_kp1():
@@ -4079,9 +4157,13 @@ def stage_dn_r(c, n_tiles):
 
         live = (ti < n_tiles) & ok_blk()
         mid_first = K3_MIDFIRST == 1 and stage_mid
-        # (MIDFIRST 2: the poll's first round, the prologue, then the poll's wait; all inside the tile's branch, as
-        # the prologue only runs there)
-        mid_issue = K3_MIDFIRST == 2 and stage_mid and 5 * cdiv(tile_cols(S) * UG_T, THREADS) <= POLL_MAX
+        # (MIDFIRST 2 / FFNJ 1: the poll's first round, the prologue, then the poll's wait; all inside the tile's
+        # branch, as the prologue only runs there. FFNJ 1 keeps the DNJ masked poll.)
+        poll_fits = 5 * cdiv(tile_cols(S) * UG_T, THREADS) <= POLL_MAX
+        midk = bool(FFNJ & 1) and stage_mid and not mid_first and poll_fits
+        mid_issue = (K3_MIDFIRST == 2 and stage_mid and poll_fits) or midk
+        # (FFNJ 2: each wave stages its K quarter's blocks and this round's waves wait only for their K range's)
+        ffq = stage_mid and not mid_first and ffnj_q_on(S, kp_val)
         dn_pre = pre_split(K3_DNPRE if (stage_mid and not (mid_first or mid_issue)) else 0, [None], n_chunks)  # (1 super-row)
         dn_rest = dn_pre < ring_depth(1)  # (K3_DNPRE: the prologue's rest after the mids)
         if const_expr(not (mid_first or mid_issue)):
@@ -4090,17 +4172,21 @@ def stage_dn_r(c, n_tiles):
         if ti < n_tiles:
             e, col0, n = tile_info(c, ti, n_tiles)
             if const_expr(mid_issue):
-                first = stage_mid_q(c, e, col0, n, issue_only=True)
+                first = stage_mid_q(c, e, col0, n, issue_only=True, qmap=ffq)
                 if live:
                     ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
-                stage_mid_q(c, e, col0, n, first=first)
+                stage_mid_q(c, e, col0, n, first=first, qmap=ffq)
                 stamp(c, 12)  # the tile's mids arrived (trace builds)
             elif const_expr(stage_mid):
-                stage_mid_q(c, e, col0, n)
+                stage_mid_q(c, e, col0, n, qmap=ffq)
                 stamp(c, 12)  # the tile's mids arrived (trace builds)
                 if const_expr(dn_rest):
                     if live:
                         ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks, first=dn_pre)
+            if const_expr(ffq):
+                # the K quarters this wave's chunks read: [kc_lo, kc_lo + n_chunks) = quarters kp 4 / kp_val ..
+                qn = 4 // kp_val
+                ffnj_wait(c, [kp * qn + i for i in range(qn)])
             if const_expr(mid_first):
                 if live:
                     ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
