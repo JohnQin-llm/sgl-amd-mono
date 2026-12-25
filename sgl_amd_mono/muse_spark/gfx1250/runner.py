@@ -955,6 +955,11 @@ class MuseMonoRunner:
                     **({"fold": True} if fold else {}),
                 )  # fmt: skip
             )
+            if self.kv_rows or self.swa_rows:  # (a head-major pool: these builds' symbols carry _hm<rows> / _hs<rows>)
+                logging.getLogger(__name__).info(
+                    "Muse Spark layer build: %d rows, kind %r, kv_rows %d, swa_rows %d", rows, kind, self.kv_rows,
+                    self.swa_rows,
+                )  # fmt: skip
         return self._layer[key]
 
     def layer_loop_kernel(self, rows: int, q_len: int, kind: str = ""):
@@ -1409,7 +1414,7 @@ class MuseMonoRunner:
     def bind(self, backend, pool) -> None:
         """The layers' caches, windows and the SWA slot table, after SGLang sized them."""
         no_capture("the caches bound")
-        hm_rows, hs_rows = set(), set()
+        hm_rows, hs_rows, all_rows = set(), set(), set()
         self.caches, self.windows = [], []
         for layer in self.modules:
             attn = layer.self_attn.attn
@@ -1422,6 +1427,8 @@ class MuseMonoRunner:
                 hm_rows |= {kv_head_major_rows(k), kv_head_major_rows(v)}
             else:
                 hs_rows |= {kv_head_major_rows(k), kv_head_major_rows(v)}
+            if not self.kv5d:
+                all_rows |= {int(k.shape[0]), int(v.shape[0])}  # (fp8 [rows, heads, dim], either layout)
             w = int(attn.sliding_window_size or -1)
             self.windows.append(w if w > 0 else 0)
         # a head-major full pool ([head][row][dim] storage, seen as [row][head][dim]): its rows (the
@@ -1436,6 +1443,21 @@ class MuseMonoRunner:
                 f"Muse Spark: the sliding layers' KV buffers mix layouts / sizes {sorted(hs_rows)}"
             )
         self.swa_rows = hs_rows.pop() if hs_rows else 0
+        # K1, K1T and the L0 table front store a layer's fp8 KV through one buffer resource at a u32 byte offset:
+        # (head rows + slot) HEAD_DIM + d on a head-major pool, (slot heads + head) HEAD_DIM + d on NHD. A layer's
+        # buffer past 2^32 bytes would wrap silently, so it is refused (TP 8: 2 heads x 64 B a row, at most 2^25 rows)
+        rows_max = (1 << 32) // (LOCAL_KV_HEADS * HEAD_DIM)
+        over = sorted(r for r in all_rows if r > rows_max)
+        if over:
+            raise RuntimeError(
+                f"Muse Spark: KV buffers of {over} rows exceed the kernels' u32 byte offsets (at most {rows_max} rows "
+                f"of {LOCAL_KV_HEADS} heads x {HEAD_DIM} B)"
+            )
+        if self.kv_rows or self.swa_rows:
+            logging.getLogger(__name__).info(
+                "Muse Spark KV head-major: full kv_rows %d, sliding swa_rows %d (at most %d rows)",
+                self.kv_rows, self.swa_rows, rows_max,
+            )  # fmt: skip
         self.swa_map = pool.full_to_swa_index_mapping
         self.backend, self.pool = backend, pool
         if self.tpx and self.tpx_w is None:

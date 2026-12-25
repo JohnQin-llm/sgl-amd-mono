@@ -545,6 +545,17 @@ class Mailbox:
         ]
         return fx.Vector.from_elements([w[q] for w, (_, _, n) in zip(ws, specs) for q in range(2 * n)], fx.Int32)
 
+    def poll_issue_lane(self, a, i, active):
+        """``poll_issue_masked([(a, i, 1)])`` issued by every lane with no branch (so its words live past any ``if``):
+        a lane that is not ``active`` reads past the buffer (no memory traffic) and must not wait on the words.
+        ``poll_wait_masked([(a, i, 1)], words)`` on the active lanes checks them. The base stays uniform: a per-lane
+        base would make the buffer resource divergent (a waterfall loop whose s_wait_loadcnt 0 drains the round)."""
+        _site("poll", [(a, i, 1)], "poll_issue_lane")
+        off = active.select(fx.Int32(i) * 2, fx.Int32(MASK_OOB // 4))
+        return fx.Vector(
+            bo.buffer_load(rsrc(a.value, MASK_OOB), off, vec_width=2, dtype=T.i32, cache_modifier=_SCOPE_CM[a.space])
+        )
+
     def poll_wait_masked(self, specs, first, gap=1, limit=POLL_MAX):
         """``poll_masked(specs)`` from the words ``poll_issue_masked(specs)`` returned: the re-polls load
         only the specs still stale."""
@@ -638,6 +649,66 @@ class Mailbox:
         for _, _, n in specs:
             outs.append([v[e + q] for q in range(n)])
             e += n
+        return outs
+
+    def poll_sent_words_pipe(self, specs, rearm=True, gap=1, limit=POLL_MAX):
+        """``poll_sent_words(specs)`` with two rounds in flight (``_spin_masked_pipe``, as ``poll_masked_pipe`` for
+        tagged pairs): the state between rounds is the specs' words and a done-spec bit mask (one word). The same
+        words: a spec's words are taken from the first round that holds none SENT. Re-armed after unless ``rearm``
+        is off (the last round may still be in flight then: its loads are dead, and a re-arm store after it only
+        has to precede this thread's next release, as ``poll_sent_words``')."""
+        _site("poll", specs, "poll_sent_words_pipe")
+        assert 0 < len(specs) <= min(limit, 31), len(specs)
+        spaces = {a.space for a, _, _ in specs}
+        assert len(spaces) == 1, f"one poll batch spans {spaces}"
+        cm = _SCOPE_CM[spaces.pop()]
+        bases = [a.value for a, _, _ in specs]
+        assert all(n in (1, 2, 4) for _, _, n in specs), specs
+        nv = sum(n for _, _, n in specs)
+        full = (1 << len(specs)) - 1
+        sent = fx.Int32(SENT)
+
+        def issue(k):
+            ws = []
+            for s, (b, (_, i, n)) in enumerate(zip(bases, specs)):
+                off = fx.Int32(i)
+                if const_expr(k is not None):
+                    off = ((k[nv] & (1 << s)) != 0).select(fx.Int32(MASK_OOB // 4), off)
+                r = bo.buffer_load(rsrc(b, MASK_OOB), off, vec_width=n, dtype=T.i32, cache_modifier=cm)
+                if const_expr(n == 1):
+                    ws.append(fx.Int32(r))
+                else:
+                    r = fx.Vector(r)
+                    ws += [r[q] for q in range(n)]
+            return fx.Vector.from_elements(ws, fx.Int32)
+
+        def merge(k, f):
+            vals, mask, v = [], fx.Int32(0), 0
+            for s, (_, _, n) in enumerate(specs):
+                cur = f[v] != sent
+                for q in range_constexpr(1, n):
+                    cur = cur & (f[v + q] != sent)
+                if const_expr(k is None):
+                    vals += [f[v + q] for q in range(n)]
+                else:
+                    had = (k[nv] & (1 << s)) != 0  # a spec done in k keeps k's words (f skipped it)
+                    vals += [had.select(k[v + q], f[v + q]) for q in range(n)]
+                mask = mask | cur.select(fx.Int32(1 << s), fx.Int32(0))
+                v += n
+            if const_expr(k is not None):
+                mask = mask | k[nv]
+            return fx.Vector.from_elements(vals + [mask], fx.Int32)
+
+        def pending(k):
+            return k[nv] != full
+
+        k = _spin_masked_pipe(issue, merge, pending, self._gap(specs, gap))
+        if const_expr(rearm):
+            self.rearm_sent_words(specs)
+        outs, v = [], 0
+        for _, _, n in specs:
+            outs.append([k[v + q] for q in range(n)])
+            v += n
         return outs
 
     def rearm_sent_words(self, specs):
