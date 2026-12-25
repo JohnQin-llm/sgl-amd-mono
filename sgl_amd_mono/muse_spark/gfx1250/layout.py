@@ -51,6 +51,30 @@ K1_XMB_PAIRS = MAX_TOKENS * HIDDEN // 2  # a copy of the K1_XDAF x pairs
 # (``arm_sent_regions`` on the K1 scratch). Same words: bitwise to ATTNX_RTE.
 ATTNX_OGS = os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_OGS", "0") == "1"
 OGS_WORDS = MAX_TOKENS * Q_K // 2  # (ATTNX_OGS) one parity's og words
+# SGLANG_AMD_MONO_MUSE_CRFIX_PSN (CRFIX 12-25; default 0): a merged launch's K1 hands its K parts' fp32 partials to the
+# head / gate tasks as plain words in a sentinel region (``k1_psn_s``: [parity][part][token][QKVG_ROWS] words, SENT = all
+# ones; half a tagged pair's bytes), parity = K1's layer & 1. The tasks poll them (two rounds in flight), sum in slot
+# order as today, and clear what they read back to SENT after their outputs and k1_done (s_wait_storecnt 0 before exit).
+# The host arms the region once (``arm_sent_regions``). The standalone K1 and the L0 table front keep the tagged pairs.
+K1_PSN = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_PSN", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_NEXTL_QP bit 1 (NEXTL QP; with NEXTL_FD; layer.NEXTL_QP is the same knob): the q head tasks also
+# store their q rows as tagged pairs (``k1_qp``: [token][Q_K / 2] words, one pair a word, the K1's tag), which an F-d
+# consumer's attention polls instead of the q head tasks' k1_done flags + a separate Q load
+K1_QP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_QP", "0")) & 1 == 1
+# SGLANG_AMD_MONO_MUSE_NEXTL_QP bit 4 (NEXTL KVP; with NEXTL_FD): the k / v head tasks also store the step's new tokens'
+# fp8 K / V words (stage_head's fp8_pack4 words, as the cache holds them) as tagged pairs (``k1_kvp``, the K1's tag):
+# head-major [kv head][K, V][token][HEAD_DIM / 4 words], one pair a word (a token's 16 pairs = one 128 B line). An F-d
+# consumer's attention takes the new keys' rows from them instead of waiting for the k / v flags (the cache append and
+# the flags stay, for the later reads). ``kvp_word`` is the index both sides use.
+K1_KVP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_QP", "0")) & 4 == 4
+KVP_WORDS = LOCAL_KV_HEADS * 2 * MAX_TOKENS * (HEAD_DIM // 4)  # 4096 at TP8: 32 KB of pairs
+
+
+def kvp_word(kvh, is_v, tk, d0):
+    """(NEXTL KVP) the k1_kvp word of kv head ``kvh``'s K (``is_v`` 0) or V (1) dims d0 .. d0 + 3 (fp8) of token ``tk``."""
+    return ((kvh * 2 + is_v) * MAX_TOKENS + tk) * (HEAD_DIM // 4) + d0 // 4
+
+
 K1_XSN_WORDS = MAX_TOKENS * HIDDEN // 2  # (NEXTL_XS) one (parity, die) copy of the x words
 
 # ---------------------------------------------------------------- K1 (pre_attn)
@@ -77,6 +101,7 @@ def _k1_split():
 K_PARTS, G_TILES = _k1_split()  # a task: G_TILES row tiles x one K part, one a CTA
 G_ROWS = G_TILES * ROWS
 PARTS = K_PARTS  # partial slots a (token, row)
+PSN_WORDS = PARTS * MAX_TOKENS * QKVG_ROWS  # (CRFIX_PSN) one parity's partial words
 K_PART = HIDDEN // K_PARTS
 K_PER_WAVE = K_PART // WAVES  # each wave's contiguous K range of a part
 K_STEPS = K_PER_WAVE // K_STEP  # WMMAs a wave a (row tile, token tile)
@@ -123,7 +148,10 @@ def k1_scratch_layout() -> dict:
         ]
         + ([("k1_xmb", K1_XREP * K1_XMB_PAIRS)] if K1_XDAF else [])
         + ([("k1_xsn_s", 4 * K1_XSN_WORDS // 2)] if K1_XSN else [])  # (NEXTL_XS) 2 parities x 2 dies of words, in pairs
-        + ([("k1_ogs_s", 2 * OGS_WORDS // 2)] if ATTNX_OGS else []),  # (ATTNX_OGS) 2 parities of og words, in pairs
+        + ([("k1_ogs_s", 2 * OGS_WORDS // 2)] if ATTNX_OGS else [])  # (ATTNX_OGS) 2 parities of og words, in pairs
+        + ([("k1_psn_s", 2 * PSN_WORDS // 2)] if K1_PSN else [])  # (CRFIX_PSN) 2 parities of partial words, in pairs
+        + ([("k1_qp", MAX_TOKENS * Q_K // 2)] if K1_QP else [])  # (NEXTL QP) the q rows as pairs, one a word
+        + ([("k1_kvp", KVP_WORDS)] if K1_KVP else []),  # (NEXTL KVP) the new tokens' fp8 K / V words as pairs
         align=256,
     )
 

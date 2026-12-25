@@ -58,7 +58,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     release_stores,
     step_tag,
 )
-from sgl_amd_mono.muse_spark.gfx1250.layer import NEXTL, k1_ogs_task_rearm, k1_xs_rearm
+from sgl_amd_mono.muse_spark.gfx1250.layer import NEXTL, NEXTL_QP, k1_ogs_task_rearm, k1_xs_rearm
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
     ATTNX_OGS,
     ELEMS,
@@ -94,6 +94,7 @@ class K1TBuild(msgspec.Struct, frozen=True):
     nextl: bool = bool(NEXTL)  # (NEXTL F-d) device-scope outputs, the stream on the task CTAs, k1_done flags
     xsn: bool = K1_XSN  # (NEXTL BND-XS) the step-start re-arm of the sentinel x copy (layer.k1_xs_rearm)
     axo: bool = ATTNX_OGS  # (ATTNX_OGS) the first layer's og sentinel parity re-armed (layer.k1_ogs_task_rearm)
+    qp: int = NEXTL_QP & 1  # (NEXTL QP bit 1) the q rows also as tagged pairs (``k1_qp``), as a standalone K1's
 
 
 def k1t_takes_k1_state() -> bool:
@@ -144,6 +145,7 @@ def _head_task(c, h):
     col = is_q.select(h * HEAD_DIM, kv_head * HEAD_DIM) + d0
     KV_ROWS, SWA_ROWS, KV5 = c["kv_rows"], c["swa_rows"], c["kv5d"]
     DEV = c.get("dev", False)  # (NEXTL F-d) device-scope stores, as stage_head's dev_store
+    QPON = c.get("qp_on", False)  # (NEXTL QP bit 1) the q rows also as tagged pairs
     cmk = {"cache_modifier": CM_DEV} if DEV else {}
     gstore = gstore_dev if DEV else gstore_raw
     for p in range_constexpr(token_passes(S)):
@@ -201,6 +203,10 @@ def _head_task(c, h):
             vec = fx.Vector.from_elements(out, fx.Float32).to(fx.BFloat16)
             if is_q:
                 bo.buffer_store(vec, rsrc(a["q_out"]), tk * Q_K + h * HEAD_DIM + d0, **cmk)
+                if const_expr(QPON):
+                    # (NEXTL QP bit 1) the same 4 bf16 as 2 tagged pairs (pre_attn.stage_head's form)
+                    qw = vec.bitcast(fx.Int32)
+                    c["put_words"](c["qp"], (tk * Q_K + h * HEAD_DIM + d0) // 2, [qw[0], qw[1]])
             else:
                 if is_k:
                     bo.buffer_store(vec, rsrc(a["k_out"]), tk * KV_K + kv_head * HEAD_DIM + d0)
@@ -327,6 +333,7 @@ def build_k1t(key: K1TBuild):
         **({"nx": 1} if key.nextl else {}),
         **({"xs": 1} if key.xsn else {}),
         **({"axo": 1} if key.axo else {}),
+        **({"qp": 1} if key.qp else {}),
     )
     keyed = key_tuple(key, SOURCES)
     ntask = HEAD_TASKS + GATE_TASKS
@@ -354,6 +361,10 @@ def build_k1t(key: K1TBuild):
             c["put"] = mb.put
             c["done"] = sreg(scratch, layout["k1_done"][0], "k1_done")
             c["dev"] = key.nextl
+            if const_expr(key.qp):
+                c["put_words"] = mb.put_words  # (NEXTL QP bit 1) layer 0's q rows as tagged pairs too
+                c["qp"] = sreg(scratch, layout["k1_qp"][0], "k1_qp")
+                c["qp_on"] = True
             if const_expr(key.xsn):
                 k1_xs_rearm(c, scratch, layout, layer, tokens)
             if const_expr(key.axo):
