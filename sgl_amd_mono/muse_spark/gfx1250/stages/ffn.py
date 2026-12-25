@@ -1420,6 +1420,84 @@ def plan_buddy_map_reg(c, p_ids, PICKS: int, local_start):
     return am_l, base_l
 
 
+# SGLANG_AMD_MONO_K3_BUD2=1 (buddy builds with ``K3_PLANREG`` at one round of experts a home, EP8; default 0; read at
+# import, not in a key: a cache dir an arm): this rank owns experts of two homes only, its own and rank r - 1's, so the
+# owner map keeps those two words; ``plan_buddy_map_reg`` derives all eight homes' in turn, each round's base from the
+# round before (a dependent chain on the layer's critical path: the plan step 1.5 us against 0.4 without buddy, the
+# same with wave 0 alone computing it). Same moves, slots and ``BUD_RAW`` words: bitwise.
+K3_BUD2 = os.environ.get("SGLANG_AMD_MONO_K3_BUD2", "0") == "1"
+assert not K3_BUD2 or (K3_PLANREG and LOCAL_EXPERTS == WAVE), "K3_BUD2: K3_PLANREG, 32 experts a rank"
+
+
+@flyc.jit
+def plan_buddy_map_two(c, p_ids, PICKS: int, local_start):
+    """(``K3_BUD2``) ``plan_buddy_map_reg``'s map as the two homes this rank takes experts of: (home, the home before
+    it, their owned masks, their first slots, the owned count), uniform; ``BUD_RAW`` written by wave 0."""
+    lane, wave, cnt_of = c["lane"], c["wave"], c["cnt_of"]
+    NP = EXPERTS // LOCAL_EXPERTS
+    gids = [fx.max(fx.min(p_ids[rr], fx.Int32(EXPERTS - 1)), fx.Int32(0)) for rr in range(cdiv(PICKS, WAVE))]
+    gval = [(fx.Int32(rr * WAVE) + lane) < PICKS for rr in range(len(gids))]
+    bits = [gval[rr].select(fx.Int32(1) << (gids[rr] & 31), fx.Int32(0)) for rr in range(len(gids))]
+    ms = []
+    for i in range_constexpr(NP):
+        w = fx.Int32(0)
+        for rr in range_constexpr(len(gids)):
+            w = w | ((gids[rr] >> 5) == i).select(bits[rr], fx.Int32(0))
+        ms.append(uniform(butterfly(w, WAVE_OFFSETS, bor)))
+    n = [uniform(popcount(m)) for m in ms]
+    tot = _tfold(n, lambda p, q: p + q)
+    cap = fx.min((tot + (NP - 1)) // NP + lane, _tfold(n, fx.max))
+    a = fx.Int32(0)
+    x = []  # (x[r]: home r's moves to rank r + 1 under rank 0's intake a, as ``plan_buddy_map_reg``)
+    for it in range_constexpr(BUD_ITS_REG):
+        x = []
+        prev = a
+        for r in range_constexpr(NP):
+            prev = fx.max(n[r] + prev - cap, fx.Int32(0))
+            x.append(prev)
+        if const_expr(it < BUD_ITS_REG - 1):
+            a = fx.max(a, x[NP - 1])
+    ok = (x[0] <= n[0]) & (a <= n[NP - 1]) & (x[NP - 1] <= a)
+    for r in range_constexpr(1, NP - 1):
+        ok = ok & (x[r] <= n[r])
+    feas = ballot(ok)
+    first = uniform(popcount((feas & (fx.Int64(0) - feas)) - fx.Int64(1)))
+    some = feas != fx.Int64(0)
+    sel = fx.min(first, fx.Int32(WAVE - 1))
+    home = uniform(local_start // LOCAL_EXPERTS)
+    bhome = uniform((home + (NP - 1)) % NP)
+    mv = x[: NP - 1] + [a]
+    m_o, m_b, n_o, n_b, x_o, x_b = ms[0], ms[0], n[0], n[0], mv[0], mv[0]
+    for i in range_constexpr(1, NP):
+        m_o, n_o, x_o = (home == i).select(ms[i], m_o), (home == i).select(n[i], n_o), (home == i).select(mv[i], x_o)
+        m_b, n_b, x_b = (bhome == i).select(ms[i], m_b), (bhome == i).select(n[i], n_b), (bhome == i).select(mv[i], x_b)
+    keep_o = n_o - some.select(read_lane_i32(x_o, sel), fx.Int32(0))
+    keep_b = n_b - some.select(read_lane_i32(x_b, sel), fx.Int32(0))
+    low = (fx.Int32(1) << lane) - 1
+    own = (((m_o >> lane) & 1) != 0) & (popcount(m_o & low) < keep_o)
+    bud = (((m_b >> lane) & 1) != 0) & (popcount(m_b & low) >= keep_b)
+    am_o = uniform(fx.Int32(ballot(own)))
+    am_b = uniform(fx.Int32(ballot(bud)))
+    c_o, c_b = uniform(popcount(am_o)), uniform(popcount(am_b))
+    # (slots in global expert order: the home before this one comes first, but rank 0's is the last home)
+    b_o = (home == 0).select(fx.Int32(0), c_b)
+    b_b = (home == 0).select(c_o, fx.Int32(0))
+    if (wave == 0) & own:
+        fx.ptr_store(lane, cnt_of + (BUD_RAW + fx.min(b_o + popcount(am_o & low), fx.Int32(LOCAL_EXPERTS - 1))))
+    if (wave == 0) & bud:
+        fx.ptr_store(LOCAL_EXPERTS + lane, cnt_of + (BUD_RAW + fx.min(b_b + popcount(am_b & low), fx.Int32(LOCAL_EXPERTS - 1))))  # fmt: skip
+    return home, bhome, am_o, am_b, b_o, b_b, c_o + c_b
+
+
+def bud_slot_two(m, gid):
+    """(``K3_BUD2``) ``bud_slot`` on ``plan_buddy_map_two``'s two words."""
+    home, bhome, am_o, am_b, b_o, b_b, _ = m
+    i, b = gid >> 5, gid & 31
+    hit_o = i == home
+    am, bs = hit_o.select(am_o, am_b), hit_o.select(b_o, b_b)
+    own = (hit_o | (i == bhome)) & (((am >> b) & 1) != 0)
+    return own.select(bs + popcount(am & ((fx.Int32(1) << b) - 1)), fx.Int32(-1))
+
 def bud_slot(am_l, base_l, gid):
     """(``K3_PLANREG``) expert ``gid``'s local slot under ``plan_buddy_map_reg``'s (am, base), or -1 (not owned):
     its round's mask and base picked by selects (gid / WAVE varies across lanes)."""
@@ -1558,6 +1636,8 @@ def stage_plan(c):
             bp = c.get("bud_plan")  # (K3_MASKF: the mask-first prologue's map, from the same staged picks)
             if const_expr(bp is not None):
                 bud_am, bud_base = bp
+            elif const_expr(K3_BUD2):
+                bud_two = plan_buddy_map_two(c, p_ids, PICKS, local_start)
             else:
                 bud_am, bud_base = plan_buddy_map_reg(c, p_ids, PICKS, local_start)
         else:
@@ -1570,7 +1650,9 @@ def stage_plan(c):
         p = rr * WAVE + lane
         if const_expr(buddy):
             gid = fx.max(fx.min(p_ids[rr], fx.Int32(EXPERTS - 1)), fx.Int32(0))
-            if const_expr(K3_PLANREG):
+            if const_expr(K3_BUD2):
+                le = bud_slot_two(bud_two, gid)
+            elif const_expr(K3_PLANREG):
                 le = bud_slot(bud_am, bud_base, gid)
             else:
                 le = fx.ptr_load(cnt_of + (BUD_MAP + gid))
@@ -1604,7 +1686,8 @@ def stage_plan(c):
         # below assigns n_tiles / e / er, which FlyDSL would then yield from before it)
         assert SLOTS % WAVE == 0, SLOTS
         if const_expr(buddy):
-            nt_r = bud_base[-1] + uniform(popcount(bud_am[-1]))  # (the owned slots: 0 .. nt_r - 1)
+            # (the owned slots: 0 .. nt_r - 1)
+            nt_r = bud_two[-1] if K3_BUD2 else bud_base[-1] + uniform(popcount(bud_am[-1]))
             for er_r in range_constexpr(SLOTS // WAVE):
                 e_r = er_r * WAVE + lane
                 if (wave == 0) & ((e_r < nt_r) | (e_r == 0)):

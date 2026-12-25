@@ -91,8 +91,16 @@ _STREAM = fx.Stream(None)
 # the draft's s_sleep between re-polls (``Mailbox`` gaps; ``device``'s are the target's): of the words other
 # GPUs push (PEER_GAP) and of this GPU's flags (DEV_GAP), from an npes 4 sweep of D-draft at 8 and 16 rows
 # (a device gap under 16: slower, the flags every CTA polls)
-PEER_GAP = 8
-DEV_GAP = 16
+# SGLANG_AMD_MONO_DRAFT_PEER_GAP / _DRAFT_DEV_GAP override them (read at import, not in a key: a cache dir an arm)
+PEER_GAP = int(os.environ.get("SGLANG_AMD_MONO_DRAFT_PEER_GAP", "8"))
+DEV_GAP = int(os.environ.get("SGLANG_AMD_MONO_DRAFT_DEV_GAP", "16"))
+# SGLANG_AMD_MONO_DRAFT_IPF_KB=<kb> (default 0: off): D-draft's waits prefetch the next kb KB of code into the I$ before
+# their first poll, as the merged layer's do (`device.IPF` with PFEN: MODE.SCALAR_PREFETCH_EN set at entry, every
+# window checked against the kernel's end). D-draft's layer loop is ~100 KB of code, past the I$: every layer fetches
+# it again. SGLANG_AMD_MONO_DRAFT_NOVOPD=1: D-draft compiled without VOPD pairing (`device.NOVOPD`). Both bitwise.
+DRAFT_IPF_KB = int(os.environ.get("SGLANG_AMD_MONO_DRAFT_IPF_KB", "0"))
+assert DRAFT_IPF_KB % 4 == 0 and 0 <= DRAFT_IPF_KB <= 32, DRAFT_IPF_KB
+DRAFT_NOVOPD = os.environ.get("SGLANG_AMD_MONO_DRAFT_NOVOPD", "0") == "1"
 
 # ---------------------------------------------------------------- the draft's shapes (a rank of a TP group)
 TP_SIZES = (4, 8)  # the TP degrees the draft kernels build for

@@ -56,13 +56,14 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common import sync as csync
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250 import draft_attn as DA
 from sgl_amd_mono.muse_spark.gfx1250 import draft_attn_half as DH
 from sgl_amd_mono.muse_spark.gfx1250 import draft_mlp as D
 from sgl_amd_mono.muse_spark.gfx1250.config import LAYER_SLOTS, MAX_TOKENS
-from sgl_amd_mono.muse_spark.gfx1250.device import poll_flags
+from sgl_amd_mono.muse_spark.gfx1250.device import poll_flags, prefetch_enable
 
 BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
@@ -433,6 +434,9 @@ def build_ddraft(key: DDraftBuild):
         flags: Int64, rank: Int32, epoch: Int64, w_final: Int64,
     ):  # fmt: skip
         with guard.scope(launch_guard(epoch, sym_post, peers_post, rank)):
+            if D.DRAFT_IPF_KB:  # (the waits' I$ prefetch windows while this body traces)
+                prefetch_enable()
+                csync.IPF_KB[0], csync.IPF_GUARD[0] = D.DRAFT_IPF_KB, True
             lds = fx.SharedAllocator().allocate(Lds)
             # the step, read once (the final norm moves the epoch word on in the launch);
             # a plain load: an earlier launch or the host wrote it, and every CTA reads
@@ -461,6 +465,7 @@ def build_ddraft(key: DDraftBuild):
                 run_table_layer(key, lds, a, ep, i)
             if w_final != 0:
                 stage_final_norm(key, lds, a, epoch, ep, w_final)
+            csync.IPF_KB[0], csync.IPF_GUARD[0] = 0, False
 
     @flyc.jit
     def launch(
@@ -482,4 +487,6 @@ def build_ddraft(key: DDraftBuild):
             sym_mlp, peers_mlp, flags, rank, epoch, w_final,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
+    if D.DRAFT_NOVOPD:
+        launch = flyc.compile[{"llvm_options": {"amdgpu-enable-vopd": False}}](launch)
     return launch
