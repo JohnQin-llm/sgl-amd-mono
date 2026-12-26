@@ -1696,6 +1696,8 @@ def run_kattn(c, o_flag=None):
         if const_expr(K1W is not None):
             k1_first = (job == bid) if first is None else first  # (B1 v1) this CTA's first task: the K1 wait inside it
             k1_old = (c_lo + 1) * CHUNK <= ctx  # its head chunk ends before the step's new keys
+            if const_expr(FL):  # (NEXTL_FDF) a live task's RD head chunks, their page ids in registers
+                k1_old = use_reg & (c_lo < c_hi) & (fx.min(c_lo + RD, c_hi) * CHUNK <= ctx)
         if const_expr(QDMA and not QH and QP):
             pass  # (NEXTL QP) every task's Q comes from the pairs, below (``qp_stage``)
         elif const_expr(QDMA and not QH):
@@ -1840,6 +1842,25 @@ def run_kattn(c, o_flag=None):
                 qp_finish()
                 if k1_first & ~k1_old:
                     issue_head(c_lo, c_lo)
+        elif const_expr(K1W is not None and FL):
+            # (NEXTL_FDF) the first task: its old head chunks' copies, the K1 wait, Q, else the head chunks' copies after
+            # it; any later task: Q (above), its head chunks' copies, as without the wait
+            assert not (PRE_IN or KV5 or RG2) and K1P is None, "k1_wait: the fp8 full-only build"
+            if k1_first & k1_old:
+                issue_head(c_lo, fx.min(c_lo + IDS_CHUNKS, c_hi) - 1)
+            if k1_first:
+                K1W()
+                if tid < NTT * 16 * HEAD_DIM // 8:
+                    q_el1 = (r * QL + q_r // GQA) * Q_K + (h * GQA + q_r % GQA) * HEAD_DIM + q_d0
+                    async_copy16(
+                        fx.Int64(a["q"]) + fx.Int64(q_el1 * 2),
+                        fx.Int32(llvm.ptrtoint(T.i32, qs.llvm_ptr)) + ((i_t * 16 + q_row) * Q_PITCH + q_d0) * 2,
+                        Q_CM,
+                    )
+            if (n_blk > 0) & ~(k1_first & k1_old):
+                if stage_ids:
+                    stage_block(c_lo)
+                issue_head(c_lo, fx.min(c_lo + IDS_CHUNKS, c_hi) - 1)
         elif const_expr(K1W is not None):
             # (B1 v1, SL) the first task: an old head chunk's copies, the K1 wait, Q, else the head chunk's copies;
             # any later task: Q (above), its head chunk's copies, as without the wait
