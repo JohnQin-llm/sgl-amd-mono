@@ -2507,7 +2507,7 @@ def passes_first(c):
     return job, descs
 
 
-# ---------------------------------------------------------------- the pooler / router fold (K2Build.fold, TP4)
+# ---------------------------------------------------------------- the pooler / router fold (K2Build.fold, TP4 / TP8)
 # alpha, beta and pre_w are per-channel weights and rstd (the post norm) / rstd2 (the pre-FFN norm) per-token
 # scalars, so the pooler and router GEMVs fold into the o GEMV's all-reduce (tp4mono/kwork/fold64.py):
 #
@@ -2528,6 +2528,16 @@ FOLD_C_BYTES = MOE_HIDDEN * Q_K * 2  # fold_w: C_r (bf16 [MOE_HIDDEN][Q_K]), the
 FOLD_A_BYTES = EXPERTS * Q_K * 4  # A_r (fp32 [EXPERTS][Q_K]), then W_r[K_r]^T (fp32 [EXPERTS][Q_K])
 FOLD_BYTES = FOLD_C_BYTES + 2 * FOLD_A_BYTES  # a layer's fold weights a rank
 FOLD_MAX = 16  # rows a fold build at most
+# a thread takes four k of the rank's K slice: at TP 8 (Q_K = 1024) the first FOLD_KT threads hold them all; the others
+# repeat the last one's loads and stores (the same bytes to the same place) and add 0 to a fold dot (``fold_vec``)
+FOLD_KT = Q_K // 4
+
+
+def fold_kt(tid):
+    """The four-k item of thread ``tid`` in the rank's K slice."""
+    return tid if FOLD_KT == THREADS else fx.min(tid, fx.Int32(FOLD_KT - 1))
+
+
 # SGLANG_AMD_MONO_MUSE_FOLD_PSE=1 (A/B probe, fold builds only; read at import, not in a key: a cache dir an arm): the
 # stream terms (Ps of pooler row tiles, Rs of experts) on the CTAs PSE0 .. PSE0 + BLOCKS / 2 - 1 only, two a CTA
 # (CTA b: tiles / experts 2 (b - PSE0), + 1), which a sliding layer's attention leaves idle (an 8-row sliding layer's
@@ -2686,16 +2696,17 @@ assert not FOLD_PSE or (2 * (BLOCKS // 2) == MOE_HIDDEN // ROWS == EXPERTS and A
 
 
 def fold_ok(tokens: int, npes: int) -> bool:
-    """Whether a K2Build.fold build exists at ``tokens`` rows on an ``npes``-way group: TP4, 2 .. FOLD_MAX rows (no
+    """Whether a K2Build.fold build exists at ``tokens`` rows on an ``npes``-way group: TP4 / TP8, 2 .. FOLD_MAX rows (no
     boundary-only CTAs), a pooler row tile, an expert and a thread's four k of the rank's K slice a CTA."""
     return (
-        TP == 4
-        and npes == 4
+        TP in (4, 8)
+        and npes == TP
         and 2 <= tokens <= FOLD_MAX
         and not a_split(tokens)
         and BLOCKS == MOE_HIDDEN // ROWS == EXPERTS
         and Q_K * npes == HIDDEN
-        and Q_K == 4 * THREADS
+        and FOLD_KT <= THREADS
+        and FOLD_KT % WAVE == 0
     )
 
 
@@ -2909,12 +2920,12 @@ def ra_ogs(c):
     S, tid = c["S"], c["tid"]
     if const_expr(c["og_tag"]):
         og = og_base(c)  # (device.K2_OGR)
-        specs = [(og, t * (Q_K // 2) + 2 * tid, 2) for t in range(S)]
+        specs = [(og, t * (Q_K // 2) + 2 * fold_kt(tid), 2) for t in range(S)]
         ws = c.get("poll_og", c["poll_masked"])(specs, limit=len(specs), first_cm=0)
     else:
         ws = []
         for t in range(S):
-            v = fx.Vector(bo.buffer_load(rsrc(c["args"]["o"]), t * (Q_K // 2) + 2 * tid, vec_width=2, dtype=T.i32, cache_modifier=CM_DEV))  # fmt: skip
+            v = fx.Vector(bo.buffer_load(rsrc(c["args"]["o"]), t * (Q_K // 2) + 2 * fold_kt(tid), vec_width=2, dtype=T.i32, cache_modifier=CM_DEV))  # fmt: skip
             ws.append([fx.Int32(v[0]), fx.Int32(v[1])])
     ogs = []
     for t in range(S):
@@ -2996,7 +3007,10 @@ def fold_vec(c, w4, rows, region, push=True):
     ps = []
     for t in range_constexpr(S):
         r = rows[t]
-        ps.append(w4[0] * r[0] + w4[1] * r[1] + w4[2] * r[2] + w4[3] * r[3])
+        p = w4[0] * r[0] + w4[1] * r[1] + w4[2] * r[2] + w4[3] * r[3]
+        if const_expr(FOLD_KT < THREADS):
+            p = (tid < FOLD_KT).select(p, fx.Float32(0.0))
+        ps.append(p)
     ws = [butterfly(p, WAVE_OFFSETS) for p in ps]
     if lane == 0:
         for t in range_constexpr(S):
@@ -3048,8 +3062,9 @@ def stage_fold_pre(c, descs):
     the branch's end), at a CU's HBM share."""
     S, tid, xs = c["S"], c["tid"], c["xs"]
     a = c["args"]
-    wr = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), c["bid"] * Q_K + 4 * tid, 4)
-    k = c["rank"] * Q_K + 4 * tid
+    kt = fold_kt(tid)
+    wr = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), c["bid"] * Q_K + 4 * kt, 4)
+    k = c["rank"] * Q_K + 4 * kt
     al = ld_f32(a["alpha"], k, 4)
     pw = ld_bf(a["pre_w"], k, 4)
     sts = [ld_f32(a["res"], t * HIDDEN + k, 4, c["res_cm"]) for t in range(S)]
@@ -3060,14 +3075,14 @@ def stage_fold_pre(c, descs):
     ss = [[(al[q] * sts[t][q]) * pw[q] for q in range(4)] for t in range(S)]
     if const_expr(not OGREG):
         for t in range_constexpr(S):
-            fx.ptr_store(fx.Vector.from_elements([bf16_pair(ss[t][0], ss[t][1]), bf16_pair(ss[t][2], ss[t][3])], fx.Float32), xs + (t * og_pitch(c) + 2 * tid))  # fmt: skip
+            fx.ptr_store(fx.Vector.from_elements([bf16_pair(ss[t][0], ss[t][1]), bf16_pair(ss[t][2], ss[t][3])], fx.Float32), xs + (t * og_pitch(c) + 2 * kt))  # fmt: skip
     region = c["sy"]["k2s_s"][0]
     rs = fold_vec(c, wr, ss, region, push=False)  # (its barrier: the s rows are in ``xs``)
     stamp(c, 4)  # (fold) Rs summed
     fold_tile(c, descs, 0, s_frags(c, sfl) if const_expr(OGREG) else fold_xbs(c), region, 26, issued=O_KH, refill=False)  # (stamps 26, 27)  # fmt: skip
     fold_vec_push(c, rs, region)
     stamp(c, 5)  # (fold) the stream terms pushed
-    async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * tid) * 4), lds_addr(c["aw"]) + 16 * tid)  # fmt: skip
+    async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * kt) * 4), lds_addr(c["aw"]) + 16 * kt)  # fmt: skip
     for it in range_constexpr(O_KH, min(len(descs), c["ring_n"] + O_KH)):
         ring_copy(c, it, descs[it])
     rocdl.sched_barrier(0)
@@ -3089,9 +3104,10 @@ def stage_fold_ps2(c, odescs=None, hold=False):
     NO = fold_early_n(c) if odescs is not None else 0
     seq = odescs is not None and FOLD_EARLY_MODE == 2  # Ps's row tiles one after the other in slots NO ..
     assert c["ring_n"] >= (O_KH if seq else NP) + NO, c["ring_n"]
-    wr0 = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), j0 * Q_K + 4 * tid, 4)
-    wr1 = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), (j0 + 1) * Q_K + 4 * tid, 4)
-    k = c["rank"] * Q_K + 4 * tid
+    kt = fold_kt(tid)
+    wr0 = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), j0 * Q_K + 4 * kt, 4)
+    wr1 = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), (j0 + 1) * Q_K + 4 * kt, 4)
+    k = c["rank"] * Q_K + 4 * kt
     al = ld_f32(a["alpha"], k, 4)
     pw = ld_bf(a["pre_w"], k, 4)
     sts = [ld_f32(a["res"], t * HIDDEN + k, 4, c["res_cm"]) for t in range(S)]
@@ -3110,7 +3126,7 @@ def stage_fold_ps2(c, odescs=None, hold=False):
     ss = [[(al[q] * sts[t][q]) * pw[q] for q in range(4)] for t in range(S)]
     if const_expr(not OGREG):
         for t in range_constexpr(S):
-            fx.ptr_store(fx.Vector.from_elements([bf16_pair(ss[t][0], ss[t][1]), bf16_pair(ss[t][2], ss[t][3])], fx.Float32), xs + (t * og_pitch(c) + 2 * tid))  # fmt: skip
+            fx.ptr_store(fx.Vector.from_elements([bf16_pair(ss[t][0], ss[t][1]), bf16_pair(ss[t][2], ss[t][3])], fx.Float32), xs + (t * og_pitch(c) + 2 * kt))  # fmt: skip
     region = c["sy"]["k2s_s"][0]
     rs0 = fold_vec(c, wr0, ss, region, push=False)  # (its barrier: the s rows are in ``xs``)
     rs1 = fold_vec(c, wr1, ss, region, push=False)
@@ -3158,7 +3174,8 @@ def stage_fold_head(c, descs, skip_o=None, pa=True):
     out already (``stage_fold_ps2``). ``pa`` off (FOLD_PALATE): the o tasks' tiles only (``stage_fold_pa`` later)."""
     a, tid = c["args"], c["tid"]
     if const_expr(pa):
-        async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * tid) * 4), lds_addr(c["aw"]) + 16 * tid)  # fmt: skip
+        kt = fold_kt(tid)
+        async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * kt) * 4), lds_addr(c["aw"]) + 16 * kt)  # fmt: skip
     NO = fold_early_n(c) if const_expr(skip_o is not None) else 0
     if const_expr(skip_o is not None):
         if skip_o == 0:
@@ -3174,7 +3191,8 @@ def stage_fold_pa(c, descs):
     """(FOLD_PALATE) after the og rows: A_r's row bid into ``aw``, then Pa's ring tiles (O_KH O_PER_CTA ..). The o
     tasks' waits (``ring_acc``'s default counts) then also cover ``aw``, issued ahead of Pa's tiles."""
     a, tid = c["args"], c["tid"]
-    async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * tid) * 4), lds_addr(c["aw"]) + 16 * tid)  # fmt: skip
+    kt = fold_kt(tid)
+    async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * kt) * 4), lds_addr(c["aw"]) + 16 * kt)  # fmt: skip
     for it in range_constexpr(O_KH * O_PER_CTA, min(len(descs), c["ring_n"])):
         ring_copy(c, it, descs[it])
     rocdl.sched_barrier(0)
@@ -3193,14 +3211,14 @@ def stage_fold_og(c, descs, it0, ogb=None):
     else:
         ogs = []
         for t in range_constexpr(c["S"]):
-            w = fx.Vector(fx.ptr_load(xs + (t * og_pitch(c) + 2 * tid), result_type=V2F))
+            w = fx.Vector(fx.ptr_load(xs + (t * og_pitch(c) + 2 * fold_kt(tid)), result_type=V2F))
             lo0, hi0 = bf2_f32(fx.Float32(w[0]).bitcast(fx.Int32))
             lo1, hi1 = bf2_f32(fx.Float32(w[1]).bitcast(fx.Int32))
             ogs.append([lo0, hi0, lo1, hi1])
     fold_tile(c, descs, it0, fold_xbs(c) if const_expr(ogb is None) else ogb, region, 28)  # (stamps 28, 29: Pa's WMMAs, its sums)  # fmt: skip
     stamp(c, 30)  # (fold) Pa pushed
     # A_r's row from ``aw`` (its copy went out before the ring's later tiles: Pa's last wait covered it)
-    aw = fx.Vector(fx.ptr_load(c["aw"] + 4 * tid, result_type=fx.Vector.make_type(4, fx.Float32)))
+    aw = fx.Vector(fx.ptr_load(c["aw"] + 4 * fold_kt(tid), result_type=fx.Vector.make_type(4, fx.Float32)))
     fold_vec(c, [fx.Float32(aw[q]) for q in range(4)], ogs, region)
 
 
@@ -3215,7 +3233,7 @@ def stage_fold_og2(c, d8, ogb=None):
     j0 = 2 * (c["bid"] - PSE0)
     NO = O_KH * O_PER_CTA
     assert len(d8) == NO + 2 * O_KH and c["ring_n"] >= NO + O_KH, (len(d8), c["ring_n"])
-    wa = [ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES), (j0 + e) * Q_K + 4 * tid, 4) for e in range(2)]
+    wa = [ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES), (j0 + e) * Q_K + 4 * fold_kt(tid), 4) for e in range(2)]
     for it in range_constexpr(O_KH):  # tile j0 + 1's pieces (slots of the o tiles: the o tasks are done)
         ring_copy(c, NO + O_KH + it, d8[NO + O_KH + it])
     rocdl.sched_barrier(0)
@@ -3225,7 +3243,7 @@ def stage_fold_og2(c, d8, ogb=None):
     else:
         ogs = []
         for t in range_constexpr(c["S"]):
-            w = fx.Vector(fx.ptr_load(xs + (t * og_pitch(c) + 2 * tid), result_type=V2F))
+            w = fx.Vector(fx.ptr_load(xs + (t * og_pitch(c) + 2 * fold_kt(tid)), result_type=V2F))
             lo0, hi0 = bf2_f32(fx.Float32(w[0]).bitcast(fx.Int32))
             lo1, hi1 = bf2_f32(fx.Float32(w[1]).bitcast(fx.Int32))
             ogs.append([lo0, hi0, lo1, hi1])

@@ -542,8 +542,8 @@ class MuseMonoRunner:
         )
 
         why = []
-        if self.npes != 4:
-            why.append(f"a TP {self.npes} group (the fold is built for TP 4)")
+        if self.npes not in (4, 8):
+            why.append(f"a TP {self.npes} group (the fold is built for TP 4 and TP 8)")
         if not SPLIT_BUILDS:
             why.append("SGLANG_AMD_MONO_SPLIT_BUILDS=0 (the fold builds are the split sliding / full ones)")
         if self.loop_verify:

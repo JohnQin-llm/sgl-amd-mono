@@ -349,11 +349,11 @@ assert not K3_BND_LATE or K3_SENT & 2, K3_SENT
 # K1 reads x from the pairs (data as flag), not from ``res``. Saves the wait on the bnd CTAs, which run K1 head tasks
 # next. Bitwise (the same stores). Never in a layer loop (its next layer reads ``res`` in the same launch).
 K3_BND_NOREL = os.environ.get("SGLANG_AMD_MONO_K3_BND_NOREL", "0") == "1"
-# SGLANG_AMD_MONO_MUSE_FOLD (TP4; default "": off; the runner's fold kinds): the peer buffer carries the K2 fold's
+# SGLANG_AMD_MONO_MUSE_FOLD (TP4 / TP8; default "": off; the runner's fold kinds): the peer buffer carries the K2 fold's
 # partial regions (``k2p_s`` / ``k2s_s``, K2Build.fold), after the guard flags that follow the TP4 layout's other
 # regions. Off: the T3 layout. On or off: the same guard flag offset (a build constant), so a non-fold launch's ISA
 # is the T3 layout's
-FOLD_SYM = TP == 4 and os.environ.get("SGLANG_AMD_MONO_MUSE_FOLD", "") != ""
+FOLD_SYM = TP in (4, 8) and os.environ.get("SGLANG_AMD_MONO_MUSE_FOLD", "") != ""
 # SGLANG_AMD_MONO_K3_XFIRST (default 1) / K3_MIDFIRST (TP4; default 0; A/B): a CU's loads queue behind its own earlier async
 # copies (~72 GB/s a CU, the draft agent's node-e probe), so a poll or a staged read issued right behind a ring
 # prologue (16 waves x 8 KB) waits ~1.8 us for it. XFIRST: the ug's x loads (``xq_all_loads``) go out before the ug
