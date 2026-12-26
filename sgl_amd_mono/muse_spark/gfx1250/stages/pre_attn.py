@@ -58,6 +58,7 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
 from sgl_amd_mono.common.sync import MASK_OOB, POLL_MAX, SENT, Mailbox
 from sgl_amd_mono.muse_spark.gfx1250.config import (
+    TP,
     G_OFF,
     HEAD_DIM,
     HIDDEN,
@@ -1356,12 +1357,53 @@ def domh_spread(bid, rot):
     return lo, cnt, kpart, task, d
 
 
-def domh_rows(lo, cnt, d):
-    """(CRFIX_DOMH) the row starts of a CTA's DOMH_MAXT tile slots: die tile i = lo + it of die d is global tile 32 d + i
+DOMHL_CAP = {1: 12, 2: 11}  # (DOMH_LATE) the most die tiles a CTA holds
+DOMHL_MIN = 6  # (DOMH_LATE) a late CTA's tiles where the part's early CTAs can hold the rest
+
+
+@functools.lru_cache(maxsize=None)
+def domh_late_plan(S: int, mode: int):
+    """(build time, DOMH_LATE) (first die tile, tiles) by m = b / 8: ``domh_spread``'s parts (class m & 3), each part's 72 die
+    tiles in m order, the unpool CTAs' (K3's CTA map: m = 0 and unp0 / 8 ..) shares small."""
+    from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
+
+    b = ffn.k3_bases(S, TP)  # (the TP-way group's map, also in a one-GPU test)
+    assert b["bnd0"] == 8 and b["unp0"] % 8 == 0 and (b["unp_jobs"] - S) % 8 == 0, b
+    late = {0, *range(b["unp0"] // 8, (b["unp0"] + b["unp_jobs"] - S) // 8)}
+    lo, cnt = [0] * 32, [0] * 32
+    for cls in range(4):
+        ms = [m for m in range(cls, 32, 4) if m != 1]
+        ls, es = [m for m in ms if m in late], [m for m in ms if m not in late]
+        assert ls and es, (cls, ls, es)
+        n_l = max(DOMHL_MIN * len(ls), DOMH_TILES - DOMHL_CAP[mode] * len(es))
+        for g, n in ((ls, n_l), (es, DOMH_TILES - n_l)):
+            for i, m in enumerate(g):
+                cnt[m] = n // len(g) + (i < n % len(g))
+        at = 0
+        for m in ms:
+            lo[m] = at
+            at += cnt[m]
+        assert at == DOMH_TILES and max(cnt[m] for m in ms) <= DOMHL_CAP[mode], (cls, cnt)
+    return tuple(lo), tuple(cnt)
+
+
+def domh_ring_issue(c, kpart, row0s, n: int, cnt, cmin: int):
+    """(DOMH_LATE) ``ring_issue`` of the first ``n`` tiles, the slots past the CTA's ``cnt`` not copied (nothing reads them)."""
+    k0 = kpart * K_PART + c["wave"] * K_PER_WAVE
+    mine = lds_addr(c["red"]) + c["wave"] * (RING * TILE_BYTES)
+    for it in range(n):
+        if it < cmin:
+            ring_copy(c, mine + it * TILE_BYTES, row0s[it], k0)
+        else:
+            ring_copy_if(c, mine + it * TILE_BYTES, row0s[it], k0, fx.Int32(it) < cnt)
+
+
+def domh_rows(lo, cnt, d, maxt: int = DOMH_MAXT):
+    """(CRFIX_DOMH) the row starts of a CTA's ``maxt`` tile slots: die tile i = lo + it of die d is global tile 32 d + i
     (q heads 8 d ..), 64 + 4 d + i - 32 (k head d), 72 + 4 d + i - 36 (v head d), 80 + 32 d + i - 40 (gates 8 d ..);
     a slot past ``cnt``: row 0 (valid memory that writes nothing)."""
     out = []
-    for it in range(DOMH_MAXT):
+    for it in range(maxt):
         i = lo + it
         g = (i < 32).select(d * 32 + i, (i < 36).select(64 + d * 4 + (i - 32), (i < 40).select(72 + d * 4 + (i - 36), 80 + d * 32 + (i - 40))))
         out.append((fx.Int32(it) < cnt).select(g * ROWS, fx.Int32(0)))
@@ -2153,6 +2195,10 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
     if const_expr(domh):
         assert domh_on(S, c["late"]), ("CRFIX_DOMH: the TP8 8-row shape only", S, c["late"])
         assert not c.get("qdie", False) and not c.get("kv_heads_only", False), "CRFIX_DOMH: not with QDIE / HC"
+    domhl, dhl_maxt = (c.get("domh_late", 0) if domh else 0), DOMH_MAXT
+    if const_expr(domhl):
+        dhl_lo, dhl_cnt = domh_late_plan(S, domhl)
+        dhl_maxt, dhl_min = max(dhl_cnt), min(n for n in dhl_cnt if n)
     psn_on = c.get("psn", False)  # (CRFIX_PSN) hoisted: no c.get in the traced task branches below
     psn_mb = c["put"].__self__ if psn_on else None
     if const_expr(K1_HGAP > 0):
@@ -2195,6 +2241,8 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         elif const_expr(domh):
             # (CRFIX_DOMH) a die's 18 tasks and their tiles x 16 K parts on the die's CTAs
             lo, cnt, kp, task, dh = domh_spread(bid, dom_rotation())
+            if const_expr(domhl):
+                lo, cnt = m_table(bid >> 3, dhl_lo), m_table(bid >> 3, dhl_cnt)
         else:
             lo, cnt = spread_tiles(c, bid)
             if const_expr(c.get("qdie", False) and HT0 == 0 and LOCAL_Q_HEADS == 16 and LOCAL_KV_HEADS == 2):
@@ -2204,7 +2252,7 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                 qd_x = (qd_b - QD_ROT) & 7
                 task = (qd_b < LOCAL_Q_HEADS).select((qd_x >> 2) * 8 + (qd_b >> 3) * 4 + (qd_x & 3), qd_b)
         if const_expr(domh):
-            rows = domh_rows(lo, cnt, dh)
+            rows = domh_rows(lo, cnt, dh, dhl_maxt)
         else:
             rows = spread_rows(lo, cnt, spread_max_tiles(c["late"]))
         res_on = (
@@ -2213,7 +2261,7 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
             and ring_group(S, RES_RING * TILE_BYTES) >= len(rows)
             and not (2 <= S <= 4 and len(rows) == G_TILES + 1)
         )  # (K1_RES where the spread's tiles fit its slots in one pass: 8 and 16 rows)
-        assert res_on == k1_res_on(S, c["late"]) and len(rows) == (DOMH_MAXT if domh else spread_max_tiles(c["late"]))
+        assert res_on == k1_res_on(S, c["late"]) and len(rows) == (dhl_maxt if domh else spread_max_tiles(c["late"]))
         # (the code prefetch's words in the RES slots' tail, ``pf_alias``: only with the RES form)
         assert not c.get("pf_alias", False) or res_on
         if const_expr(res_on):
@@ -2254,7 +2302,11 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                 pos_h, slot_h = head_gathers_a(c, tkh)
             # the first tiles' copies go out before the wait (a CTA without tiles issues none)
             nf = ring_first(S, len(rows))
-            if cnt > 0:
+            if const_expr(domhl):
+                assert nf == len(rows) <= RING, (nf, len(rows), RING)
+                if cnt > 0:
+                    domh_ring_issue(c, kp, rows, nf, cnt, dhl_min)
+            elif cnt > 0:
                 ring_issue(c, kp, rows, range(nf))
                 if const_expr(PF_K1):
                     # the later tiles into GL2 meanwhile (a slot past ``cnt`` holds row 0: a valid line)

@@ -108,6 +108,13 @@ CRFIX_K1F = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_K1F", "0") == "1"
 # A CTA keeps one K part and contiguous die tiles (9, or 10 / 11 in the 4 parts that lose a boundary CTA). Every
 # (tile, part) partial is the same sum on any CTA: the same bits.
 CRFIX_DOMH = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_DOMH", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_DOMH_LATE (with CRFIX_DOMH; default 0; read at import, in LayerBuild's key): the die split by arrival. The
+# unpool CTAs (0 .. 7 and 72 .. 127) enter K1 ~5 us before the boundary's x and their tile copies end after it lands (npes-8
+# trace: they are the GEMV's last CTAs, ~0.9 us behind the others), while the rest wait >= 13 us. 1: 6 tiles a late CTA, 10 an
+# early one (12 in the 4 parts that lose a boundary CTA); 2: at most 11 (those 4 parts' late CTAs 9 and 8). A CTA copies only
+# its own tiles (DOMH copies DOMH_MAXT everywhere). Every (tile, part) partial is the same sum on any CTA: the same bits.
+DOMH_LATE = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DOMH_LATE", "0")) if CRFIX_DOMH else 0
+assert DOMH_LATE in (0, 1, 2), DOMH_LATE
 
 
 def l2_prefetch_plain(gaddr):

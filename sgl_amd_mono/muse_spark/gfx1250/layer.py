@@ -39,6 +39,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     ATTNX_RTE,
     CRFIX_K1F,
     CRFIX_DOMH,
+    DOMH_LATE,
     CRFIX_PSN,
     ROT,
     tail_pad,
@@ -896,6 +897,7 @@ class LayerBuild(msgspec.Struct, frozen=True):
     crfix_ogr: bool = CRFIX_OGR  # device.CRFIX_OGR (the o tasks' og B operands straight into VGPRs): read at import, so in the key
     axr: bool = ATTNX_RTE  # device.ATTNX_RTE (sliding 8-row builds: attention_vr's rte form): read at import, so in the key
     crfix_k1f: bool = CRFIX_K1F  # device.CRFIX_K1F (K1's A fragments before the x poll): read at import, so in the key
+    domh_late: int = DOMH_LATE  # device.DOMH_LATE (CRFIX_DOMH's split by arrival): read at import, so in the key
     crfix_domh: bool = CRFIX_DOMH  # device.CRFIX_DOMH (K1's tasks and their partials by die): read at import, so in the key
     crfix_psn: bool = CRFIX_PSN  # device.CRFIX_PSN (K1's partials as sentinel words): read at import, so in the key
     noscal: bool = NOSCAL  # NOSCAL (amdgpu-scalarize-global-loads=False): read at import, so in the key
@@ -1051,11 +1053,12 @@ def build_layer(key: LayerBuild):
         key, K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip
     assert (key.rot, key.ipf, key.novopd, key.mgap, key.crec) == (ROT, IPF, NOVOPD, MGAP, CREC), key  # (read by the stages)
     assert (key.pfen, key.noscal, key.kvt, key.qdie, key.crfix_ogr, key.axr, key.crfix_k1f, key.crfix_domh, key.crfix_psn) == (PFEN, NOSCAL, KVT, QDIE, CRFIX_OGR, ATTNX_RTE, CRFIX_K1F, CRFIX_DOMH, CRFIX_PSN), key
+    assert key.domh_late == DOMH_LATE, (key.domh_late, DOMH_LATE)
     assert not (key.crfix_domh and key.qdie), "CRFIX_DOMH places the q head tasks by die itself (QDIE's placement)"
     ipf_main, ipf_k1 = ipf_windows(key.ipf)
     name = kernel_symbol(
         "muse_spark_layer",
-        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}), **({"rot": key.rot} if key.rot else {}), **({"ipf": key.ipf.replace(",", "_")} if key.ipf else {}), **({"nvd": 1} if key.novopd else {}), **({"pe": 1} if key.pfen else {}), **({"kvt": 1} if key.kvt and key.kind == "sliding" else {}), **({"qd": 1} if key.qdie else {}), **({"cog": 1} if key.crfix_ogr else {}), **({"axr": 1} if key.axr and key.kind == "sliding" else {}), **({"k1f": 1} if key.crfix_k1f and next_k1 else {}), **({"dmh": 1} if key.crfix_domh and next_k1 else {}), **({"psn": 1} if key.crfix_psn and next_k1 else {}), **({"nsc": 1} if key.noscal else {}), **({"mg": 1} if key.mgap else {}), **({"cr": 1} if key.crec else {}), **({"fd": 1} if key.fold else {}), **({"pk": 1} if key.part_k2 else {}), **({"cut": key.cut} if key.cut else {}), **({"bh": 1} if key.b1_hoist else {}), **({"nx": 1 + 2 * int(key.kind == "sliding" or (key.nxf and key.kind == "full"))} if key.nextl else {}), **({"qp": key.qp if key.kind == "sliding" else key.qp & 1} if key.nextl and (key.qp & 1 or (key.qp and key.kind == "sliding")) else {}), **({"kvp": 1} if key.nextl and key.qp & 4 and next_k1 else {}), **({"xs": 1} if key.xsn else {}), **({"xsp": 1} if key.xsp else {}), **({"axo": 1} if key.axo else {}), **({"osr": 1} if key.osr else {}), **({"orot": key.orot} if key.orot else {}))  # fmt: skip
+        **({"tp": key.tp} if key.tp != 8 else {}), s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}), **({"bud": 1} if key.buddy else {}), **({"rl": key.rlocal} if key.rlocal else {}), **({"rs": 1} if key.rskip else {}), **({"re": 1} if key.rw_early else {}), **({"pq": 1} if key.pfirst else {}), **({"ogt": 1} if key.og_tag else {}), **({"ms": key.msplit} if key.msplit != 1 else {}), **({"sk": 1} if key.og_skew else {}), **({"bfr": 1} if key.bfree else {}), **({"ax": key.aux_ld} if key.aux_ld else {}), **({"rot": key.rot} if key.rot else {}), **({"ipf": key.ipf.replace(",", "_")} if key.ipf else {}), **({"nvd": 1} if key.novopd else {}), **({"pe": 1} if key.pfen else {}), **({"kvt": 1} if key.kvt and key.kind == "sliding" else {}), **({"qd": 1} if key.qdie else {}), **({"cog": 1} if key.crfix_ogr else {}), **({"axr": 1} if key.axr and key.kind == "sliding" else {}), **({"k1f": 1} if key.crfix_k1f and next_k1 else {}), **({"dmh": 1 + key.domh_late} if key.crfix_domh and next_k1 else {}), **({"psn": 1} if key.crfix_psn and next_k1 else {}), **({"nsc": 1} if key.noscal else {}), **({"mg": 1} if key.mgap else {}), **({"cr": 1} if key.crec else {}), **({"fd": 1} if key.fold else {}), **({"pk": 1} if key.part_k2 else {}), **({"cut": key.cut} if key.cut else {}), **({"bh": 1} if key.b1_hoist else {}), **({"nx": 1 + 2 * int(key.kind == "sliding" or (key.nxf and key.kind == "full"))} if key.nextl else {}), **({"qp": key.qp if key.kind == "sliding" else key.qp & 1} if key.nextl and (key.qp & 1 or (key.qp and key.kind == "sliding")) else {}), **({"kvp": 1} if key.nextl and key.qp & 4 and next_k1 else {}), **({"xs": 1} if key.xsn else {}), **({"xsp": 1} if key.xsp else {}), **({"axo": 1} if key.axo else {}), **({"osr": 1} if key.osr else {}), **({"orot": key.orot} if key.orot else {}))  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     cut = key.cut
     assert cut in ("", "head", "mid", "tail"), cut
@@ -1481,6 +1484,7 @@ def build_layer(key: LayerBuild):
                     c1["npes"] = W  # (pre_attn.k1_plan: K3's CTA map)
                     c1["qdie"] = key.qdie  # (QDIE) q head tasks on their KV head's die
                     c1["crfix_k1f"] = key.crfix_k1f  # (CRFIX_K1F) the A fragments before the x poll
+                    c1["domh_late"] = key.domh_late  # (DOMH_LATE) smaller shares for the unpool CTAs
                     c1["crfix_domh"] = key.crfix_domh  # (CRFIX_DOMH) the tasks and their partials by die
                     c1["psn"] = key.crfix_psn  # (CRFIX_PSN) the partials as sentinel words (merged launches only)
                     if const_expr(key.kvt and key.kind == "sliding" and S == QL and not key.kv5d and not key.swa_rows):
