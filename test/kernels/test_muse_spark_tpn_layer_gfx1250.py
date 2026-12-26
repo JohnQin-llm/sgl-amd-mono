@@ -1505,7 +1505,13 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
             torch.cuda.synchronize()
             dist.barrier()
             t1 = time.time()
+            # MUSE_SKEW_MS > 0: every replay from an idle GPU, each rank after its own random delay (0 .. that many ms), as
+            # the first verify of a served request starts on two nodes (use MUSE_STRESS_REPS=1)
+            skew, delay = float(os.environ.get("MUSE_SKEW_MS", "0")), __import__("random").Random(91 + rank)
             for i in range(n_rep):
+                if skew:
+                    torch.cuda.synchronize()
+                    time.sleep(delay.random() * skew / 1000)
                 gr.replay()
                 if each:
                     got_i = _outs(C)
