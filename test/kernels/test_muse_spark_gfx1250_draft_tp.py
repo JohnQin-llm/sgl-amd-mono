@@ -641,9 +641,13 @@ def _replay(rank, rows):
 def _stress(rank, rows, n):
     import torch.distributed as dist
 
-    f = _Group(rank, rows, 3000 + rows, keep_whole=False)
+    # MUSE_SKEW_MS > 0: a cycle a replay, every rank after its own random delay (0 .. that many ms) from an idle GPU, as the
+    # first decode steps of a served request start on two nodes. MUSE_STRESS_PREFIX: every request's keys.
+    skew = float(os.environ.get("MUSE_SKEW_MS", "0"))
+    f = _Group(rank, rows, 3000 + rows, keep_whole=False, prefix=int(os.environ.get("MUSE_STRESS_PREFIX", "0")))
     res = {"rank": rank, "checks": [], "errs": []}
-    inner = 100
+    inner = 1 if skew else 100
+    delay = __import__("random").Random(77 + rank)
     try:
 
         def cycles():
@@ -661,6 +665,9 @@ def _stress(rank, rows, n):
         t0 = time.time()
         reps = n // inner
         for i in range(reps):
+            if skew:
+                torch.cuda.synchronize()
+                time.sleep(delay.random() * skew / 1000)
             g.replay()
             if (i + 1) % 100 == 0:
                 torch.cuda.synchronize()
