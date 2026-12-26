@@ -766,6 +766,9 @@ def run_kattn(c, o_flag=None):
     # issued by the first task after its page ids and before its copies; ``K1W(words)`` checks it
     K1P = c.get("k1_probe")
     assert K1P is None or (K1W is not None and not QP), "k1_probe: an F-d consumer without QP bit 1"
+    K1P_FL = K1P if c.get("KIND", "") == "full" else None  # (NEXTL_FDF 2) the full build's round, at entry
+    if const_expr(K1P_FL is not None):
+        K1P = None
     # (NEXTL KVP, QP bit 4) the step's new keys' K / V words from the k / v head tasks' tagged pairs (``c["kvp"]``,
     # layout.kvp_word): the first task's wait drops the k / v flags (gate flags only), every task's copies go out
     # before it, and the wave whose 32 keys hold a new key overwrites its LDS words once its copies landed
@@ -1121,6 +1124,10 @@ def run_kattn(c, o_flag=None):
 
     # every request's keys (int32, or the low word of its int64), the step's rows
     # included, loaded once at entry: a task's chain starts at its Q and page ids
+    k1_pf0 = None
+    if const_expr(K1P_FL is not None):
+        k1_pf0 = K1P_FL(None)  # (NEXTL_FDF 2) first in the load queue: no page id load holds it back
+        rocdl.sched_barrier(0)
     lens = [
         fx.Int32(
             bo.buffer_load(
@@ -1846,10 +1853,15 @@ def run_kattn(c, o_flag=None):
             # (NEXTL_FDF) the first task: its old head chunks' copies, the K1 wait, Q, else the head chunks' copies after
             # it; any later task: Q (above), its head chunks' copies, as without the wait
             assert not (PRE_IN or KV5 or RG2) and K1P is None, "k1_wait: the fp8 full-only build"
+            if const_expr(k1_pf0 is not None):
+                k1_old = k1_old & False  # (NEXTL_FDF 2) the wait, Q, then every head chunk
             if k1_first & k1_old:
                 issue_head(c_lo, fx.min(c_lo + IDS_CHUNKS, c_hi) - 1)
             if k1_first:
-                K1W()
+                if const_expr(k1_pf0 is None):
+                    K1W()
+                else:
+                    K1W(k1_pf0)
                 if tid < NTT * 16 * HEAD_DIM // 8:
                     q_el1 = (r * QL + q_r // GQA) * Q_K + (h * GQA + q_r % GQA) * HEAD_DIM + q_d0
                     async_copy16(
