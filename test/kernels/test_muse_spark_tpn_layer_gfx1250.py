@@ -86,7 +86,8 @@ ROPE, USE_SWA = (1, 1) if KIND == "sliding" else (0, 0)
 # layer LAYER0 + li full iff its index is 1 mod 4 (16 full of 62), or one f / s a layer. Every layer's window, RoPE
 # and SWA (attention, K1, the loop's descriptors) follow its kind; the bench adds the "split" variant: the merged
 # launches with the served split builds (kind "sliding" / "full" by the layer; the "layer" variant is the general
-# build, the loop's reference).
+# build, the loop's reference). The layer form (bench / graph / stress): the split builds by the layer, the runner's
+# per-layer order; with MUSE_L0T=1 the verify step's launches as served.
 KINDS = os.environ.get("MUSE_KINDS", "")
 # MUSE_PLAN=0 (the loop form): the loop form's builds without plan_in (the runner's SGLANG_AMD_MONO_ATTN_PLAN=0: the
 # attention plans its partitions itself), no plan launch
@@ -485,6 +486,13 @@ def _kernels(S, ql, pshard, form="layer"):
             for c in ("head", "mid", "tail")
         } if B1 else {}),
         **({"k1t": _k1t_build(S)} if L0T else {}),
+        **({
+            f"layer_{k[0]}": build_layer(  # (MUSE_KINDS) the served split builds, a merged launch a layer by its kind
+                LayerBuild(tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN, kind=k, trace=TRACE,
+                           **({"buddy": True} if BUDDY else {}), **SO, **SO_L, **HMK)  # fmt: skip
+            )
+            for k in ("sliding", "full")
+        } if KINDS else {}),
     }
 
 
@@ -760,7 +768,7 @@ def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
                 _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
             for li in range(LAYERS):
                 if merged:
-                    _merged(K, C, li, epoch, stream, pshard, split=form == "split")
+                    _merged(K, C, li, epoch, stream, pshard, split=form == "split" or (form == "layer" and bool(KINDS)))
                 else:
                     _four(K, C, li, epoch, stream, pshard)
         epoch[0] += 1
