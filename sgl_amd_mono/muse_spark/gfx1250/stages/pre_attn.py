@@ -1362,12 +1362,12 @@ DOMHL_MIN = 6  # (DOMH_LATE) a late CTA's tiles where the part's early CTAs can 
 
 
 @functools.lru_cache(maxsize=None)
-def domh_late_plan(S: int, mode: int):
+def domh_late_plan(S: int, npes: int, mode: int):
     """(build time, DOMH_LATE) (first die tile, tiles) by m = b / 8: ``domh_spread``'s parts (class m & 3), each part's 72 die
     tiles in m order, the unpool CTAs' (K3's CTA map: m = 0 and unp0 / 8 ..) shares small."""
     from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
 
-    b = ffn.k3_bases(S, TP)  # (the TP-way group's map, also in a one-GPU test)
+    b = ffn.k3_bases(S, npes if npes in (4, TP) else TP)  # (a 4-rank test's own map; a one-GPU test: the TP-way group's)
     assert b["bnd0"] == 8 and b["unp0"] % 8 == 0 and (b["unp_jobs"] - S) % 8 == 0, b
     late = {0, *range(b["unp0"] // 8, (b["unp0"] + b["unp_jobs"] - S) // 8)}
     lo, cnt = [0] * 32, [0] * 32
@@ -2197,7 +2197,7 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         assert not c.get("qdie", False) and not c.get("kv_heads_only", False), "CRFIX_DOMH: not with QDIE / HC"
     domhl, dhl_maxt = (c.get("domh_late", 0) if domh else 0), DOMH_MAXT
     if const_expr(domhl):
-        dhl_lo, dhl_cnt = domh_late_plan(S, domhl)
+        dhl_lo, dhl_cnt = domh_late_plan(S, c["npes"], domhl)
         dhl_maxt, dhl_min = max(dhl_cnt), min(n for n in dhl_cnt if n)
     psn_on = c.get("psn", False)  # (CRFIX_PSN) hoisted: no c.get in the traced task branches below
     psn_mb = c["put"].__self__ if psn_on else None
