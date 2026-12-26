@@ -64,6 +64,8 @@ LAYER0 = 3  # the chain's first layer index (mailbox tags: step * LAYER_SLOTS + 
 # sliding layers' own build), as the runner builds them
 KIND = os.environ.get("MUSE_KIND", "full")
 assert KIND in ("full", "sliding"), KIND
+# the merged builds' kind: a full chain on the general build (""), or with MUSE_KFULL=1 on the runner's full-only split build
+BKIND = KIND if KIND == "sliding" or os.environ.get("MUSE_KFULL", "0") == "1" else ""
 # MUSE_L0T=1 (the layer form): the step's first K1 is the table-front launch (k1_table.build_k1t, the runner's
 # SGLANG_AMD_MONO_L0_TABLE) instead of the standalone K1. Each pass builds the tables of a vocabulary of S ids (token t
 # = id t) the runner's way (the standalone K1 on x0 with use_rope 0 and no cache slot, in its own scratch and epoch;
@@ -469,14 +471,14 @@ def _kernels(S, ql, pshard, form="layer"):
         "layer": build_layer(
             LayerBuild(
                 tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN,
-                kind="sliding" if KIND == "sliding" else "", trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L, **HMK,
+                kind=BKIND, trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L, **HMK,
             )  # fmt: skip
         ),
         **({
             f"b1{c[0]}": build_layer(
                 LayerBuild(
                     tokens=S, q_len=ql, npes=NP, next_k1=c != "head", pshard=pshard, ug_dyn=UG_DYN,
-                    kind="sliding" if KIND == "sliding" else "", trace=TRACE, cut=c, b1_hoist=B1H and c == "mid",
+                    kind=BKIND, trace=TRACE, cut=c, b1_hoist=B1H and c == "mid",
                     **SO, **SO_L,
                 )  # fmt: skip
             )
