@@ -3,7 +3,7 @@
 draft's launches at the group's TP over fabric peer memory. RANK / LOCAL_RANK / WORLD_SIZE / MASTER_ADDR / MASTER_PORT
 as torchrun sets them, MUSE_DRAFT_NP = WORLD_SIZE.
 
-``draft_dist.py bench|check|replay|stress [rows] [n]``: the test's own function on every rank; ``bench`` also prints a
+``draft_dist.py bench|check|replay|stress|trace [rows] [n]``: the test's own function on every rank; ``bench`` also prints a
 digest of the outputs of fixed inputs, equal on every rank (an arm's bits against another build's)."""
 
 import hashlib
@@ -39,7 +39,7 @@ def main():
             dist.barrier()
             f.close()
         else:
-            res = {"check": T._check, "replay": T._replay}[which](rank, rows) if which != "stress" else T._stress(rank, rows, n)
+            res = {"check": T._check, "replay": T._replay, "stress": lambda r, s: T._stress(r, s, n), "trace": lambda r, s: T._trace(r, s, min(n, 20), 2040)}[which](rank, rows)
     except Exception as ex:  # report; the others' gathers still complete
         import traceback
 

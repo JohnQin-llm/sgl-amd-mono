@@ -39,9 +39,13 @@ from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.mx import clamp_fp8
+from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
+    CM_SYS,
+    WAVE_OFFSETS,
+    wait_stores,
     bf2_f32,
     bf16_pair,
     bf16_round,
@@ -53,10 +57,12 @@ from sgl_amd_mono.common.ops import (
     uniform64,
     wmma_bf16,
     wmma_row_sum,
+    xshfl,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
-from sgl_amd_mono.common.sync import MASK_OOB, POLL_MAX, Mailbox
+from sgl_amd_mono.common.sync import MASK_OOB, POLL_MAX, SENT, Mailbox
 from sgl_amd_mono.muse_spark.gfx1250.config import (
+    TP,
     G_OFF,
     HEAD_DIM,
     HIDDEN,
@@ -67,6 +73,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     LOCAL_KV_HEADS,
     LOCAL_Q_HEADS,
     MAX_TOKENS,
+    POST_EPS,
     Q_K,
     QK_SCALE,
     QKVG_ROWS,
@@ -79,6 +86,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     PF_LINE,
     PIPE2,
     ROT,
+    acquire_loads,
     async_copy16,
     gstore_dev,
     gstore_raw,
@@ -97,6 +105,9 @@ QD_ROT = int(ROT) if ROT in tuple("01234567") else 0  # (QDIE) the role rotation
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
     ACC,
     ATTN_CHUNK,
+    BND2,
+    BX,
+    BX_WAVES,
     ELEMS,
     G_ROWS,
     G_TILES,
@@ -109,7 +120,10 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     K1_XMB_PAIRS,
     K1_XREP,
     K1_XSN,
+    K1_PSN,
+    PSN_WORDS,
     K1_XSN_WORDS,
+    K1_XSP,
     K_PART,
     K_PARTS,
     K_PER_WAVE,
@@ -125,8 +139,9 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     TOKENS_PER_PASS,
     token_passes,
     token_tiles,
+    kvp_word,
 )
-from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import lds_barrier
+from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import lds_barrier, store_aux, store_res
 
 KV5_PAGE = 64  # keys a page of the bf16 vectorized_5d cache (``stage_head``)
 # SGLANG_AMD_MONO_K1_HPF (merged launches, K1_RES form; default 1): a K1 thread's head-task gathers (its token's
@@ -250,7 +265,10 @@ def x_poll_sent(c, kpart, toks):
             specs += [(xsn, base + w, 4), (xsn, base + w + 8, 4)]
     got = []
     for b0 in range(0, len(specs), POLL_MAX):
-        got += mb.poll_sent_words(specs[b0 : b0 + POLL_MAX], rearm=False)
+        if const_expr(K1_XSP):
+            got += mb.poll_sent_words_pipe_x(specs[b0 : b0 + POLL_MAX])  # (NEXTL_XSP) two rounds in flight
+        else:
+            got += mb.poll_sent_words(specs[b0 : b0 + POLL_MAX], rearm=False)
     xb, e = [], 0
     for _ in toks:
         row = []
@@ -338,6 +356,268 @@ def xa_copy(c, kpart, ok, slot):
             tok = 2 * i + lane // 16
             w = rep0 + (tok * HIDDEN + kpart * K_PART + wave * K_PER_WAVE) // 2
             async_copy16(base + fx.Int64(w * 8 + (lane % 16) * 16), slot + tok * 256 + (lane % 16) * 16, CM_DEV)
+
+
+# ---------------------------------------------------------------- BX: the layer boundary in the next K1 (layout.BX)
+# ``c["bx"]`` (set by ``layer.build_layer`` on a merged launch's next K1): the boundary's arguments (pfw / alpha / beta /
+# npw / res / attn_out / last / aux, K3's), the stream flags (``resf``, ``resn`` of them, K2's tag: ``mb``), the
+# unpooled rows (``unp``, tagged pairs under K3's tag: ``umb``), the wave sums' region (``bxs``, K1's tag: ``xmb``),
+# the storers' first CTA (``st0``) and the rstd LDS (``lds``: [2][TILE] floats).
+BX_ELEMS = HIDDEN // THREADS  # stage_bnd's columns a thread (ffn.BND_ELEMS)
+assert BX_ELEMS == 16 and WAVE * BX_ELEMS * BX_WAVES == HIDDEN
+
+
+@flyc.jit
+def bx_sums_poll(c, slot: int, eps: float):
+    """(BX) wave 0's lanes t and t + 16 (t < S): token t's BX_WAVES wave sums in ``k1_bxs`` slot ``slot``, lane t waves
+    0 .. 7's, lane t + 16 waves 8 .. 15's (half the poll's registers). Lane t sums its 8 in wave order from wave 0's,
+    lane t + 16 takes that sum (xor-16 shuffle) and adds its 8 in order: ``ffn.block_sum``'s chain. Then hw_rsq(sum /
+    HIDDEN + eps) (``stage_bnd``'s rstd) from lane t + 16 into the CTA's LDS slot ``slot``, token t. The caller's barrier
+    publishes it."""
+    S, lane, wave = c["S"], c["lane"], c["wave"]
+    bx = c["bx"]
+    HW = BX_WAVES // 2
+    t = lane % 16
+    if (wave == 0) & (t < S):
+        base = (slot * MAX_TOKENS + t) * BX_WAVES + (lane // 16) * HW
+        got = bx["xmb"].poll_masked([(bx["bxs"], base + 2 * i, 2) for i in range(HW // 2)])
+        v = [fx.Int32(w).bitcast(fx.Float32) for g in got for w in g]
+        part = v[0]
+        for p in range_constexpr(1, HW):
+            part = part + v[p]
+        tot = xshfl(part, 16)  # (lane t + 16: lane t's waves 0 .. 7)
+        for p in range_constexpr(HW):
+            tot = tot + v[p]
+        if lane >= 16:
+            fx.ptr_store(hw_rsq(tot / float(HIDDEN) + eps), bx["lds"] + (slot * TILE + t))
+
+
+BX_STALE_SITE = 4001  # (BX=2) the error word's site of a stale unpooled pair after the first sums (not a wait site)
+
+
+@flyc.jit
+def bx_stale_stop(stale):
+    """(BX=2) fail-stop where ``stale``: an unpooled pair this CTA read after the first sums is not this launch's (the
+    storers' polls saw every one current before their sums), so the hand-off broke: the guard's error word and the peers'
+    flags, or the null-page store without a guard."""
+    if stale:
+        g = guard.current()
+        if const_expr(g is None):
+            guard.stop_launch()
+        else:
+            g.fail(BX_STALE_SITE)
+
+
+def bx_rstd(c, slot: int, eps: float, tok):
+    """(BX) every thread: token ``tok``'s rstd of norm ``slot`` (0: the post norm, 1: the pre-attention norm)."""
+    bx_sums_poll(c, slot, eps)
+    lds_barrier()
+    return fx.ptr_load(c["bx"]["lds"] + (slot * TILE + tok))
+
+
+def bx_stream_flags(c):
+    """(BX) K2's boundary parts' stream flags (the bnd's ``late_res`` wait), before a CTA reads ``res``."""
+    bx = c["bx"]
+    poll_flags({"tid": c["tid"], "poll": bx["mb"].poll}, [(bx["resf"], 0, bx["resn"], FLAG_STRIDE)])
+
+
+def bx_x(c, kpart, toks, frs_fn=None):
+    """(BX) a K1 GEMV CTA's x, as ``x_poll`` returns it (``ld32``'s words of every step), built here from the unpooled
+    rows of the lane's own columns (k .. k + 8, k + 16 .. k + 24 a step: ``gemv_k``) and the two norms' sums
+    (``bx_rstd``): stage_bnd's per-column steps on the same values, so the same bits. ``frs_fn`` (CRFIX_K1F): the A
+    fragments' LDS reads, issued here once the stream update is done, under the second sums' wait (they are not held
+    in registers across the rows' and the first sums' waits). Returns (x, the fragments or None)."""
+    S, lane, wave = c["S"], c["lane"], c["wave"]
+    bx = c["bx"]
+    assert len(toks) == 1, "BX: one token tile"
+    tok = toks[0]
+    ks = [gemv_k(lane, wave, kpart, kc) for kc in range(K_STEPS)]
+    bx_stream_flags(c)
+    # the boundary's operands of the lane's columns, ahead of the rows' wait (the stream after its flags)
+    offs = (0, 4, 16, 20)
+    fws = [ld32(rsrc(bx["pfw"]), k // 2) for k in ks]
+    als = [[fx.Vector(bo.buffer_load(rsrc(bx["alpha"]), k + o, vec_width=4, dtype=T.f32)) for o in offs] for k in ks]
+    bes = [[fx.Vector(bo.buffer_load(rsrc(bx["beta"]), k + o, vec_width=4, dtype=T.f32)) for o in offs] for k in ks]
+    sts = [
+        [fx.Vector(bo.buffer_load(rsrc(bx["res"]), tok * HIDDEN + k + o, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV)) for o in offs]  # fmt: skip
+        for k in ks
+    ]
+    nws = [ld32(rsrc(bx["npw"]), k // 2) for k in ks]
+    # the unpooled rows of the lane's columns: ``x_poll``'s specs on ``unp`` (the same [token][HIDDEN / 2] pairs)
+    # (BX=4: the storers' copy in K1's scratch, the same pair layout, at device scope under K1's tag)
+    form = bx.get("form", 1)
+    rows, rmb = (bx["bxu"], bx["cmb"]) if form == 4 else (bx["unp"], bx["umb"])
+    specs = []
+    for k in ks:
+        w = (tok * HIDDEN + k) // 2
+        specs += [(rows, w + q, 2) for q in (0, 2, 8, 10)]
+
+    def rows_pp():
+        got = []
+        for b0 in range(0, len(specs), POLL_MAX):
+            got += rmb.poll_masked(specs[b0 : b0 + POLL_MAX])
+        stamp(c, 11)  # (trace builds) thread 0's unpooled rows in
+        pps = []
+        for kc in range(K_STEPS):
+            g = got[4 * kc : 4 * kc + 4]
+            u = [bf2_f32(g[s][q])[h] for s in range(4) for q in range(2) for h in range(2)]
+            fw = [bf2_f32(fx.Int32(fws[kc][j // 2]))[j % 2] for j in range(16)]
+            pps.append([bf16_round(u[j] * fw[j]) for j in range(16)])
+        return pps
+
+    def rows_once_pp():
+        # (BX=2) one round of the rows' pairs at the peer region's scope: every storer saw each of them current before
+        # its first sum, which this CTA has polled, so every tag is current here; a stale one stops the launch (guard)
+        tag = bx["umb"].tag
+        ws = [
+            fx.Vector(bo.buffer_load(rsrc(a.value), fx.Int32(i) * 2, vec_width=2 * n, dtype=T.i32, cache_modifier=CM_SYS))
+            for a, i, n in specs
+        ] if bx["form"] == 2 else [
+            fx.Vector(bo.buffer_load(rsrc(a.value), fx.Int32(i) * 2, vec_width=2 * n, dtype=T.i32))
+            for a, i, n in specs
+        ]  # fmt: skip
+        if const_expr(bx["form"] == 3):
+            # (BX=3) the plain round first; a pair whose tag is not current (a stale cached copy) is read again at the
+            # peer scope (the others' loads go past the buffer: no traffic)
+            ws2 = []
+            for (a, i, n), w in zip(specs, ws):
+                done = (w[1] == tag) & (w[3] == tag)
+                off = done.select(fx.Int32(MASK_OOB // 4), fx.Int32(i) * 2)
+                ws2.append(fx.Vector(bo.buffer_load(rsrc(a.value, MASK_OOB), off, vec_width=2 * n, dtype=T.i32, cache_modifier=CM_SYS)))  # fmt: skip
+            ws = [
+                fx.Vector.from_elements([((w[1] == tag) & (w[3] == tag)).select(w[q], w2[q]) for q in range(4)], fx.Int32)
+                for w, w2 in zip(ws, ws2)
+            ]  # fmt: skip
+        stale = ws[0][1] != tag
+        for w in ws:
+            for q in range(1, 4, 2):
+                stale = stale | (w[q] != tag)
+        bx_stale_stop(stale)
+        stamp(c, 11)  # (trace builds) thread 0's unpooled rows in
+        pps = []
+        for kc in range(K_STEPS):
+            g = [[ws[4 * kc + s_][0], ws[4 * kc + s_][2]] for s_ in range(4)]
+            u = [bf2_f32(fx.Int32(g[s_][q]))[h] for s_ in range(4) for q in range(2) for h in range(2)]
+            fw = [bf2_f32(fx.Int32(fws[kc][j // 2]))[j % 2] for j in range(16)]
+            pps.append([bf16_round(u[j] * fw[j]) for j in range(16)])
+        return pps
+
+    if const_expr(bx.get("form", 1) in (2, 3)):
+        # (BX=2) the first sums first, then the rows in one read round (no wave of this CTA re-polls the peer-written
+        # lines while they land, and no poll loop holds the boundary's operands)
+        rstd = bx_rstd(c, 0, POST_EPS, tok)
+        stamp(c, 12)  # (trace builds) the post norm's rstd in
+        pps = rows_once_pp()
+    else:
+        pps = rows_pp()
+        rstd = bx_rstd(c, 0, POST_EPS, tok)
+        stamp(c, 12)  # (trace builds) the post norm's rstd in
+    is_last = bx["last"] != 0
+    pres = []
+    for kc in range(K_STEPS):
+        al, be, st, pp = als[kc], bes[kc], sts[kc], pps[kc]
+        nb = [bf16_round(pp[j] * rstd) for j in range(16)]
+        new = [
+            fx.Float32(al[j // 4][j % 4]) * fx.Float32(st[j // 4][j % 4]) + fx.Float32(be[j // 4][j % 4]) * nb[j]
+            for j in range(16)
+        ]  # fmt: skip
+        pres.append([is_last.select(bf16_round(v), v) for v in new])
+    frs = frs_fn() if frs_fn is not None else None
+    rstd2 = bx_rstd(c, 1, RMS_EPS, tok)
+    xb = []
+    for kc in range(K_STEPS):
+        pre = pres[kc]
+        nw = [bf2_f32(fx.Int32(nws[kc][j // 2]))[j % 2] for j in range(16)]
+        words = [bf16_pair(pre[j] * rstd2 * nw[j], pre[j + 1] * rstd2 * nw[j + 1]).bitcast(fx.Int32) for j in range(0, 16, 2)]  # fmt: skip
+        xb.append(fx.Vector.from_elements(words, fx.Int32))
+    return [xb], frs
+
+
+@flyc.jit
+def bx_guard(c):
+    """(BX, storers) wait until every K1 GEMV CTA has put the partial of its first row tile's first row and token 0:
+    that partial is a sum over every wave's WMMAs, whose B operands are built from every lane's loads of the old
+    stream (``bx_x``), so the CTA's ``res`` reads have returned and the stream may be overwritten. One flag a thread
+    (``poll_flags``' form), the CTA's spread recomputed for CTA ``tid`` as ``run_k1`` computes its own."""
+    S, tid = c["S"], c["tid"]
+    late = c["late"]
+    b = fx.Int32(tid)
+    if const_expr(c.get("crfix_domh", False) and domh_on(S, late)):
+        lo, cnt, kp, _, dh = domh_spread(b, dom_rotation())
+        row = domh_rows(lo, cnt, dh)[0]
+    else:
+        lo, cnt = spread_tiles(c, b)
+        kp = b % K_PARTS
+        row = spread_rows(lo, cnt, 1)[0]
+    if (b < BLOCKS) & (cnt > 0):
+        c["poll"]([(c["part"], (kp * MAX_TOKENS) * QKVG_ROWS + row, 1)])
+    lds_barrier()
+    acquire_loads()
+
+
+@flyc.jit
+def bx_store(c):
+    """(BX) a storer CTA (one of the S bnd CTAs, ``k1_late``'s first span: no GEMV tiles): its wave w runs
+    ``stage_bnd``'s thread work of token t = w % S on stage_bnd wave p = s 16 / S + w / S's columns (s = the storer's
+    index; lane l: columns 512 p + 16 l .. + 16): the unpooled rows, the leaf, the wave's butterfly -> its post-norm
+    wave sum (slot 0 of ``k1_bxs``), the stream update, the pre-attention leaf and butterfly (slot 1), x -> attn_out, the
+    aux row; the stream itself once every GEMV CTA read the old one (``bx_guard``)."""
+    S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    bx = c["bx"]
+    NB = BX_WAVES // S
+    s = c["bid"] - bx["st0"]
+    t = wave % S
+    p = s * NB + wave // S
+    e0 = p * (WAVE * BX_ELEMS) + lane * BX_ELEMS
+    fw_w = [fx.Vector(bo.buffer_load(rsrc(bx["pfw"]), e0 // 2 + 4 * i, vec_width=4, dtype=T.i32)) for i in range(2)]
+    bx_stream_flags(c)
+    got = bx["umb"].poll([(bx["unp"], (t * HIDDEN + e0) // 2 + 2 * j, 2) for j in range(4)])
+    stamp(c, 11)  # (trace builds) thread 0's unpooled rows in
+    if const_expr(bx.get("form", 1) == 4):
+        # (BX=4) the rows as they came, into K1's scratch for the GEMV CTAs (one 16 B store a spec: two tagged pairs)
+        for j in range_constexpr(4):
+            bx["xmb"].put_words(bx["bxu"], (t * HIDDEN + e0) // 2 + 2 * j, [fx.Int32(got[j][0]), fx.Int32(got[j][1])])
+    u = [bf2_f32(got[j][q])[h] for j in range(4) for q in range(2) for h in range(2)]
+    fw = [bf2_f32(fx.Int32(fw_w[k // 8][(k % 8) // 2]))[k % 2] for k in range(BX_ELEMS)]
+    pp = [bf16_round(u[k] * fw[k]) for k in range(BX_ELEMS)]
+    ssp = pp[0] * pp[0]
+    for k in range_constexpr(1, BX_ELEMS):
+        ssp = ssp + pp[k] * pp[k]
+    bx["xmb"].put_live(bx["bxs"], t * BX_WAVES + p, butterfly(ssp, WAVE_OFFSETS), lane == 0)
+    stamp(c, 13)  # (trace builds) thread 0's post-norm wave sum put
+    al = [fx.Vector(bo.buffer_load(rsrc(bx["alpha"]), e0 + 4 * i, vec_width=4, dtype=T.f32)) for i in range(4)]
+    be = [fx.Vector(bo.buffer_load(rsrc(bx["beta"]), e0 + 4 * i, vec_width=4, dtype=T.f32)) for i in range(4)]
+    st = [fx.Vector(bo.buffer_load(rsrc(bx["res"]), t * HIDDEN + e0 + 4 * i, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV)) for i in range(4)]  # fmt: skip
+    nw_w = [fx.Vector(bo.buffer_load(rsrc(bx["npw"]), e0 // 2 + 4 * i, vec_width=4, dtype=T.i32)) for i in range(2)]
+    rstd = bx_rstd(c, 0, POST_EPS, t)
+    stamp(c, 12)  # (trace builds) the post norm's rstd in
+    nb = [bf16_round(pp[k] * rstd) for k in range(BX_ELEMS)]
+    new = [
+        fx.Float32(al[k // 4][k % 4]) * fx.Float32(st[k // 4][k % 4]) + fx.Float32(be[k // 4][k % 4]) * nb[k]
+        for k in range(BX_ELEMS)
+    ]  # fmt: skip
+    is_last = bx["last"] != 0
+    pre = [is_last.select(bf16_round(v), v) for v in new]
+    ss2 = pre[0] * pre[0]
+    for k in range_constexpr(1, BX_ELEMS):
+        ss2 = ss2 + pre[k] * pre[k]
+    bx["xmb"].put_live(bx["bxs"], (MAX_TOKENS + t) * BX_WAVES + p, butterfly(ss2, WAVE_OFFSETS), lane == 0)
+    stamp(c, 14)  # (trace builds) thread 0's pre-attention wave sum put
+    if const_expr(bx["aux_ld"]):
+        # (the layer's aux slot; 0: it captures nothing) ``stage_bnd``'s aux row
+        if bx["aux"] != 0:
+            store_aux(bx["aux"], t, e0, new, bx["aux_ld"])
+    rstd2 = bx_rstd(c, 1, RMS_EPS, t)
+    nw = [bf2_f32(fx.Int32(nw_w[k // 8][(k % 8) // 2]))[k % 2] for k in range(BX_ELEMS)]
+    for i in range_constexpr(2):
+        words = [
+            bf16_pair(pre[k] * rstd2 * nw[k], pre[k + 1] * rstd2 * nw[k + 1]).bitcast(fx.Int32)
+            for k in range(8 * i, 8 * i + 8, 2)
+        ]  # fmt: skip
+        bo.buffer_store(fx.Vector.from_elements(words, fx.Int32), rsrc(bx["attn_out"]), (t * HIDDEN + e0) // 2 + 4 * i, cache_modifier=CM_DEV)  # fmt: skip
+    bx_guard(c)
+    store_res({"res": bx["res"]}, t, e0, new)
+    stamp(c, 15)  # (trace builds) the stream's stores issued (the head task's release orders them before k1_done)
 
 
 def gemv_w_loads(c, rg, kpart, w):
@@ -492,6 +772,24 @@ def ring_issue(c, kpart, row0s, tiles):
     mine = lds_addr(c["red"]) + c["wave"] * (ring * TILE_BYTES)
     for it in tiles:
         ring_copy(c, mine + (it % ring) * TILE_BYTES, row0s[it], k0)
+
+
+def ring_issue_paced(c, kpart, row0s, n: int, pr: int):
+    """(layout.K1PR) ``ring_issue`` of tiles 0 .. n with at most ``pr`` tiles of this wave in flight: tile it goes out
+    once tile it - pr landed (async copies complete in issue order). The same copies into the same slots."""
+    for it in range(n):
+        if it >= pr:
+            wait_lds_dma((pr - 1) * COPIES)
+        ring_issue(c, kpart, row0s, [it])
+
+
+def pr_paced(c, bid):
+    """(layout.K1PR) whether CTA ``bid`` paces its ring: not one of the K3 unpool CTAs (``c["pr_skip"]``: spans)."""
+    ok = fx.Int32(0) == fx.Int32(0)
+    for a0, n in c["pr_skip"]:
+        if n > 0:
+            ok = ok & ((bid < a0) | (bid >= a0 + n))
+    return ok
 
 
 @flyc.jit
@@ -741,6 +1039,55 @@ def _gemv_gp(c, kpart, row0s, cnt, frs, xb, wave_bytes: int):
             _gp_reduce(c, kpart, row0s, cnt, wv, wave_bytes, cnt_at)
 
 
+def psn_par(c):
+    """(CRFIX_PSN) the word offset of this K1's parity of ``k1_psn_s``: K1's layer & 1."""
+    return (fx.Int32(c["layer"]) & 1) * PSN_WORDS
+
+
+def psn_word(w):
+    """(CRFIX_PSN) a partial's fp32 bits as a sentinel word: all ones (a NaN) becomes 0xFFFFFFFE (still NaN)."""
+    w = fx.Int32(w)
+    return (w == fx.Int32(SENT)).select(fx.Int32(SENT - 1), w)
+
+
+def k1_put(c, part, i, words, psn=None):
+    """A K part's partials ``words`` (fp32 bits) for (part, token, row) index ``i`` ..: tagged pairs at pair ``i`` of
+    ``part`` (``put_words``), or (CRFIX_PSN: ``psn`` = (region, parity word offset), from ``psn_put_args`` outside any
+    traced branch) sentinel words at word ``i`` of this K1's parity of ``k1_psn_s``, one device-scope store (8 / 16 B)."""
+    if const_expr(psn is not None):
+        reg, par = psn
+        vals = [psn_word(w) for w in words]
+        bo.buffer_store(
+            vals[0] if len(vals) == 1 else fx.Vector.from_elements(vals, fx.Int32),
+            rsrc(reg.value),
+            par + i,
+            cache_modifier=CM_DEV,
+        )
+    else:
+        c["put_words"](part, i, words)
+
+
+def psn_put_args(c):
+    """(CRFIX_PSN) ``k1_put``'s ``psn``: (``k1_psn_s``, this K1's parity word offset), or None without the knob. Read
+    outside any traced branch (no ``c.get`` in a traced if)."""
+    return (c["psn_s"], psn_par(c)) if c.get("psn", False) else None
+
+
+def psn_specs(c, pb):
+    """(CRFIX_PSN) this thread's sentinel specs of elements ``pb`` .. ``pb + ELEMS`` (4 words a part, one 16 B load):
+    under K1_HSPLIT its group's PARTS / K1_HSPLIT parts (``hsplit_poll``'s), else every part of its token
+    (``half_sum``'s); [] for a thread past the step's tokens (no K1_HSPLIT)."""
+    S, tid = c["S"], c["tid"]
+    par = psn_par(c)
+    if const_expr(hsplit_on(S)):
+        NR, PPG = S * TOKEN_LANES, PARTS // K1_HSPLIT
+        g, r = tid // NR, tid % NR
+        tk = r // TOKEN_LANES
+        return [(c["psn_s"], par + ((g * PPG + lh) * MAX_TOKENS + tk) * QKVG_ROWS + pb, 4) for lh in range(PPG)]
+    tk = tid // TOKEN_LANES
+    return [(c["psn_s"], par + (hf * MAX_TOKENS + tk) * QKVG_ROWS + pb, 4) for hf in range(PARTS)]
+
+
 @flyc.jit
 def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
     """GEMV of K part ``kpart`` over the row tiles starting at ``row0s`` (traced row
@@ -760,6 +1107,8 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
     tiles = token_tiles(S)
     RING_, WAVE_BYTES_ = c.get("ring", RING), c.get("ring", RING) * TILE_BYTES  # (K1_RES: its slots)
     res = c.get("res", False)  # (K1_RES: every tile landed before the x poll, ``res_issue``)
+    assert not c.get("psn", False) or (K1_RV and c.get("gp", 0) == 0), "CRFIX_PSN: the K1_RV put paths only"
+    psn = psn_put_args(c)  # (CRFIX_PSN) hoisted: no c.get in the traced branches below
     # (K1v2) ``frs_in``: the first len(frs_in) tiles' A fragments, already in VGPRs (loaded from global); tile it past
     # them is in slot it - len(frs_in) of the wave's region (landed). ``xb_in``: the B operands, built by the caller
     # (no x poll). ``wave_bytes``: a wave's region (the accumulators and the K1_WL staging past them).
@@ -795,16 +1144,30 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
         and c.get("xv") is None
         and c.get("gp", 0) == 0
     )
-    if const_expr(k1f):
+    bx_k1f = k1f and c.get("bx") is not None  # (layout.BX) the fragments' reads under bx_x's second wait
+    if const_expr(k1f and not bx_k1f):
         wait_lds_dma(0)
         fpl = True
         frs = [[ring_frag(c, mine + (it % RING_) * TILE_BYTES, kc) for kc in range(K_STEPS)] for it in range(n)]
+    if const_expr(bx_k1f):
+        wait_lds_dma(0)
+        fpl = True
     if const_expr(frs_in is not None):
         fpl = True
         frs = [frs_in[it] if it < nv else [ring_frag(c, mine + (it - nv) * TILE_BYTES, kc) for kc in range(K_STEPS)]
                for it in range(n)]  # fmt: skip
     if const_expr(xb_in is not None):
         xb = xb_in
+    elif const_expr(c.get("bx") is not None):
+        # (layout.BX) x built here from the unpooled rows and the two norms' sums (K1F: its fragments read in there)
+        xb, frs_b = bx_x(
+            c, kpart, toks,
+            (lambda: [[ring_frag(c, mine + (it % RING_) * TILE_BYTES, kc) for kc in range(K_STEPS)] for it in range(n)])
+            if bx_k1f else None,
+        )  # fmt: skip
+        if const_expr(bx_k1f):
+            frs = frs_b
+        stamp(c, 6)  # (trace builds) this CTA's x built (thread 0's)
     elif const_expr(c.get("x_daf", False)):
         xb = x_poll(c, kpart, toks)
         stamp(c, 6)  # (trace builds) this CTA's x pairs arrived (thread 0's; K1_XDAF)
@@ -947,10 +1310,12 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
                         row0 = row0s[0]
                         for j in range_constexpr(1, n):
                             row0 = (it == j).select(row0s[j], row0)
-                        c["put_words"](
+                        k1_put(
+                            c,
                             part,
                             (kpart * MAX_TOKENS + tkl) * QKVG_ROWS + row0 + 2 * qc,
                             [fx.Float32(v2[0]).bitcast(fx.Int32), fx.Float32(v2[1]).bitcast(fx.Int32)],
+                            psn,
                         )
             if const_expr(SECOND_TASKS > 0):
                 lds_barrier()  # the LDS is reused by the next task / stage
@@ -987,8 +1352,13 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
                     for j in range_constexpr(1, n):
                         row0 = (it == j).select(row0s[j], row0)
                     at_p = (kpart * MAX_TOKENS + tk) * QKVG_ROWS + row0 + 8 * hh
-                    for q in range_constexpr(ACC // 2):
-                        c["put_words"](part, at_p + 2 * q, [vs[2 * q].bitcast(fx.Int32), vs[2 * q + 1].bitcast(fx.Int32)])  # fmt: skip
+                    if const_expr(psn is not None):
+                        # (CRFIX_PSN) the 8 rows' sums as two 16 B sentinel-word stores
+                        k1_put(c, part, at_p, [vs[q].bitcast(fx.Int32) for q in range(4)], psn)
+                        k1_put(c, part, at_p + 4, [vs[4 + q].bitcast(fx.Int32) for q in range(4)], psn)
+                    else:
+                        for q in range_constexpr(ACC // 2):
+                            c["put_words"](part, at_p + 2 * q, [vs[2 * q].bitcast(fx.Int32), vs[2 * q + 1].bitcast(fx.Int32)])  # fmt: skip
             if const_expr(wl):
                 # (K1_WL) the wave's 16 lines (tiles 2 w, 2 w + 1 x 8 tokens): store s, lane l writes chunk qc = l % 8
                 # (rows 2 qc, 2 qc + 1) of line lw = 4 s + l / 8, from the staging slot of the lane that summed it
@@ -1011,10 +1381,12 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
                             row0 = row0s[0]
                             for j in range_constexpr(1, n):
                                 row0 = (itl == j).select(row0s[j], row0)
-                            c["put_words"](
+                            k1_put(
+                                c,
                                 part,
                                 (kpart * MAX_TOKENS + tkl) * QKVG_ROWS + row0 + 2 * qc,
                                 [fx.Float32(v2[0]).bitcast(fx.Int32), fx.Float32(v2[1]).bitcast(fx.Int32)],
+                                psn,
                             )
         if const_expr(SECOND_TASKS > 0):
             lds_barrier()  # the LDS is reused by the next task / stage
@@ -1253,7 +1625,7 @@ def domh_on(S: int, late) -> bool:
         and S == 8
         and BLOCKS == 256
         and K_PARTS == 16
-        and list(late) == [(8, 8)]
+        and list(late) == ([(8, 16)] if BND2 else [(8, 8)])
         and HT0 == 0
         and LOCAL_Q_HEADS == 16
         and LOCAL_KV_HEADS == 2
@@ -1274,12 +1646,19 @@ def domh_spread(bid, rot):
     d, xl, m = u >> 2, u & 3, bid >> 3
     kpart = xl * 4 + (m & 3)
     j = m >> 2
-    short = (m & 3) == 1  # the parts that lose the boundary CTA m = 1
+    if BND2:  # (build time: a plain helper, not traced)
+        # (layout.BND2) the class-2 parts lose their m = 2 CTA (a second bnd copy) as class 1 loses the boundary's m = 1
+        short = ((m & 3) == 1) | ((m & 3) == 2)
+    else:
+        short = (m & 3) == 1  # the parts that lose the boundary CTA m = 1
     jl = j - 1
     lo_s = (jl < 2).select(jl * 11, 22 + (jl - 2) * 10)
     cnt_s = (jl < 2).select(fx.Int32(11), fx.Int32(10))
     lo = short.select(lo_s, j * 9)
-    cnt = (m == 1).select(fx.Int32(0), short.select(cnt_s, fx.Int32(9)))
+    if BND2:
+        cnt = ((m == 1) | (m == 2)).select(fx.Int32(0), short.select(cnt_s, fx.Int32(9)))
+    else:
+        cnt = (m == 1).select(fx.Int32(0), short.select(cnt_s, fx.Int32(9)))
     k = m * 4 + xl
     t_q = d * 8 + k
     t_g = GT0 + d * 8 + (k - 10)
@@ -1288,12 +1667,53 @@ def domh_spread(bid, rot):
     return lo, cnt, kpart, task, d
 
 
-def domh_rows(lo, cnt, d):
-    """(CRFIX_DOMH) the row starts of a CTA's DOMH_MAXT tile slots: die tile i = lo + it of die d is global tile 32 d + i
+DOMHL_CAP = {1: 12, 2: 11}  # (DOMH_LATE) the most die tiles a CTA holds
+DOMHL_MIN = 6  # (DOMH_LATE) a late CTA's tiles where the part's early CTAs can hold the rest
+
+
+@functools.lru_cache(maxsize=None)
+def domh_late_plan(S: int, npes: int, mode: int):
+    """(build time, DOMH_LATE) (first die tile, tiles) by m = b / 8: ``domh_spread``'s parts (class m & 3), each part's 72 die
+    tiles in m order, the unpool CTAs' (K3's CTA map: m = 0 and unp0 / 8 ..) shares small."""
+    from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
+
+    b = ffn.k3_bases(S, npes if npes in (4, TP) else TP)  # (a 4-rank test's own map; a one-GPU test: the TP-way group's)
+    assert b["bnd0"] == 8 and b["unp0"] % 8 == 0 and (b["unp_jobs"] - S) % 8 == 0, b
+    late = {0, *range(b["unp0"] // 8, (b["unp0"] + b["unp_jobs"] - S) // 8)}
+    lo, cnt = [0] * 32, [0] * 32
+    for cls in range(4):
+        ms = [m for m in range(cls, 32, 4) if m != 1]
+        ls, es = [m for m in ms if m in late], [m for m in ms if m not in late]
+        assert ls and es, (cls, ls, es)
+        n_l = max(DOMHL_MIN * len(ls), DOMH_TILES - DOMHL_CAP[mode] * len(es))
+        for g, n in ((ls, n_l), (es, DOMH_TILES - n_l)):
+            for i, m in enumerate(g):
+                cnt[m] = n // len(g) + (i < n % len(g))
+        at = 0
+        for m in ms:
+            lo[m] = at
+            at += cnt[m]
+        assert at == DOMH_TILES and max(cnt[m] for m in ms) <= DOMHL_CAP[mode], (cls, cnt)
+    return tuple(lo), tuple(cnt)
+
+
+def domh_ring_issue(c, kpart, row0s, n: int, cnt, cmin: int):
+    """(DOMH_LATE) ``ring_issue`` of the first ``n`` tiles, the slots past the CTA's ``cnt`` not copied (nothing reads them)."""
+    k0 = kpart * K_PART + c["wave"] * K_PER_WAVE
+    mine = lds_addr(c["red"]) + c["wave"] * (RING * TILE_BYTES)
+    for it in range(n):
+        if it < cmin:
+            ring_copy(c, mine + it * TILE_BYTES, row0s[it], k0)
+        else:
+            ring_copy_if(c, mine + it * TILE_BYTES, row0s[it], k0, fx.Int32(it) < cnt)
+
+
+def domh_rows(lo, cnt, d, maxt: int = DOMH_MAXT):
+    """(CRFIX_DOMH) the row starts of a CTA's ``maxt`` tile slots: die tile i = lo + it of die d is global tile 32 d + i
     (q heads 8 d ..), 64 + 4 d + i - 32 (k head d), 72 + 4 d + i - 36 (v head d), 80 + 32 d + i - 40 (gates 8 d ..);
     a slot past ``cnt``: row 0 (valid memory that writes nothing)."""
     out = []
-    for it in range(DOMH_MAXT):
+    for it in range(maxt):
         i = lo + it
         g = (i < 32).select(d * 32 + i, (i < 36).select(64 + d * 4 + (i - 32), (i < 40).select(72 + d * 4 + (i - 36), 80 + d * 32 + (i - 40))))
         out.append((fx.Int32(it) < cnt).select(g * ROWS, fx.Int32(0)))
@@ -1611,6 +2031,41 @@ def head_math(e, cs, sn, is_q, normed, use_rope):
     return [normed.select(roped.select(bf16_round(rot[j]), n[j]), e[j]) for j in range(ELEMS)]
 
 
+def half_sum_psn(c, pb, ps):
+    """(CRFIX_PSN) ``half_sum``'s result from the sentinel words (``psn_specs``: 4 words a part, every part of the
+    thread's token), polled by ``ps`` (``poll_sent_words[_pipe]``, not re-armed: ``psn_clear``), summed in slot order."""
+    got = ps(psn_specs(c, pb), rearm=False)
+    out = []
+    for j in range_constexpr(ELEMS):
+        v = got[0][j].bitcast(fx.Float32)
+        for hf in range_constexpr(1, PARTS):
+            v = v + got[hf][j].bitcast(fx.Float32)
+        out.append(bf16_round(v))
+    return out[0], out[1], out[2], out[3]
+
+
+def psn_head_pb(c, h):
+    """(CRFIX_PSN) head task ``h``'s first element of this thread (``stage_head``'s col0 + d0)."""
+    is_q = h < LOCAL_Q_HEADS
+    is_k = (h >= LOCAL_Q_HEADS) & (h < LOCAL_Q_HEADS + LOCAL_KV_HEADS)
+    kv_head = is_k.select(h - LOCAL_Q_HEADS, h - LOCAL_Q_HEADS - LOCAL_KV_HEADS)
+    col0 = is_q.select(h * HEAD_DIM, is_k.select(K_OFF, V_OFF) + kv_head * HEAD_DIM)
+    return col0 + (c["lane"] % 16) * ELEMS
+
+
+def psn_clear(c, pb, mb):
+    """(CRFIX_PSN) SENT back into the words this thread read (``psn_specs``), device scope, through Mailbox ``mb``
+    (hoisted by the caller), then wait for those stores (a late SENT must not land after the next writer's partials:
+    the kernels are not waited on)."""
+    S, tid = c["S"], c["tid"]
+    if const_expr(hsplit_on(S)):
+        mb.rearm_sent_words(psn_specs(c, pb))
+    else:
+        if tid // TOKEN_LANES < S:
+            mb.rearm_sent_words(psn_specs(c, pb))
+    wait_stores()
+
+
 def half_sum(poll, part, tk, pb, pm=None):
     """Token ``tk``'s elements ``pb`` .. ``pb + ELEMS`` of the projection: the K
     parts' fp32 partials (``PARTS`` slots a row) from the mailbox, summed in slot
@@ -1674,6 +2129,13 @@ def hsplit_poll(c, pb):
         for lh in range(PPG)
         for p in range(2)
     ]
+    if const_expr(c.get("psn", False)):
+        # (CRFIX_PSN) the group's parts as sentinel words, one 16 B spec a part (not re-armed here: ``psn_clear``)
+        got = c["hpoll_sent"](psn_specs(c, pb), rearm=False)
+        for lh in range_constexpr(PPG):
+            v = [got[lh][j].bitcast(fx.Float32) for j in range(ELEMS)]
+            fx.ptr_store(fx.Vector.from_elements(v, fx.Float32), c["red"] + ((g * PPG + lh) * NR + r) * ELEMS)
+        return
     pm = c.get("hpoll")  # (K1_HGAP: masked re-polls; K1_HPIPE: two rounds in flight, at most 31 specs)
     if const_expr(pm is not None):
         gq = pm(specs, limit=2 * PPG)
@@ -1752,7 +2214,7 @@ def head_tk_d0(c):
 
 
 @flyc.jit
-def stage_head(c, h, dev_store: bool = False):
+def stage_head(c, h, dev_store: bool = False, qp: bool = False):
     """Head task ``h`` (q heads, then k heads, then v heads): every token's head
     from the halves' partials, token ``tid / 16`` (+ 32 a pass) on 16 lanes of
     ``ELEMS`` dims each. q and k: the per-head norm (q then the query scale) and
@@ -1781,8 +2243,12 @@ def stage_head(c, h, dev_store: bool = False):
     )  # bf16 caches in SGLang's vectorized_5d layout, 64-key pages (``KV5_*``)
     assert not (KV5 and (KV_ROWS or SWA_ROWS)), "the 5D cache has one layout"
     hpf = c.get("hpf")  # (K1_HPF: this thread's gathers, loaded under the x wait, ``head_gathers``)
+    kvp_on = c.get("kvp_on", False)  # (NEXTL KVP, QP bit 4) the new tokens' fp8 K / V words also as tagged pairs
+    kvp_reg = c.get("kvp") if kvp_on else None
     assert hpf is None or token_passes(S) == 1
     pm = c.get("hpoll")  # (K1_HGAP: masked partial polls)
+    psn, ps = c.get("psn", False), c.get("hpoll_sent")  # (CRFIX_PSN: the sentinel partials and their poll)
+    assert not psn or (token_passes(S) == 1 and not K1_FK12), "CRFIX_PSN: one token pass, no K1_FK12"
     hs = hsplit_on(S)
     if const_expr(hs):
         lds_barrier()  # (K1_HSPLIT) every wave's GEMV LDS reads over before the groups' values land in ``red``
@@ -1830,6 +2296,8 @@ def stage_head(c, h, dev_store: bool = False):
             stamp(c, 9)  # (trace builds) the head task's gathers in (K1_HPF: its entry)
             if const_expr(hs):
                 e0, e1, e2, e3 = hsplit_sum(c)
+            elif const_expr(psn):
+                e0, e1, e2, e3 = half_sum_psn(c, col0 + d0, ps)
             elif const_expr(K1_FK12 and pm is None):
                 (e0, e1, e2, e3), bad = half_sum_fast(poll, part, tk, col0 + d0)
                 if bad:  # a stale pair: the device poll's slot-order sum
@@ -1846,6 +2314,10 @@ def stage_head(c, h, dev_store: bool = False):
                     tk * Q_K + h * HEAD_DIM + d0,
                     cache_modifier=store_cm,
                 )
+                if const_expr(qp):
+                    # (NEXTL QP) the same 4 bf16 as 2 tagged pairs: an F-d consumer polls them (no flag, no Q load)
+                    qw = vec.bitcast(fx.Int32)
+                    c["put_words"](c["qp"], (tk * Q_K + h * HEAD_DIM + d0) // 2, [qw[0], qw[1]])
             else:
                 if is_k:
                     bo.buffer_store(
@@ -1890,6 +2362,41 @@ def stage_head(c, h, dev_store: bool = False):
                                     vec[j],
                                     2,
                                 )
+                elif const_expr(kvp_on):
+                    # (NEXTL KVP) the kvpk word as a tagged pair whatever the slot, then the cache append as below
+                    kvpk = fp8_pack4(
+                        clamp_fp8(out[0]),
+                        clamp_fp8(out[1]),
+                        clamp_fp8(out[2]),
+                        clamp_fp8(out[3]),
+                    )
+                    c["put_words"](kvp_reg, kvp_word(kv_head, is_k.select(fx.Int32(0), fx.Int32(1)), tk, d0), [kvpk])
+                    if slot >= 0:
+                        # NHD page-16 fp8: slot s, head hh, dim d at byte (s KV_HEADS + hh) HEAD_DIM + d;
+                        # a full layer's head-major pool (``kv_rows``): byte (hh rows + s) HEAD_DIM + d
+                        idx = (slot * LOCAL_KV_HEADS + kv_head) * (HEAD_DIM // 4) + d0 // 4
+                        # a sliding layer's head-major SWA pool (``swa_rows``): byte (hh swa_rows + s) HEAD_DIM + d
+                        idx_swa = idx
+                        if const_expr(SWA_ROWS > 0):
+                            idx_swa = (kv_head * SWA_ROWS + slot) * (
+                                HEAD_DIM // 4
+                            ) + d0 // 4
+                        idx_full = idx
+                        if const_expr(KV_ROWS > 0):
+                            idx_full = (kv_head * KV_ROWS + slot) * (
+                                HEAD_DIM // 4
+                            ) + d0 // 4
+                        if const_expr(KV_ROWS > 0 or SWA_ROWS > 0):
+                            idx = (use_swa != 0).select(idx_swa, idx_full)
+                        if is_k:
+                            bo.buffer_store(
+                                kvpk, rsrc(a["k_cache"]), idx, cache_modifier=store_cm
+                            )
+                        else:
+                            bo.buffer_store(
+                                kvpk, rsrc(a["v_cache"]), idx, cache_modifier=store_cm
+                            )
+
                 elif slot >= 0:
                     packed = fp8_pack4(
                         clamp_fp8(out[0]),
@@ -1933,6 +2440,8 @@ def stage_gate(c, g, dev_store: bool = False):
     store_cm = CM_DEV if dev_store else 0
     d0 = (lane % 16) * ELEMS
     pm = c.get("hpoll")  # (K1_HGAP: masked partial polls)
+    psn, ps = c.get("psn", False), c.get("hpoll_sent")  # (CRFIX_PSN)
+    assert not psn or token_passes(S) == 1, "CRFIX_PSN: one token pass"
     hs = hsplit_on(S)
     if const_expr(hs):
         lds_barrier()  # (K1_HSPLIT) as ``stage_head``'s
@@ -1943,6 +2452,8 @@ def stage_gate(c, g, dev_store: bool = False):
         if tk < S:
             if const_expr(hs):
                 e = hsplit_sum(c)
+            elif const_expr(psn):
+                e = half_sum_psn(c, G_OFF + g * HEAD_DIM + d0, ps)
             else:
                 e = half_sum(poll, part, tk, G_OFF + g * HEAD_DIM + d0, pm)
             stamp(c, 10)  # (trace builds) thread 0's partials polled
@@ -1994,11 +2505,32 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
     if const_expr(domh):
         assert domh_on(S, c["late"]), ("CRFIX_DOMH: the TP8 8-row shape only", S, c["late"])
         assert not c.get("qdie", False) and not c.get("kv_heads_only", False), "CRFIX_DOMH: not with QDIE / HC"
+    domhl, dhl_maxt = (c.get("domh_late", 0) if domh else 0), DOMH_MAXT
+    if const_expr(domhl):
+        dhl_lo, dhl_cnt = domh_late_plan(S, c["npes"], domhl)
+        dhl_maxt, dhl_min = max(dhl_cnt), min(n for n in dhl_cnt if n)
+    psn_on = c.get("psn", False)  # (CRFIX_PSN) hoisted: no c.get in the traced task branches below
+    psn_mb = c["put"].__self__ if psn_on else None
+    bxc = c.get("bx") if x_flag is not None else None  # (layout.BX) hoisted: the storers' branch below is traced
+    if const_expr(bxc is not None):
+        assert not defer and not dom and not psn_on and K1_XDAF and S <= TILE and BX_WAVES % S == 0, (S, dom, psn_on)
+        assert tuple(c["late"][0]) == (bxc["st0"], S), ("BX: the storers are k1_late's bnd CTAs (no GEMV tiles)", c["late"])
+    pr_t = 0  # (layout.K1PR) ring tiles a wave keeps in flight (0: every tile at once)
+    if const_expr(c.get("k1pr", 0) > 0 and x_flag is not None):
+        pr_t = max(1, c["k1pr"] * 1024 // (WAVES * TILE_BYTES))
+    # (merge) DOMH_LATE (the C1 base's die split by arrival) and layout.K1PR / layout.BND2 each reshape the late
+    # CTAs' K1 shares: DOMH_LATE's plan has no K1PR pacing and gives BND2's second bnd copies (m = 2) GEMV tiles
+    assert not (domhl and (pr_t or BND2)), ("DOMH_LATE: not with K1PR / BND2", domhl, pr_t, BND2)
     if const_expr(K1_HGAP > 0):
         # (K1_HGAP) the head / gate tasks' partial polls: masked re-polls at this gap (a pair has one reader)
         mb = c["put"].__self__
         hmb = Mailbox(mb.tag, peer_gap=mb.peer_gap, dev_gap=K1_HGAP)
         c["hpoll"] = hmb.poll_masked_pipe if K1_HPIPE else hmb.poll_masked
+        if const_expr(c.get("psn", False)):
+            # (CRFIX_PSN) the sentinel partials' poll at the same gap (two rounds in flight under K1_HPIPE)
+            c["hpoll_sent"] = hmb.poll_sent_words_pipe if K1_HPIPE else hmb.poll_sent_words
+    elif const_expr(c.get("psn", False)):
+        c["hpoll_sent"] = c["put"].__self__.poll_sent_words
     if const_expr(x_flag is not None and defer):
         # deferred norms (the GEMV polls its unpooled rows itself): the boundary CTAs'
         # (0 .. S) tasks run on the last S CTAs, which issue both tasks' weights on arrival
@@ -2014,6 +2546,7 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         # CTAs) take no GEMV work: each K part's row tiles spread over the part's other CTAs,
         # whose weights go out on arrival (``spread_tiles``)
         plan = k1_plan(S, tuple(c["late"]), c["npes"]) if "npes" in c else None
+        assert bxc is None or plan is None, "BX: not with K1_XV's plan (bx_guard recomputes the spread)"
         if const_expr(plan is not None):
             # (K1_XV) the die spread with the early CTAs' VGPR tiles; their weights go out first, into registers
             lo, cnt, lo_v, cnt_v, kp, task = plan_spread(bid, dom_rotation(), plan)
@@ -2029,6 +2562,8 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         elif const_expr(domh):
             # (CRFIX_DOMH) a die's 18 tasks and their tiles x 16 K parts on the die's CTAs
             lo, cnt, kp, task, dh = domh_spread(bid, dom_rotation())
+            if const_expr(domhl):
+                lo, cnt = m_table(bid >> 3, dhl_lo), m_table(bid >> 3, dhl_cnt)
         else:
             lo, cnt = spread_tiles(c, bid)
             if const_expr(c.get("qdie", False) and HT0 == 0 and LOCAL_Q_HEADS == 16 and LOCAL_KV_HEADS == 2):
@@ -2038,7 +2573,7 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                 qd_x = (qd_b - QD_ROT) & 7
                 task = (qd_b < LOCAL_Q_HEADS).select((qd_x >> 2) * 8 + (qd_b >> 3) * 4 + (qd_x & 3), qd_b)
         if const_expr(domh):
-            rows = domh_rows(lo, cnt, dh)
+            rows = domh_rows(lo, cnt, dh, dhl_maxt)
         else:
             rows = spread_rows(lo, cnt, spread_max_tiles(c["late"]))
         res_on = (
@@ -2047,7 +2582,7 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
             and ring_group(S, RES_RING * TILE_BYTES) >= len(rows)
             and not (2 <= S <= 4 and len(rows) == G_TILES + 1)
         )  # (K1_RES where the spread's tiles fit its slots in one pass: 8 and 16 rows)
-        assert res_on == k1_res_on(S, c["late"]) and len(rows) == (DOMH_MAXT if domh else spread_max_tiles(c["late"]))
+        assert res_on == k1_res_on(S, c["late"]) and len(rows) == (dhl_maxt if domh else spread_max_tiles(c["late"]))
         # (the code prefetch's words in the RES slots' tail, ``pf_alias``: only with the RES form)
         assert not c.get("pf_alias", False) or res_on
         if const_expr(res_on):
@@ -2088,8 +2623,22 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                 pos_h, slot_h = head_gathers_a(c, tkh)
             # the first tiles' copies go out before the wait (a CTA without tiles issues none)
             nf = ring_first(S, len(rows))
-            if cnt > 0:
-                ring_issue(c, kp, rows, range(nf))
+            if const_expr(domhl):
+                # (merge) DOMH_LATE issues the late CTAs' small shares itself (``domh_ring_issue``, no pacing):
+                # layout.K1PR's paced ring is refused with it (above), so pr_t is 0 here
+                assert nf == len(rows) <= RING, (nf, len(rows), RING)
+                if cnt > 0:
+                    domh_ring_issue(c, kp, rows, nf, cnt, dhl_min)
+            elif cnt > 0:
+                if const_expr(0 < pr_t < nf):
+                    # (layout.K1PR) the K3 unpool CTAs (the least lead before x) issue every tile now; the others
+                    # pace theirs, pr_t tiles a wave in flight
+                    if pr_paced(c, bid):
+                        ring_issue_paced(c, kp, rows, nf, pr_t)
+                    else:
+                        ring_issue(c, kp, rows, range(nf))
+                else:
+                    ring_issue(c, kp, rows, range(nf))
                 if const_expr(PF_K1):
                     # the later tiles into GL2 meanwhile (a slot past ``cnt`` holds row 0: a valid line)
                     ring_prefetch(c, kp, lo, cnt, range(nf, len(rows)))
@@ -2119,6 +2668,10 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                     stage_gemv_rings(c, kp, rows, cnt, nf)
             else:
                 stage_gemv_rings(c, kp, rows, cnt, nf)
+        if const_expr(bxc is not None):
+            # (layout.BX) the storers (no GEMV tiles): the boundary's wave sums, attn_out, aux and the stream
+            if (bid >= bxc["st0"]) & (bid < bxc["st0"] + S):
+                bx_store(c)
     else:
         stage_gemv(c, bid // K_PARTS, bid % K_PARTS, first)
     if const_expr(SECOND_TASKS > 0):
@@ -2134,6 +2687,7 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
     if const_expr(c.get("kv_heads_only", False)):
         # (attention lv bit 39, HC) the k / v head tasks only: the next launch builds q and the o_gate rows itself
         assert not dev_store, "HC: merged layers only"
+        assert not psn_on, "CRFIX_PSN: not with HC"
         if const_expr(K1_KVR):
             # (K1_KVR) the k / v head j on the j-th highest CTA below the merge CTAs that is not late
             late = set(b0 + i for b0, n in c.get("late", ()) for i in range(n))  # ([(first CTA, count)])
@@ -2150,15 +2704,18 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
         # (``task_pre``, ATTNX_OGS) work a head / gate task CTA does before its task: called with the task index 0 ..
         # HEAD_TASKS + GATE_TASKS - 1; its stores go before the k1_done release below
         pre = c.get("task_pre")
+        qp_on = c.get("qp_on", False)  # (NEXTL QP bit 1; set with done_flag only. Read here: no method call on c in a traced if)
         if (task >= HT0) & (task < HT0 + HEAD_TASKS):
             if const_expr(pre is not None):
                 pre(task - HT0)
-            stage_head(c, task - HT0, dev_store=dev_store)
+            stage_head(c, task - HT0, dev_store=dev_store, qp=qp_on)
             if const_expr(dev_store):
                 release_stores()
                 lds_barrier()
                 if c["tid"] == 0:
                     c["put"](done_flag, (task - HT0) * FLAG_STRIDE, fx.Int32(1))
+            if const_expr(psn_on):
+                psn_clear(c, psn_head_pb(c, task - HT0), psn_mb)  # (CRFIX_PSN) after the outputs and k1_done
         if (task >= GT0) & (task < GT0 + GATE_TASKS):
             if const_expr(pre is not None):
                 pre(HEAD_TASKS + (task - GT0))
@@ -2170,6 +2727,8 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
                     c["put"](
                         done_flag, (HEAD_TASKS + (task - GT0)) * FLAG_STRIDE, fx.Int32(1)
                     )
+            if const_expr(psn_on):
+                psn_clear(c, G_OFF + (task - GT0) * HEAD_DIM + (c["lane"] % 16) * ELEMS, psn_mb)  # (CRFIX_PSN)
     stamp(c, 3)  # the head / gate task done (end)
 
 
@@ -2184,5 +2743,7 @@ def k1_lds(tokens: int):
     @fx.struct
     class Lds:
         red: fx.Array[fx.Float32, max(WAVES * slots * TILE_BYTES // 4, G_TILES * RED_FLOATS), 16]
+        if BX:
+            bxr: fx.Array[fx.Float32, 2 * TILE, 16]  # (layout.BX) a token's two rstd (``bx_rstd``)
 
     return Lds

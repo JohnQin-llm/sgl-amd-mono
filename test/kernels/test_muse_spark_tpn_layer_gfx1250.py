@@ -56,6 +56,10 @@ def local_start_of(rank: int) -> int:
 
     return rank * (EXPERTS // NP)
 LAYERS = int(os.environ.get("MUSE_CHAIN_LAYERS", "3"))  # merged launches a chain (the stress graph repeats it)
+# MUSE_STEP_SKIP=k (default 0): each chain pass bumps the step k more times after its layers, as served steps that move
+# the step counter without running these layers do (with MUSE_GRAPH_ROUNDS: a replay that reads a slot an earlier pass
+# on other inputs left shows as a difference; ATTNX_OROT's stale-slot check)
+STEP_SKIP = int(os.environ.get("MUSE_STEP_SKIP", "0"))
 MAX_BLOCKS = 22528  # a page table row: 360448 keys (a 350K full layer)
 POSITIONS = 4096
 THETA = 500000.0
@@ -64,19 +68,34 @@ LAYER0 = 3  # the chain's first layer index (mailbox tags: step * LAYER_SLOTS + 
 # sliding layers' own build), as the runner builds them
 KIND = os.environ.get("MUSE_KIND", "full")
 assert KIND in ("full", "sliding"), KIND
+# the merged builds' kind: a full chain on the general build (""), or with MUSE_KFULL=1 on the runner's full-only split build
+BKIND = KIND if KIND == "sliding" or os.environ.get("MUSE_KFULL", "0") == "1" else ""
 # MUSE_L0T=1 (the layer form): the step's first K1 is the table-front launch (k1_table.build_k1t, the runner's
 # SGLANG_AMD_MONO_L0_TABLE) instead of the standalone K1. Each pass builds the tables of a vocabulary of S ids (token t
 # = id t) the runner's way (the standalone K1 on x0 with use_rope 0 and no cache slot, in its own scratch and epoch;
 # the embedding rows = res0 as bf16), then runs the table front on them. Its stream rows (res0 rounded to bf16) replace
 # res0: L0T digests compare with L0T digests only. For F-d / BND-XS with the table front (k1_done, the x re-arm).
 L0T = os.environ.get("MUSE_L0T", "0") == "1"
+# MUSE_HM=<rows> (kind full, the layer form): the full layers' KV caches head-major ([head][row][dim], the same values
+# as the NHD caches), and K1 / K-attn / the merged layer built with kv_rows = <rows> (key "hm"). <rows> must be the
+# chain's pool rows (16 x its pages: 164864 at ctx 163840 with one request); the precompile has no ctx, so it is given
+HM_ROWS = int(os.environ.get("MUSE_HM", "0"))
+# (KIND sliding: the runner builds every layer with kv_rows under hm; a sliding chain's pool is the SWA pool, NHD, so
+# its caches stay NHD and kv_rows is only in the builds' keys: the digests must equal the chain's without MUSE_HM)
+assert not HM_ROWS or KIND in ("full", "sliding"), "MUSE_HM: kind full, or sliding (kv_rows in the keys only)"
+HMK = {"kv_rows": HM_ROWS} if HM_ROWS else {}
 WINDOW_ = 2047 if KIND == "sliding" else 0
 ROPE, USE_SWA = (1, 1) if KIND == "sliding" else (0, 0)
+# MUSE_FKIND=full (the layer form's full arm): build the full layers as the runner's split "full" build (kind "full")
+# instead of the general one (kind ""); the served full key. Unset: unchanged.
+# (merge) the C1 base's MUSE_KFULL=1 (BKIND) is the same switch: either one picks the split "full" build
+LKIND = "sliding" if KIND == "sliding" else ("full" if os.environ.get("MUSE_FKIND", "") == "full" or os.environ.get("MUSE_KFULL", "0") == "1" else "")
 # MUSE_KINDS (the loop form's bench): the chain's layers of both kinds, as the model interleaves them: "model" = model
 # layer LAYER0 + li full iff its index is 1 mod 4 (16 full of 62), or one f / s a layer. Every layer's window, RoPE
 # and SWA (attention, K1, the loop's descriptors) follow its kind; the bench adds the "split" variant: the merged
 # launches with the served split builds (kind "sliding" / "full" by the layer; the "layer" variant is the general
-# build, the loop's reference).
+# build, the loop's reference). The layer form (bench / graph / stress): the split builds by the layer, the runner's
+# per-layer order; with MUSE_L0T=1 the verify step's launches as served.
 KINDS = os.environ.get("MUSE_KINDS", "")
 # MUSE_PLAN=0 (the loop form): the loop form's builds without plan_in (the runner's SGLANG_AMD_MONO_ATTN_PLAN=0: the
 # attention plans its partitions itself), no plan launch
@@ -159,7 +178,8 @@ RW_EARLY = os.environ.get("MUSE_RW_EARLY", "0") == "1"  # every build: the route
 PFIRST = os.environ.get("MUSE_PFIRST", "0") == "1"  # every build: the pooler groups before the router job
 OG_SKEW = os.environ.get("MUSE_OG_SKEW", "0") == "1"  # every build: the og rows' LDS token pitch skewed by 16 B
 BFREE = os.environ.get("MUSE_BFREE", "0") == "1"  # every build: the boundary CTAs without a router / pooler job
-# every build: the pooler / router folded into the o all-reduce (K2Build.fold; TP4, 2 .. 16 rows; the pooler whole)
+# every build: the pooler / router folded into the o all-reduce (K2Build.fold; TP4 / TP8 at npes = TP, 2 .. 16 rows;
+# the pooler whole)
 FOLD = os.environ.get("MUSE_FOLD", "0") == "1"
 OG_TAG = os.environ.get("MUSE_OG_TAG", "0") == "1"  # merged builds: the merge -> K2 og words as tagged pairs
 MSPLIT = int(os.environ.get("MUSE_MSPLIT", "1"))  # merged builds: merge jobs a row tile (1, 2, 4)
@@ -193,6 +213,9 @@ ROTSWEEP = os.environ.get("MUSE_ROTSWEEP", "0") == "1"
 # rows): every row routes among that layer's real expert set, so the ranks' expert loads (EP skew) are the served
 # ones' sets; the random logits choose within it. The same bias on every rank.
 PICKS_HOT = os.environ.get("MUSE_PICKS_HOT", "")
+# MUSE_PICKS_ROW0=1 (with MUSE_PICKS_HOT): the bias lifts (+2) only the logged step's row 0 picks of each layer, so every
+# row routes to exactly those 8 experts whatever the logits: forced, work-matched routing for A/Bs of numerics forms
+PICKS_ROW0 = os.environ.get("MUSE_PICKS_ROW0", "0") == "1"
 
 
 def _hot_experts(li):
@@ -203,7 +226,8 @@ def _hot_experts(li):
 
     path, _, step = PICKS_HOT.partition(":")
     ids = np.load(path)["ids"]  # [steps, layers, rows, top_k] uint8, 255 = none
-    v = ids[int(step or 0), (LAYER0 + li) % ids.shape[1]].reshape(-1)
+    v = ids[int(step or 0), (LAYER0 + li) % ids.shape[1]]
+    v = v[:1].reshape(-1) if PICKS_ROW0 else v.reshape(-1)
     return sorted(set(int(e) for e in v if e != 255))
 
 
@@ -258,6 +282,9 @@ class LayerW:
         self.w_qkvg = (rn(QKVG_ROWS, HIDDEN, gen=gr) * 0.02).to(bf)
         self.k_cache = (rn(pages * 16, LOCAL_KV_HEADS, HEAD_DIM, gen=gr) * 2).to(torch.float8_e4m3fn)
         self.v_cache = rn(pages * 16, LOCAL_KV_HEADS, HEAD_DIM, gen=gr).to(torch.float8_e4m3fn)
+        if HM_ROWS and KIND == "full":  # (MUSE_HM) the same values head-major: [head][row][dim]
+            self.k_cache = self.k_cache.permute(1, 0, 2).contiguous()
+            self.v_cache = self.v_cache.permute(1, 0, 2).contiguous()
         self.w_o = (rn(HIDDEN, Q_K, gen=gr) * 0.02).to(bf)
         self.alpha = ru(HIDDEN) * 0.5 + 0.5
         self.beta = ru(HIDDEN) * 0.5
@@ -266,7 +293,7 @@ class LayerW:
         self.bias = rn(EXPERTS) * 0.01
         hot = _hot_experts(seed - 100)  # (MUSE_PICKS_HOT; Chain builds chain layer li with seed 100 + li)
         if hot is not None:
-            self.bias[hot] += 1.0
+            self.bias[hot] += 2.0 if PICKS_ROW0 else 1.0
         elif _yd_local_routing():
             # (K3_YD at NP < TP, no picks file) every pick on an expert a running rank computes (``_yd_local_routing``)
             for r in range(NP):
@@ -327,6 +354,7 @@ class Chain:
         g = torch.Generator(device=dev).manual_seed(seed)
         self.lens = [ctx + 997 * r for r in range(R)]
         pages = sum((n + 15) // 16 for n in self.lens) + 64
+        assert not HM_ROWS or KIND != "full" or HM_ROWS == pages * 16, f"MUSE_HM={HM_ROWS}: this chain's pool has {pages * 16} rows"
         perm = torch.randperm(pages - 1, device=dev, generator=g) + 1
         self.table = torch.zeros(R, MAX_BLOCKS, dtype=torch.int32, device=dev)
         slots, at = [], 0
@@ -415,6 +443,7 @@ def _kernels(S, ql, pshard, form="layer"):
         build_layer,
     )
 
+    assert not HM_ROWS or form == "layer", "MUSE_HM: the layer form only"
     if form == "moe":
         return {
             "k2": build_k2(K2Build(tokens=S, npes=NP, xq_pre=True, pshard=pshard, trace=TRACE, **SO)),
@@ -449,27 +478,34 @@ def _kernels(S, ql, pshard, form="layer"):
             } if KINDS else {}),
         }
     return {
-        "k1": build_k1(K1Build(tokens=S)),
-        "ka": build_kattn(KAttnBuild(tokens=S, q_len=ql)),
+        "k1": build_k1(K1Build(tokens=S, **HMK)),
+        "ka": build_kattn(KAttnBuild(tokens=S, q_len=ql, **HMK)),
         "k2": build_k2(K2Build(tokens=S, npes=NP, xq_pre=True, pshard=pshard, **SO)),
         "k3": build_k3(K3Build(tokens=S, npes=NP, xq_pre=True)),
         "layer": build_layer(
             LayerBuild(
                 tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN,
-                kind="sliding" if KIND == "sliding" else "", trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L,
+                kind=LKIND, trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L, **HMK,
             )  # fmt: skip
         ),
         **({
             f"b1{c[0]}": build_layer(
                 LayerBuild(
                     tokens=S, q_len=ql, npes=NP, next_k1=c != "head", pshard=pshard, ug_dyn=UG_DYN,
-                    kind="sliding" if KIND == "sliding" else "", trace=TRACE, cut=c, b1_hoist=B1H and c == "mid",
+                    kind=LKIND, trace=TRACE, cut=c, b1_hoist=B1H and c == "mid",
                     **SO, **SO_L,
                 )  # fmt: skip
             )
             for c in ("head", "mid", "tail")
         } if B1 else {}),
         **({"k1t": _k1t_build(S)} if L0T else {}),
+        **({
+            f"layer_{k[0]}": build_layer(  # (MUSE_KINDS) the served split builds, a merged launch a layer by its kind
+                LayerBuild(tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN, kind=k, trace=TRACE,
+                           **({"buddy": True} if BUDDY else {}), **SO, **SO_L, **HMK)  # fmt: skip
+            )
+            for k in ("sliding", "full")
+        } if KINDS else {}),
     }
 
 
@@ -508,7 +544,7 @@ def _k1t_build(S):
     from sgl_amd_mono.muse_spark.gfx1250.k1_table import K1TBuild, build_k1t
 
     assert not B1, "MUSE_L0T: the merged layer form"
-    return build_k1t(K1TBuild(tokens=S))  # (NHD pools: not with MUSE_HM)
+    return build_k1t(K1TBuild(tokens=S, **HMK))  # (MUSE_HM: the table front writes the head-major pool too)
 
 
 def _l0t(K, C, epoch, stream):
@@ -745,10 +781,10 @@ def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
                 _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
             for li in range(LAYERS):
                 if merged:
-                    _merged(K, C, li, epoch, stream, pshard, split=form == "split")
+                    _merged(K, C, li, epoch, stream, pshard, split=form == "split" or (form == "layer" and bool(KINDS)))
                 else:
                     _four(K, C, li, epoch, stream, pshard)
-        epoch[0] += 1
+        epoch[0] += 1 + STEP_SKIP
 
 
 def _outs(C):
@@ -1332,7 +1368,7 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
     K = {n: _Fast(f) for n, f in _kernels(S, ql, pshard, form).items()}
     from sgl_amd_mono.muse_spark.gfx1250.device import PEER_GAP
 
-    res = {"rank": rank, "form": form, "kind": KINDS or KIND, "plan_in": PLAN_IN, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "fold": FOLD, "og_tag": OG_TAG, "msplit": MSPLIT, "b1": int(B1) + int(B1H), "deadline_s": deadline,
+    res = {"rank": rank, "form": form, "kind": KINDS or KIND, "plan_in": PLAN_IN, "ctx": ctx, "pshard": pshard, "k3_wave": K3_WAVE, "peer_gap": PEER_GAP, "sent_o": SENT_O, "rlocal": RLOCAL, "rskip": RSKIP, "rw_early": RW_EARLY, "pfirst": PFIRST, "og_skew": OG_SKEW, "bfree": BFREE, "fold": FOLD, "og_tag": OG_TAG, "msplit": MSPLIT, "hm": HM_ROWS, "b1": int(B1) + int(B1H), "deadline_s": deadline,
            "setup_s": round(time.time() - t0, 1)}  # fmt: skip
     if HC_NO_QG:
         res["hc_unchecked"] = ["q", "g"]  # (HC) declared: not outputs of the merged layers
@@ -1407,6 +1443,9 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
             res.update(_judge(K, C, epoch, stream, pshard))
         elif which == "bench":
             res.update(_bench(K, C, epoch, form, pshard))
+            # the chain's last layer's picks (each row's sorted ids): arms on the same seeds route alike unless their logits
+            # differ at a near tie (a work confound for an A/B of numerics forms; MUSE_PICKS_ROW0 forces them)
+            res["ids_last"] = ";".join(",".join(str(int(e)) for e in sorted(r)) for r in C.ids[:S].tolist())
             try:
                 res["leaf_checks"] = _leaf_check(C, rank)  # (K3_LEAF = 3) the last K3's leaf words, bit for bit
             except Exception as ex:
@@ -1482,7 +1521,13 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
             torch.cuda.synchronize()
             dist.barrier()
             t1 = time.time()
+            # MUSE_SKEW_MS > 0: every replay from an idle GPU, each rank after its own random delay (0 .. that many ms), as
+            # the first verify of a served request starts on two nodes (use MUSE_STRESS_REPS=1)
+            skew, delay = float(os.environ.get("MUSE_SKEW_MS", "0")), __import__("random").Random(91 + rank)
             for i in range(n_rep):
+                if skew:
+                    torch.cuda.synchronize()
+                    time.sleep(delay.random() * skew / 1000)
                 gr.replay()
                 if each:
                     got_i = _outs(C)

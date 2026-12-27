@@ -71,6 +71,10 @@ KVT0 = 96  # the first K1 CTA that touches a page (the CTAs from 96 have no head
 # its own die (a cross-die line costs ~0.6 us idle, ~1.1 us loaded [M XJ]). The same head tasks on other CTAs of
 # 0 .. 15: the same bits.
 QDIE = os.environ.get("SGLANG_AMD_MONO_MUSE_QDIE", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_CRFIX_PSN=1 (opt-in, CRFIX 12-25; in LayerBuild's key; layout.K1_PSN reads the same knob): the
+# merged launch's K1 partials as sentinel words (``layout.K1_PSN``). Same sums in the same order: bitwise on finite
+# values (a partial whose bits are all ones, a NaN, is stored as 0xFFFFFFFE: still NaN, only the payload changes).
+CRFIX_PSN = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_PSN", "0") == "1"
 # SGLANG_AMD_MONO_MUSE_CRFIX_OGR=1 (opt-in, CRFIX 12-25; in LayerBuild's key): a merged launch's non-fold o tasks take their
 # WMMA B operands straight from the og tagged pairs into VGPRs (``post_attn.og_frag_specs`` / ``og_frags``, OGREG's
 # fragments: 16 VGPRs a lane at TP8), not through ``xs``: no og LDS stores, no barrier, no LDS reads before the first o
@@ -81,6 +85,37 @@ CRFIX_OGR = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_OGR", "0") == "1"
 # 8 key eighths a row tile, one die-local record exchange, the combine + norm-gate on the same CTAs) instead of the task
 # loop and the merge jobs. NOT bitwise: the reduction order of the sliding softmax (fp64-judged; main 12-25 ~07:2xZ).
 ATTNX_RTE = os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_RTE", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_ATTNX_OSR=1 (opt-in, ATTNX 12-25; read at import, in LayerBuild's / K2Build's key and the symbols as
+# osr): the o all-reduce as sentinel words in two layer-parity copies of ``attn`` (``stages.post_attn.OSR``). Bitwise.
+ATTNX_OSR = os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_OSR", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_ATTNX_RIPF=<kb> (opt-in, ATTNX 12-26 KSW; read at import, in LayerBuild's key and the symbol as rip;
+# 0 off, else a multiple of 4 up to 32): wave 0 of each working CTA of the rte stage (``stages.attention_vr.run_ax``)
+# issues one guarded I$ window of <kb> KB at the stage's entry, so the stage's code is in flight while the CTA waits for
+# its lengths, page ids and k1_done (the task form has AIPF / AIPFF; rte had none); wave 0 of every other CTA issues one
+# where its path leaves the stage for its k1_done wait and K2. An instruction prefetch only (PFEN's guard against the
+# code's end): bitwise.
+ATTNX_RIPF = int(os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_RIPF", "0"))
+assert ATTNX_RIPF % 4 == 0 and 0 <= ATTNX_RIPF <= 32, ATTNX_RIPF
+# SGLANG_AMD_MONO_MUSE_ATTNX_PFREP (opt-in, ATTNX 12-26 KSW; read at import, in LayerBuild's key
+# and the symbol as pr): the next-launch code prefetch (``layer.prefetch_code``) per base die. The L2 sits on the two
+# base dies and the plain prefetch gives each 128 B line to one block, so a line is warmed on one die only. 1: the
+# blocks of each die warm the whole next object; 2: also the object two layers on (the kinds alternate). Reads only,
+# within each entry's code range: bitwise.
+ATTNX_PFREP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_PFREP", "0"))
+assert ATTNX_PFREP in (0, 1, 2), ATTNX_PFREP
+# SGLANG_AMD_MONO_MUSE_ATTNX_OROT (opt-in, ATTNX 12-25; read at import, in LayerBuild's key and the symbol as orot): the
+# 8-row merged launch's o all-reduce as sentinel words (half the tagged bytes) in per-layer slots rotated by step,
+# slot (step % 3, layer) of ``attn_rot_s`` (``stages.post_attn``). Bitwise. 3 (the served form): each boundary thread
+# re-arms the words it polled at the end of its launch (``layer.orot_tail``), after its last release, so every slot is
+# armed again by the launch that wrote it, whatever the step counter does between launches. 1 / 2: each merged launch
+# re-arms its layer's slot of the NEXT step (1: every CTA after its attention stage; 2: at the launch's entry); a step
+# that moves the counter without that layer's merged launch (a width > 16 step on a BF16_MONO layer,
+# SGLANG_AMD_MONO_MUSE_SKIP, a harness pass that skips layers) leaves a slot holding old words, and a later poll returns
+# them. (12-26: 1 is the served value of env/c1_d1226.env and OROT 3 lost a c=8 np8 screen, so the
+# import refusal of 1 / 2 without SGLANG_AMD_MONO_MUSE_ATTNX_OROT_SCREEN=1 is dropped on this branch; objects unchanged.)
+ATTNX_OROT = int(os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_OROT", "0"))
+assert ATTNX_OROT in (0, 1, 2, 3), ATTNX_OROT
+OROT_T = 8  # (ATTNX_OROT) the rows a slot holds: the sentinel form serves 8-row builds only
 # SGLANG_AMD_MONO_MUSE_CRFIX_K1F=1 (opt-in, CRFIX 12-25; read at import, in LayerBuild's key): the merged launch's K1 ring
 # GEMV at one K step a wave (TP8) waits for its own ring copies and reads every tile's WMMA A fragments into VGPRs
 # before the x poll, not after x lands: a CTA's ~160 KB of fragment reads (LDS-bound, ~0.65 us at 128 B/clk) leave the
@@ -93,6 +128,13 @@ CRFIX_K1F = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_K1F", "0") == "1"
 # A CTA keeps one K part and contiguous die tiles (9, or 10 / 11 in the 4 parts that lose a boundary CTA). Every
 # (tile, part) partial is the same sum on any CTA: the same bits.
 CRFIX_DOMH = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_DOMH", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_DOMH_LATE (with CRFIX_DOMH; default 0; read at import, in LayerBuild's key): the die split by arrival. The
+# unpool CTAs (0 .. 7 and 72 .. 127) enter K1 ~5 us before the boundary's x and their tile copies end after it lands (npes-8
+# trace: they are the GEMV's last CTAs, ~0.9 us behind the others), while the rest wait >= 13 us. 1: 6 tiles a late CTA, 10 an
+# early one (12 in the 4 parts that lose a boundary CTA); 2: at most 11 (those 4 parts' late CTAs 9 and 8). A CTA copies only
+# its own tiles (DOMH copies DOMH_MAXT everywhere). Every (tile, part) partial is the same sum on any CTA: the same bits.
+DOMH_LATE = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DOMH_LATE", "0")) if CRFIX_DOMH else 0
+assert DOMH_LATE in (0, 1, 2), DOMH_LATE
 
 
 def l2_prefetch_plain(gaddr):
@@ -422,6 +464,16 @@ OG_GAP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_OG_GAP", str(DEV_GAP)))
 K2_OGR = int(os.environ.get("SGLANG_AMD_MONO_K2_OGR", "1") or 1)
 assert K2_OGR in (1, 2, 4, 8, 16), K2_OGR
 OG_COPY_BYTES = MAX_TOKENS * Q_K // 2 * PAIR_BYTES  # one ``k2_og`` copy: an og dword a (word, tag) pair
+# (XND, 12-25) SGLANG_AMD_MONO_MUSE_K2_XND=1 (default 0): K2's xn task (a token's pooled row -> norm -> the MX
+# FP8 expert input ``k2_xinq`` + its flag ``k2_xinflag``) runs once a die: the token's usual CTA (XN0 + t) and the CTA
+# ``post_attn.xnd_block(S, t)``, whose XCD is 4 away (the other die under the plain dispatch). Each copy writes its own
+# die's ``k2_xinq`` / ``k2_xinflag`` copy (``cta_die``); K3 polls and stages its own die's. A K3 CTA's 8-producer flag
+# fan-in then has no cross-die member (np8 trace: xn done -> input staged >= 3.55 us max, 2.58 p50; a fan-in with any
+# cross-die member is ~2.3-2.6 us loaded, die-local ~0.9 [M]). Both copies poll the same ``poolr`` words and
+# compute the same values; the bf16 ``xin`` row stays one buffer that both copies store (the same bits): bitwise.
+# Read at import and not in a build key: an A/B takes a cache directory an arm.
+K2_XND = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_XND", "0") == "1"
+XND_COPIES = 2 if K2_XND else 1  # ``k2_xinq`` / ``k2_xinflag`` copies (a die each under K2_XND)
 
 
 @flyc.jit

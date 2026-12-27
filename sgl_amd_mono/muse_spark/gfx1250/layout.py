@@ -28,6 +28,47 @@ assert K1_XREP in (1, 2, 4), K1_XREP
 # L - 1) at its K3 entry, off the x path (``layer.build_layer``); the host arms the region once (``arm_sent_regions``).
 K1_XSN = os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_XS", "0") == "1"
 assert not K1_XSN or K1_XDAF, "NEXTL_XS: the K1_XDAF hand-off form only"
+# SGLANG_AMD_MONO_MUSE_NEXTL_XSP (NEXTL row 1, with NEXTL_XS; default 0): K1's sentinel x poll keeps two rounds in
+# flight (``Mailbox.poll_sent_words_pipe_x``): a round goes out about every half round trip, so a CTA sees the last
+# token's x about half a poll period sooner. The same words, the same SENT test: bitwise.
+K1_XSP = os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_XSP", "0") == "1"
+assert not K1_XSP or K1_XSN, "NEXTL_XSP: with NEXTL_XS=1"
+# SGLANG_AMD_MONO_MUSE_BX (BX, merged launches with a next K1; default 0; in LayerBuild's key and symbol as bx): the layer
+# boundary as one hand-off. No bnd task in K3 and no x hop: the next K1's GEMV CTAs read the unpooled rows (``unp``,
+# tagged pairs: K3_SENT bit 2 off) for their own WMMA B columns and build x themselves; the bnd CTAs (``k1_late``'s
+# first span, no GEMV tiles) are the "storers": wave w of storer s runs stage_bnd's thread work for token w % S on
+# columns 512 p .. 512 p + 512, p = s 16 / S + w / S (stage_bnd's wave p), and puts its two wave sums (the post norm's,
+# the pre-attention norm's) as tagged pairs into ``k1_bxs`` ([2][MAX_TOKENS][16]: slot, token, stage_bnd wave). Every
+# K1 CTA sums a token's 16 wave sums in wave order (``block_sum``'s order) into the same rstd bits. Storers store the
+# stream, attn_out and the aux row. Bitwise to the bnd form (``pre_attn.bx_x`` / ``bx_store``). Not with NEXTL_XS.
+# 2: the GEMV CTAs wait for the first sums first (one polling wave a CTA, device scope) and then read their unpooled rows
+# once (every storer has seen them land), instead of every wave of ~240 CTAs re-polling the peer-written rows.
+# 3: as 2, the rows' read round with plain (cacheable) loads, only the stale pairs re-read at the peer region's scope:
+# ~30 CTAs a K part read the same lines once, from the cache where the region is cached.
+# 4: the storers (one reader a row line, as the bnd: the peer buffer is uncached, so ~30 readers a line serialize at
+# memory) copy the rows they read, as they arrive, into ``k1_bxu`` (K1 scratch, cached: [MAX_TOKENS][HIDDEN / 2] pairs,
+# K1's tag); the GEMV CTAs poll their columns there at device scope (the x hop's form, from the rows' landing on).
+BX = int(os.environ.get("SGLANG_AMD_MONO_MUSE_BX", "0"))
+assert BX in (0, 1, 2, 3, 4), BX
+assert not BX or not K1_XSN, "BX replaces the bnd -> K1 x hand-off: not with NEXTL_XS"
+BX_WAVES = 16  # stage_bnd's waves over a token's row (HIDDEN / 512): a token's wave sums in ``k1_bxs``
+# SGLANG_AMD_MONO_MUSE_K1PR (merged launches' next K1, the ring form; default 0: off; in LayerBuild's key and symbol as
+# pr): a paced K1 ring. A GEMV CTA keeps at most this many KB of its ring's async copies in flight (K1PR / (WAVES x a
+# tile's wave bytes) tiles a wave, at least one), issuing a tile once its oldest landed, instead of every tile at K1
+# entry (~160 KB a CTA, ~41 MB GPU-wide, landing during R8 / the boundary's hand-offs). The K3 unpool CTAs (they reach
+# K1 right after their R8 pushes, with the least lead) issue unpaced. The same copies into the same slots: bitwise.
+K1PR = int(os.environ.get("SGLANG_AMD_MONO_MUSE_K1PR", "0"))
+assert K1PR >= 0, K1PR
+# SGLANG_AMD_MONO_MUSE_BND2=1 (default 0; read at import, not in a key: a cache dir an arm): a merged launch's bnd
+# task once a die at 8 rows (NEXTL_XS's sentinel x, K1_XDAF 2, the unpooled rows as tagged pairs: K3_SENT bit 2 off, CRFIX_DOMH).
+# Token t's usual CTA (bnd0 + t) and CTA bnd0 + 8 + ((t + 4) & 7), whose XCD is 4 away (the other die under the plain dispatch),
+# each poll the token's unpooled rows (the R8 landing, read by both) and run the same norms; each stores only its own die's copy
+# of the sentinel x (``k1_xsn_s``), so no x store crosses the dies. The usual CTA alone stores attn_out / res / aux. The second
+# CTAs take no K1 GEMV tiles (``layer.k1_late``: CRFIX_DOMH's class-2 K parts lose them as class 1 loses the boundary's). The
+# same per-token math and stores: bitwise.
+BND2 = os.environ.get("SGLANG_AMD_MONO_MUSE_BND2", "0") == "1"
+assert not (BND2 and BX), "BND2 keeps the bnd task: not with BX"
+assert not BND2 or (K1_XSN and K1_XDAF == 2), "BND2: the sentinel x (NEXTL_XS) with K1_XDAF 2"
 
 TRACE_SLOTS = 96  # stage stamps a CTA (``device.stamp``, 32) and its waves' (``device.wstamp``), an int64 pair each
 TRACE_LAYERS = 64  # stamp slots a layer: a trace region holds every layer's last launch
@@ -37,11 +78,27 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     LOCAL_KV_HEADS,
     LOCAL_Q_HEADS,
     MAX_TOKENS,
+    MOE_HIDDEN,
+    MXFP4_GROUP,
     Q_K,
     QKVG_ROWS,
 )
 
 K1_XMB_PAIRS = MAX_TOKENS * HIDDEN // 2  # a copy of the K1_XDAF x pairs
+# (XINS, 12-25) SGLANG_AMD_MONO_MUSE_K2_XINS=1 (with K2_XND; default 0; in K1Build's / K1TBuild's / LayerBuild's
+# key and symbols): K2's xn task also stores the MX FP8 expert input (its code words, then its E8M0 scale words) as plain
+# words in a sentinel region (``k1_xins_s``: [parity][die][token][XINS_W] words, SENT = all ones: four NaN codes / NaN
+# scales, which a finite input never makes), and K3's PFX staging polls those words (every thread a few 16 B units) and
+# writes them into its LDS columns: no xin flag, no copy round after it. Parity = the layer & 1; each die's xn copy
+# (K2_XND) writes its die's rows and K3 reads its own die's. The K1 of layer l (a standalone K1, the L0 table front, or
+# the merged launch l - 1's next K1) re-arms parity l & 1 from its k / v head and gate task CTAs before their tasks
+# (``layer.k1_xins_task_rearm``, as ATTNX_OGS): after layer l - 2's K3 read it, before layer l's xn writes it (the launch
+# boundary, or under NEXTL F-d the k1_done flags). The host arms the region once (``arm_sent_regions`` on the K1
+# scratch). The same words reach the same LDS places: bitwise.
+K2_XINS = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_XINS", "0") == "1"
+assert not K2_XINS or os.environ.get("SGLANG_AMD_MONO_MUSE_K2_XND", "0") == "1", "K2_XINS: with K2_XND (a copy a die)"
+XINS_W = MOE_HIDDEN // 4 + MOE_HIDDEN // MXFP4_GROUP // 4  # a token's MX FP8 words: its codes, then its scales (1056)
+XINS_WORDS = 2 * MAX_TOKENS * XINS_W  # (K2_XINS) one parity: both dies' copies
 # SGLANG_AMD_MONO_MUSE_ATTNX_OGS (ATTNX; with ATTNX_RTE; default 0; in LayerBuild's / K1Build's key and the symbols as
 # axo): the rte attention hands its og rows to K2's o tasks as plain bf16x2 words in a sentinel region (``k1_ogs_s``:
 # [parity][token][Q_K / 2] words, SENT = all ones; half a tagged pair's bytes; no hint flags). Parity = the og's layer
@@ -51,6 +108,30 @@ K1_XMB_PAIRS = MAX_TOKENS * HIDDEN // 2  # a copy of the K1_XDAF x pairs
 # (``arm_sent_regions`` on the K1 scratch). Same words: bitwise to ATTNX_RTE.
 ATTNX_OGS = os.environ.get("SGLANG_AMD_MONO_MUSE_ATTNX_OGS", "0") == "1"
 OGS_WORDS = MAX_TOKENS * Q_K // 2  # (ATTNX_OGS) one parity's og words
+# SGLANG_AMD_MONO_MUSE_CRFIX_PSN (CRFIX 12-25; default 0): a merged launch's K1 hands its K parts' fp32 partials to the
+# head / gate tasks as plain words in a sentinel region (``k1_psn_s``: [parity][part][token][QKVG_ROWS] words, SENT = all
+# ones; half a tagged pair's bytes), parity = K1's layer & 1. The tasks poll them (two rounds in flight), sum in slot
+# order as today, and clear what they read back to SENT after their outputs and k1_done (s_wait_storecnt 0 before exit).
+# The host arms the region once (``arm_sent_regions``). The standalone K1 and the L0 table front keep the tagged pairs.
+K1_PSN = os.environ.get("SGLANG_AMD_MONO_MUSE_CRFIX_PSN", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_NEXTL_QP bit 1 (NEXTL QP; with NEXTL_FD; layer.NEXTL_QP is the same knob): the q head tasks also
+# store their q rows as tagged pairs (``k1_qp``: [token][Q_K / 2] words, one pair a word, the K1's tag), which an F-d
+# consumer's attention polls instead of the q head tasks' k1_done flags + a separate Q load
+K1_QP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_QP", "0")) & 1 == 1
+# SGLANG_AMD_MONO_MUSE_NEXTL_QP bit 4 (NEXTL KVP; with NEXTL_FD): the k / v head tasks also store the step's new tokens'
+# fp8 K / V words (stage_head's fp8_pack4 words, as the cache holds them) as tagged pairs (``k1_kvp``, the K1's tag):
+# head-major [kv head][K, V][token][HEAD_DIM / 4 words], one pair a word (a token's 16 pairs = one 128 B line). An F-d
+# consumer's attention takes the new keys' rows from them instead of waiting for the k / v flags (the cache append and
+# the flags stay, for the later reads). ``kvp_word`` is the index both sides use.
+K1_KVP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_NEXTL_QP", "0")) & 4 == 4
+KVP_WORDS = LOCAL_KV_HEADS * 2 * MAX_TOKENS * (HEAD_DIM // 4)  # 4096 at TP8: 32 KB of pairs
+
+
+def kvp_word(kvh, is_v, tk, d0):
+    """(NEXTL KVP) the k1_kvp word of kv head ``kvh``'s K (``is_v`` 0) or V (1) dims d0 .. d0 + 3 (fp8) of token ``tk``."""
+    return ((kvh * 2 + is_v) * MAX_TOKENS + tk) * (HEAD_DIM // 4) + d0 // 4
+
+
 K1_XSN_WORDS = MAX_TOKENS * HIDDEN // 2  # (NEXTL_XS) one (parity, die) copy of the x words
 
 # ---------------------------------------------------------------- K1 (pre_attn)
@@ -77,6 +158,7 @@ def _k1_split():
 K_PARTS, G_TILES = _k1_split()  # a task: G_TILES row tiles x one K part, one a CTA
 G_ROWS = G_TILES * ROWS
 PARTS = K_PARTS  # partial slots a (token, row)
+PSN_WORDS = PARTS * MAX_TOKENS * QKVG_ROWS  # (CRFIX_PSN) one parity's partial words
 K_PART = HIDDEN // K_PARTS
 K_PER_WAVE = K_PART // WAVES  # each wave's contiguous K range of a part
 K_STEPS = K_PER_WAVE // K_STEP  # WMMAs a wave a (row tile, token tile)
@@ -123,7 +205,13 @@ def k1_scratch_layout() -> dict:
         ]
         + ([("k1_xmb", K1_XREP * K1_XMB_PAIRS)] if K1_XDAF else [])
         + ([("k1_xsn_s", 4 * K1_XSN_WORDS // 2)] if K1_XSN else [])  # (NEXTL_XS) 2 parities x 2 dies of words, in pairs
-        + ([("k1_ogs_s", 2 * OGS_WORDS // 2)] if ATTNX_OGS else []),  # (ATTNX_OGS) 2 parities of og words, in pairs
+        + ([("k1_ogs_s", 2 * OGS_WORDS // 2)] if ATTNX_OGS else [])  # (ATTNX_OGS) 2 parities of og words, in pairs
+        + ([("k1_xins_s", 2 * XINS_WORDS // 2)] if K2_XINS else [])  # (K2_XINS) 2 parities x 2 dies, in pairs
+        + ([("k1_psn_s", 2 * PSN_WORDS // 2)] if K1_PSN else [])  # (CRFIX_PSN) 2 parities of partial words, in pairs
+        + ([("k1_qp", MAX_TOKENS * Q_K // 2)] if K1_QP else [])  # (NEXTL QP) the q rows as pairs, one a word
+        + ([("k1_kvp", KVP_WORDS)] if K1_KVP else [])  # (NEXTL KVP) the new tokens' fp8 K / V words as pairs
+        + ([("k1_bxs", 2 * MAX_TOKENS * BX_WAVES)] if BX else [])  # (BX) the two norms' wave sums, tagged pairs
+        + ([("k1_bxu", MAX_TOKENS * HIDDEN // 2)] if BX == 4 else []),  # (BX=4) the storers' copy of the rows, pairs
         align=256,
     )
 

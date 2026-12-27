@@ -262,6 +262,22 @@ class _Group:
         s0, s1 = words(scratch, s_off), words(peer, p_off)
         return torch.cat([s0[:, : D.S1_ROW0], s1[:, D.S1_ROW0 :]], 1)
 
+    def _cp_coef(self, scratch, region):
+        """(``FDR_CP``) a projection's coefficients [S, COEF_ROWS] from its K parts' partials (scratch ``region``
+        (offset, bytes): [K part][token][row] pairs), summed in part order from part 0 as the kernel's readers sum
+        them (no reduce writes the ``coef`` regions)."""
+        from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
+
+        D = self.D
+        off, nbytes = region
+        pairs = scratch[off : off + nbytes].view(torch.int32).reshape(-1, 2)
+        parts = pairs[: D.K_PARTS * MAX_TOKENS * D.COEF_ROWS, 0].contiguous().view(torch.float32)
+        parts = parts.reshape(D.K_PARTS, MAX_TOKENS, D.COEF_ROWS)[:, : self.S]
+        v = parts[0].clone()
+        for kp in range(1, D.K_PARTS):
+            v = v + parts[kp]
+        return v
+
     def pre_coef(self):
         """D-pre's coefficients of the last layer (a group that shards them: in D-post's
         peer buffer's ``dpc``; ``S1SHARD``: side 0 in D-pre's scratch, side 1 in ``dpc``;
@@ -270,6 +286,8 @@ class _Group:
 
         if getattr(self.D, "s1_mode", lambda n: 0)(NP) == 1:
             return self._s1_coef(self.s_pre, self.DH.dp_scratch_layout(TP)["dp_coef"][0], self.p_post.bytes, self.DH.do_sym_layout(NP)["dpc"][0])  # fmt: skip
+        if getattr(self.D, "FDR_CP", False) and NP < self.D.COEF_SHARD_NPES:
+            return self._cp_coef(self.s_pre, self.DH.dp_scratch_layout(TP)["dp_cpart"])
         if NP < getattr(self.D, "COEF_SHARD_NPES", 2):
             return self.coef
         off, nbytes = self.DH.do_sym_layout(NP)["dpc"]
@@ -291,10 +309,10 @@ class _Group:
             return t.reshape(TRACE_LAYERS, BLOCKS, TRACE_SLOTS).cpu()
 
         sts = {
-            "pre": (stamps(self.s_pre, self.DH.dp_scratch_layout(TP), "dp_trace"), {14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 4: "conv0", 5: "qkv", 6: "heads"}),
+            "pre": (stamps(self.s_pre, self.DH.dp_scratch_layout(TP), "dp_trace"), {14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 20: "cp in", 4: "conv0", 5: "qkv", 6: "heads"}),
             "attn": (stamps(self.s_attn, self.DA.dattn_scratch_layout(self.S, 8, TP), "attn_trace"), {0: "start", 8: "ids in", 6: "flags in", 3: "loop", 17: "ids", 15: "pages in", 16: "p", 4: "chunk 1", 5: "chunks", 18: "tree", 19: "parts out", 1: "tasks", 11: "own", 7: "merge flags", 12: "recs in", 13: "lanes", 14: "own in", 9: "merge fold", 10: "merge stored", 2: "merge"}),
             "post": (stamps(self.s_post, self.DH.do_scratch_layout(), "do_trace"), {0: "start", 4: "o flags", 3: "o in", 1: "o gemv", 15: "pushed", 16: "polled", 10: "summed", 2: "post"}),
-            "mlp": (stamps(self.s_mlp, self.D.dm_scratch_layout(TP), "dm_trace"), {0: "start", 14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 4: "conv0", 5: "gu", 6: "act", 9: "act in", 7: "down", 11: "down red", 15: "pushed", 16: "polled", 10: "summed", 8: "end"}),
+            "mlp": (stamps(self.s_mlp, self.D.dm_scratch_layout(TP), "dm_trace"), {0: "start", 14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 20: "cp in", 21: "hc out", 4: "conv0", 5: "gu", 6: "act", 9: "act in", 7: "down", 11: "down red", 15: "pushed", 16: "polled", 10: "summed", 8: "end"}),
         }  # fmt: skip
         first = sts["pre"][0][0, :, 0]
         t0 = first[first > 0].min().item()
@@ -345,6 +363,8 @@ class _Group:
         D = self.D
         if getattr(D, "s1_mode", lambda n: 0)(NP) == 1:
             return self._s1_coef(self.s_mlp, D.dm_scratch_layout(TP)["dm_coef"][0], self.p_mlp.bytes, D.dm_sym_layout(NP)["dmc"][0])  # fmt: skip
+        if getattr(D, "FDR_CP", False) and NP < D.COEF_SHARD_NPES:
+            return self._cp_coef(self.s_mlp, D.dm_scratch_layout(TP)["dm_cpart"])
         if NP < getattr(D, "COEF_SHARD_NPES", 2):
             off, nbytes = D.dm_scratch_layout(TP)["dm_coef"]
             buf = self.s_mlp
@@ -621,9 +641,13 @@ def _replay(rank, rows):
 def _stress(rank, rows, n):
     import torch.distributed as dist
 
-    f = _Group(rank, rows, 3000 + rows, keep_whole=False)
+    # MUSE_SKEW_MS > 0: a cycle a replay, every rank after its own random delay (0 .. that many ms) from an idle GPU, as the
+    # first decode steps of a served request start on two nodes. MUSE_STRESS_PREFIX: every request's keys.
+    skew = float(os.environ.get("MUSE_SKEW_MS", "0"))
+    f = _Group(rank, rows, 3000 + rows, keep_whole=False, prefix=int(os.environ.get("MUSE_STRESS_PREFIX", "0")))
     res = {"rank": rank, "checks": [], "errs": []}
-    inner = 100
+    inner = 1 if skew else 100
+    delay = __import__("random").Random(77 + rank)
     try:
 
         def cycles():
@@ -641,6 +665,9 @@ def _stress(rank, rows, n):
         t0 = time.time()
         reps = n // inner
         for i in range(reps):
+            if skew:
+                torch.cuda.synchronize()
+                time.sleep(delay.random() * skew / 1000)
             g.replay()
             if (i + 1) % 100 == 0:
                 torch.cuda.synchronize()

@@ -146,6 +146,11 @@ LOOP_SPLIT = os.environ.get("SGLANG_AMD_MONO_MUSE_LOOP_SPLIT", "0") == "1"
 # a capture layer's merged verify launch takes the aux build (``set_aux``), the slot address in its ``arg_pad``; the
 # other layers keep their builds
 AUX_FOLD = os.environ.get("SGLANG_AMD_MONO_MUSE_AUX_FOLD", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_ONEOBJ=1 (opt-in, default 0; with AUX_FOLD; bit-identical): every MXFP4 layer's merged verify
+# launch takes the aux build, ``arg_pad`` 0 off the capture layers (``ffn.store_aux`` stores at a nonzero slot only),
+# so a verify step runs one build a kind (no aux / non-aux alternation). Not with FOLD_KINDS (a fold build's arg_pad
+# holds its fold weights)
+ONEOBJ = AUX_FOLD and os.environ.get("SGLANG_AMD_MONO_MUSE_ONEOBJ", "0") == "1"
 # SGLANG_AMD_MONO_MUSE_SKIP=1: a timing diagnostic, the MXFP4 layers skipped (garbage
 # output): the step's cost outside the kernel layers
 SKIP_LAYERS = os.environ.get("SGLANG_AMD_MONO_MUSE_SKIP", "0") == "1"
@@ -264,6 +269,10 @@ LAYERS = os.environ.get("SGLANG_AMD_MONO_MUSE_LAYERS", "")
 BF16_K2 = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"
 # the bf16-expert layers (0 and 61) as a full merged mono launch (attention + K2 + bf16 K3 + next K1) for S <= 16
 BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
+# (12-25) SGLANG_AMD_MONO_MUSE_K3_BUDDY_BF16=1 (with K3_BUDDY and BF16_MONO; default 0): the bf16-expert layers
+# (0 and 61) take ring-buddy copies too (+6.4 GB a GPU at TP8: 2 layers x 32 experts x 100.7 MB). Off: the buddy covers
+# the MXFP4 layers only, as c1_opt serves it.
+BUDDY_BF16 = BF16_MONO and os.environ.get("SGLANG_AMD_MONO_MUSE_K3_BUDDY_BF16", "0") == "1"
 # with BF16_K2 and TP experts, the bf16-expert layers' slices as FP8 with power-of-two group scales (a numerics
 # change; =0: bf16 slices)
 # gfx1250: off (TP-expert FP8 slices are copies and a numerics change)
@@ -272,6 +281,12 @@ BF16_FP8 = False
 
 def _ptr(t: torch.Tensor) -> int:
     return t.data_ptr()
+
+
+def _sums4(ts: list) -> torch.Tensor:
+    """A layer's buddy byte sums as 4 int64 (w13, s13, w2, s2; a bf16-expert layer's 2 tensors padded with zeros)."""
+    v = [t.sum(dtype=torch.int64) for t in ts]
+    return torch.stack(v + [torch.zeros((), dtype=torch.int64, device=ts[0].device)] * (4 - len(v)))
 
 
 def no_capture(what: str) -> None:
@@ -327,7 +342,7 @@ def _f32_bits(value: float) -> int:
 # layers' paths compiled out); SGLANG_AMD_MONO_SPLIT_BUILDS=0 puts every layer on the one build
 SPLIT_BUILDS = os.environ.get("SGLANG_AMD_MONO_SPLIT_BUILDS", "1") == "1"
 # SGLANG_AMD_MONO_MUSE_FOLD (default "": off): the split build kinds ("sliding", "full"; comma-separated) whose merged
-# launches fold the pooler and router into K2's o all-reduce (LayerBuild.fold; ``post_attn.fold_ok``: TP4, 2 .. 16
+# launches fold the pooler and router into K2's o all-reduce (LayerBuild.fold; ``post_attn.fold_ok``: TP4 / TP8, 2 .. 16
 # rows; the pooler whole, not row-sharded; no bf16-expert or aux build). Their layers' fold weights
 # (``post_attn.fold_weights``, FOLD_BYTES a layer a rank) are composed at load, and ``post_attn.FoldRouterSync``
 # recomposes a layer's router part after SGLang's expert placement renumbers it (``register_post_placement``). Changes
@@ -373,7 +388,7 @@ class BuddySync:
         self.runner = runner
         self.check = check  # (BUDDY_CHECK) each refreshed layer's copies checked byte for byte
         self.layer_of = {id(runner.modules[i].mlp): i for i in runner.buddy_w}
-        self.addrs = {i: [t.data_ptr() for t in w] for i, w in runner.buddy_w.items()}  # (k3_budtab's entries)
+        self.addrs = {i: [0 if t is None else t.data_ptr() for t in w] for i, w in runner.buddy_w.items()}  # (k3_budtab's entries)
         self.done = []  # the layers refreshed, in order
         self.moved = 0  # the experts the refreshed layers' placements moved (any rank's)
 
@@ -385,7 +400,7 @@ class BuddySync:
         self.done.append(i)
         self.moved += 0 if src is None else sum(s != p for p, s in enumerate(src))
         if self.check:
-            if [t.data_ptr() for t in self.runner.buddy_w[i]] != self.addrs[i]:
+            if [0 if t is None else t.data_ptr() for t in self.runner.buddy_w[i]] != self.addrs[i]:
                 raise RuntimeError(f"Muse Spark K3 buddy: layer {i}'s copies moved (k3_budtab holds the load-time addresses)")
             if bad := self.runner._buddy_stale([i]):
                 raise RuntimeError(f"Muse Spark K3 buddy: rank {self.runner.rank}'s copies of layer(s) {bad} differ from rank r - 1's experts after the refresh")
@@ -532,8 +547,8 @@ class MuseMonoRunner:
         )
 
         why = []
-        if self.npes != 4:
-            why.append(f"a TP {self.npes} group (the fold is built for TP 4)")
+        if self.npes not in (4, 8):
+            why.append(f"a TP {self.npes} group (the fold is built for TP 4 and TP 8)")
         if not SPLIT_BUILDS:
             why.append("SGLANG_AMD_MONO_SPLIT_BUILDS=0 (the fold builds are the split sliding / full ones)")
         if self.loop_verify:
@@ -947,7 +962,7 @@ class MuseMonoRunner:
                     pf=CODE_PREFETCH,
                     plan_in=ATTN_PLAN,
                     bf16_exp=bf16_exp,
-                    buddy=self.buddy_w is not None and not bf16_exp,  # (no buddy copies of bf16 experts)
+                    buddy=self.buddy_w is not None and (not bf16_exp or BUDDY_BF16),  # (bf16 copies: BUDDY_BF16)
                     **k2_router_opts(rows),
                     **merged_handoff_opts(),
                     bfree=K2_BFREE and self._pshard(rows) and not fold,
@@ -955,6 +970,11 @@ class MuseMonoRunner:
                     **({"fold": True} if fold else {}),
                 )  # fmt: skip
             )
+            if self.kv_rows or self.swa_rows:  # (a head-major pool: these builds' symbols carry _hm<rows> / _hs<rows>)
+                logging.getLogger(__name__).info(
+                    "Muse Spark layer build: %d rows, kind %r, kv_rows %d, swa_rows %d", rows, kind, self.kv_rows,
+                    self.swa_rows,
+                )  # fmt: skip
         return self._layer[key]
 
     def layer_loop_kernel(self, rows: int, q_len: int, kind: str = ""):
@@ -1125,18 +1145,23 @@ class MuseMonoRunner:
     def _load_buddy(self) -> dict:
         """Every MXFP4 layer's experts of the ring predecessor (rank r - 1), copied once: each rank sends its own
         (w13, s13, w2, s2) to rank r + 1 over the TP group's device communicator; a byte sum of every tensor checks
-        each copy against its owner's."""
+        each copy against its owner's. The bf16-expert layers K3 runs (``BUDDY_BF16``: layers 0 and 61) take copies of
+        their (w13, w2) too (no scales: their ``k3_budtab`` scale entries are 0, which the bf16 path never reads)."""
         import time
 
         t0, out = time.time(), {}
         self._buddy_raw = {}  # layer -> the copies' bytes (uint8, the owner's shapes): ``BuddySync`` refills these
         for i, L in enumerate(self.views):
-            if L.kind != "mxfp4" or L.s13 is None or L.s2 is None:
+            if L.kind == "bf16":
+                if not BUDDY_BF16:
+                    continue
+            elif L.kind != "mxfp4" or L.s13 is None or L.s2 is None:
                 continue
             got = [torch.empty_like(t) for t in self._buddy_own(i)]
             self._buddy_raw[i] = got
+            it = iter(got)
             out[i] = tuple(
-                g.view(o.dtype).view(o.shape) for g, o in zip(got, (L.w13, L.s13, L.w2, L.s2))
+                None if o is None else next(it).view(o.dtype).view(o.shape) for o in self._buddy_src(i)
             )
         self._buddy_copy(list(out))
         if self.rank == 0:
@@ -1148,10 +1173,17 @@ class MuseMonoRunner:
             )
         return out
 
-    def _buddy_own(self, i: int) -> list:
-        """Layer ``i``'s own (w13, s13, w2, s2) as bytes: the live expert tensors SGLang's placement moves in place."""
+    def _buddy_src(self, i: int) -> tuple:
+        """Layer ``i``'s own (w13, s13, w2, s2); a bf16-expert layer's scales are None."""
         L = self.views[i]
-        return [t.view(torch.uint8) for t in (L.w13, L.s13, L.w2, L.s2)]
+        if L.kind == "bf16":
+            return (L.w13, None, L.w2, None)
+        return (L.w13, L.s13, L.w2, L.s2)
+
+    def _buddy_own(self, i: int) -> list:
+        """Layer ``i``'s own expert tensors as bytes (the scales of an MXFP4 layer too): the live expert tensors
+        SGLang's placement moves in place."""
+        return [t.view(torch.uint8) for t in self._buddy_src(i) if t is not None]
 
     def _buddy_ring(self):
         """(TP device group, rank r + 1, rank r - 1) as global ranks: the buddy copies' ring."""
@@ -1178,8 +1210,8 @@ class MuseMonoRunner:
                 ops += [dist.P2POp(dist.isend, a.contiguous(), nxt, group), dist.P2POp(dist.irecv, b, prv, group)]
             for w in dist.batch_isend_irecv(ops):
                 w.wait()
-            sums_own.append(torch.stack([t.sum(dtype=torch.int64) for t in own]))
-            sums_got.append(torch.stack([g.sum(dtype=torch.int64) for g in got]))
+            sums_own.append(_sums4(own))
+            sums_got.append(_sums4(got))
         own_s = torch.stack(sums_own) if sums_own else torch.zeros(0, 4, dtype=torch.int64, device=self.device)
         got_s = torch.stack(sums_got) if sums_got else own_s.clone()
         every = [torch.empty_like(own_s) for _ in range(n)]
@@ -1236,7 +1268,9 @@ class MuseMonoRunner:
         off, _ = k3_scratch_layout()["k3_budtab"]  # (every TP size)
         tab = torch.zeros(LAYER_SLOTS * 4, dtype=torch.int64)
         for i, w in self.buddy_w.items():
-            tab[(i % LAYER_SLOTS) * 4 : (i % LAYER_SLOTS) * 4 + 4] = torch.tensor([_ptr(t) for t in w], dtype=torch.int64)
+            tab[(i % LAYER_SLOTS) * 4 : (i % LAYER_SLOTS) * 4 + 4] = torch.tensor(
+                [0 if t is None else _ptr(t) for t in w], dtype=torch.int64
+            )
         self.scratch_k3[off : off + tab.numel() * 8].copy_(tab.view(torch.uint8).to(self.device))
         torch.cuda.synchronize(self.device)
 
@@ -1244,7 +1278,7 @@ class MuseMonoRunner:
         """Layer ``i``'s ring-predecessor w13, s13, w2, s2 pointers (K3's buddy arguments)."""
         if self.buddy_w is None or i not in self.buddy_w:
             raise RuntimeError(f"Muse Spark layer {i}: no K3 buddy copies (SGLANG_AMD_MONO_MUSE_K3_BUDDY)")
-        return tuple(_ptr(t) for t in self.buddy_w[i])
+        return tuple(0 if t is None else _ptr(t) for t in self.buddy_w[i])
 
     @staticmethod
     def _k2_layer(view) -> bool:
@@ -1324,6 +1358,10 @@ class MuseMonoRunner:
         if not (AUX_FOLD and q_len == 8 and layers and self.use_kernels and self.use_layer):
             return
         self.aux_ld = len(layers) * HIDDEN
+        # (ONEOBJ) every MXFP4 layer's verify launch takes the aux build: compile those keys too
+        built = layers
+        if ONEOBJ and not self.fold_kinds:
+            built = sorted(set(layers) | {i for i, v in enumerate(self.views) if v.kind == "mxfp4"})
         # (each rank starts at its own share of the widths, as the build's precompile does)
         widths = list(widths)
         start = len(widths) * self.rank // max(self.npes, 1)
@@ -1332,7 +1370,7 @@ class MuseMonoRunner:
                 continue
             for next_k1, kind, bf16_exp in {
                 (self._next_k1(i), self._kind(i, rows, q_len), self.views[i].kind == "bf16")
-                for i in layers
+                for i in built
                 if i < len(self.views) and self._runs(i) and self.merged(i, rows, q_len)
             }:
                 compile_only(self.layer_kernel(rows, q_len, next_k1, kind, bf16_exp=bf16_exp, aux_ld=self.aux_ld))
@@ -1409,7 +1447,7 @@ class MuseMonoRunner:
     def bind(self, backend, pool) -> None:
         """The layers' caches, windows and the SWA slot table, after SGLang sized them."""
         no_capture("the caches bound")
-        hm_rows, hs_rows = set(), set()
+        hm_rows, hs_rows, all_rows = set(), set(), set()
         self.caches, self.windows = [], []
         for layer in self.modules:
             attn = layer.self_attn.attn
@@ -1422,6 +1460,8 @@ class MuseMonoRunner:
                 hm_rows |= {kv_head_major_rows(k), kv_head_major_rows(v)}
             else:
                 hs_rows |= {kv_head_major_rows(k), kv_head_major_rows(v)}
+            if not self.kv5d:
+                all_rows |= {int(k.shape[0]), int(v.shape[0])}  # (fp8 [rows, heads, dim], either layout)
             w = int(attn.sliding_window_size or -1)
             self.windows.append(w if w > 0 else 0)
         # a head-major full pool ([head][row][dim] storage, seen as [row][head][dim]): its rows (the
@@ -1436,6 +1476,21 @@ class MuseMonoRunner:
                 f"Muse Spark: the sliding layers' KV buffers mix layouts / sizes {sorted(hs_rows)}"
             )
         self.swa_rows = hs_rows.pop() if hs_rows else 0
+        # K1, K1T and the L0 table front store a layer's fp8 KV through one buffer resource at a u32 byte offset:
+        # (head rows + slot) HEAD_DIM + d on a head-major pool, (slot heads + head) HEAD_DIM + d on NHD. A layer's
+        # buffer past 2^32 bytes would wrap silently, so it is refused (TP 8: 2 heads x 64 B a row, at most 2^25 rows)
+        rows_max = (1 << 32) // (LOCAL_KV_HEADS * HEAD_DIM)
+        over = sorted(r for r in all_rows if r > rows_max)
+        if over:
+            raise RuntimeError(
+                f"Muse Spark: KV buffers of {over} rows exceed the kernels' u32 byte offsets (at most {rows_max} rows "
+                f"of {LOCAL_KV_HEADS} heads x {HEAD_DIM} B)"
+            )
+        if self.kv_rows or self.swa_rows:
+            logging.getLogger(__name__).info(
+                "Muse Spark KV head-major: full kv_rows %d, sliding swa_rows %d (at most %d rows)",
+                self.kv_rows, self.swa_rows, rows_max,
+            )  # fmt: skip
         self.swa_map = pool.full_to_swa_index_mapping
         self.backend, self.pool = backend, pool
         if self.tpx and self.tpx_w is None:
@@ -1689,10 +1744,13 @@ class MuseMonoRunner:
                 self.caches[i + 1] if next_k1 else self.caches[i]
             )
             cos_sin1 = L1.cos_sin if L1.cos_sin is not None else self.any_cos_sin
-            # (AUX_FOLD) a capture layer's verify launch takes the aux build, its slot address in ``arg_pad``
-            aux_ld = self.aux_ld if q_len == 8 and aux is not None and aux_slot >= 0 else 0
+            # (AUX_FOLD) a capture layer's verify launch takes the aux build, its slot address in ``arg_pad``; (ONEOBJ)
+            # every MXFP4 layer's too, arg_pad 0 off the capture layers
+            cap = aux is not None and aux_slot >= 0
+            one = ONEOBJ and not bf16_exp and not self.fold_kinds
+            aux_ld = self.aux_ld if q_len == 8 and (cap or one) else 0
             aux_at = 0
-            if aux_ld:
+            if aux_ld and cap:
                 if not (aux.dtype == torch.bfloat16 and aux.stride(1) == 1 and aux.stride(0) == aux_ld and aux.shape[0] >= rows):  # fmt: skip
                     raise RuntimeError(
                         f"Muse Spark launch: aux {tuple(aux.shape)} {aux.dtype} strides {aux.stride()}, "

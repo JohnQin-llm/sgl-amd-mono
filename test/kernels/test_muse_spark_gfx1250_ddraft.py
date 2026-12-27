@@ -56,6 +56,11 @@ def _conv32(x, delta, base, D):
     return (c[:, 0] * xb + c[:, 1] * prev).reshape(rows, D.H)
 
 
+def _nf(xf):
+    """(``DFR`` N) a row's 1 / rms (the kernel's norm factor, from the rows' fp32 values) as a [rows, 1] column."""
+    return torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS)
+
+
 def _rms(x, w):
     xf = x.float()
     return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS) * w.float()).to(
@@ -116,6 +121,22 @@ def _attn(qkv, kc, vc, ctx, r2t, rp, scale):
                 o[t, h * 1024 : (h + 1) * 1024] = (p @ V).reshape(-1)
     return o.to(torch.bfloat16)
 
+
+
+def _cp_coef(scratch, region, S, D):
+    """(``FDR_CP``) a projection's coefficients [S, COEF_ROWS]: no reduce writes them, so they are its K parts'
+    partials (scratch ``region`` (offset, bytes): [K part][token][row] pairs) summed in part order from part 0,
+    as the kernel's readers sum them (``draft_mlp.cp_sum``)."""
+    from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
+
+    off, nbytes = region
+    pairs = scratch[off : off + nbytes].view(torch.int32).reshape(-1, 2)
+    parts = pairs[: D.K_PARTS * MAX_TOKENS * D.COEF_ROWS, 0].contiguous().view(torch.float32)
+    parts = parts.reshape(D.K_PARTS, MAX_TOKENS, D.COEF_ROWS)[:, :S]
+    v = parts[0].clone()
+    for kp in range(1, D.K_PARTS):
+        v = v + parts[kp]
+    return v
 
 def _post(o, coef, w, D):
     d = _gemv(o, w["w_o"]).to(torch.bfloat16).float()
@@ -294,6 +315,7 @@ class _Draft:
 @pytest.mark.parametrize("tp", [8, 4])
 @pytest.mark.parametrize("rows", [8, 16])
 def test_ddraft_matches_the_draft_layers(rows, tp):
+    from sgl_amd_mono.muse_spark.gfx1250 import draft_attn_half as DH
     from sgl_amd_mono.muse_spark.gfx1250 import draft_layer as DL
     from sgl_amd_mono.muse_spark.gfx1250 import draft_mlp as D
 
@@ -319,7 +341,12 @@ def test_ddraft_matches_the_draft_layers(rows, tp):
         # checks D-pre's add path exactly)
         coef_ref, q_ref, k_ref, v_ref = _pre(d.res_pre, w4, d.slots, d.positions, d.cos_sin, D, tp)  # fmt: skip
         c_atol = 2e-2 * coef_ref.float().pow(2).mean().sqrt().item()
-        _close(d.coef, coef_ref.reshape(S, -1), 1 / 64, c_atol, "D-pre coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
+        # (``FDR_CP``: D-pre's coefficients are its scratch's K-part partials, no ``coef`` tensor is written)
+        pre_coef = _cp_coef(d.s_pre, DH.dp_scratch_layout(tp)["dp_cpart"], S, D) if getattr(D, "FDR_CP", False) else d.coef  # fmt: skip
+        dfr_n = getattr(D, "dfr_n_on", lambda *_: False)(S, tp)
+        if dfr_n:  # (``DFR`` N: the partials are of u = bf16(sum w), the readers scale the sum by the token's 1 / rms)
+            pre_coef = pre_coef * _nf(d.res_pre.float())
+        _close(pre_coef, coef_ref.reshape(S, -1), 1 / 64, c_atol, "D-pre coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
         QK = q_ref.shape[1]
         _close(d.q[:, :QK], q_ref, 1 / 32, 1e-2, "D-pre q", bad_max=0.002, cos_min=0.9999)  # fmt: skip
         # the block's k / v rows (bf16): from the stand-in like the coefficients (atol 2% of
@@ -345,7 +372,7 @@ def test_ddraft_matches_the_draft_layers(rows, tp):
             o = d.flags[ob_off : ob_off + ob_bytes].view(torch.int32).reshape(-1, 2)[:, 0].contiguous()  # fmt: skip
             o = o.view(bf)[: S * QK].reshape(S, QK)
         _close(o, _attn(d.q, kc, vc, d.ctx, d.r2t, d.rp, d.scale), 1 / 32, 2e-2, "D-attn o", bad_max=0.001, cos_min=0.9999)  # fmt: skip
-        _close(d.attn_out, _post(o, d.coef.reshape(S, 2, D.TAPS, D.GROUPS), w4, D), 1 / 32, 2e-2, "D-post attn_out", bad_max=0.002, cos_min=0.9999)  # fmt: skip
+        _close(d.attn_out, _post(o, pre_coef.reshape(S, 2, D.TAPS, D.GROUPS), w4, D), 1 / 32, 2e-2, "D-post attn_out", bad_max=0.002, cos_min=0.9999)  # fmt: skip
         # D-MLP's coefficients (its scratch's ``dm_coef``), then out from them: an fp32 ulp
         # of a coefficient decides which way an hc at a bf16 tie rounds, and each flipped hc
         # moves whole gate / up rows (TP 4's 7168-term down sums carry more of them)
@@ -357,13 +384,32 @@ def test_ddraft_matches_the_draft_layers(rows, tp):
             mlp_coef[: MAX_TOKENS * D.COEF_ROWS, 0].contiguous().view(torch.float32)
         )
         mlp_coef = mlp_coef.reshape(MAX_TOKENS, D.COEF_ROWS)[:S]
+        if getattr(D, "FDR_CP", False):  # (no reduce writes ``dm_coef``: its K-part partials)
+            mlp_coef = _cp_coef(d.s_mlp, D.dm_scratch_layout(tp)["dm_cpart"], S, D)
+            if dfr_n:  # (``DFR`` N, as D-pre's: the norm's fp32 sum res' + attn_out)
+                mlp_coef = mlp_coef * _nf(d.res_pre.float() + d.attn_out.float())
         out_ref, res_ref, mlp_coef_ref = _mlp(
             d.res_pre, d.attn_out, w4, D, tp, mlp_coef
         )
         assert torch.equal(res_out, res_ref), (
             "D-MLP res_out is not bf16(res' + attn_out)"
         )
-        _close(mlp_coef, mlp_coef_ref, 1 / 64, 1e-3, "D-MLP coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
+        # the coefficients vs an fp64 chain from the same inputs (printed for every arm: ``DFR`` N's judge compares the
+        # kernel's error of an N run with the kernel's of a stock run; "emul" = torch's bf16 h with exact sums)
+        s64 = d.res_pre.double() + d.attn_out.double()
+        h64 = s64 * torch.rsqrt(s64.pow(2).mean(-1, keepdim=True) + EPS) * w4["w_post"].double()
+        ref64 = h64 @ w4["w_kp"].double().t()
+        n64 = ref64.pow(2).mean().sqrt()
+        e_k = ((mlp_coef.double() - ref64).pow(2).mean().sqrt() / n64).item()
+        e_b = ((mlp_coef_ref.double() - ref64).pow(2).mean().sqrt() / n64).item()
+        print(f"NUMERICS D-MLP coef rel_rms vs fp64: kernel {e_k:.4e} emul {e_b:.4e} (DFR N {int(dfr_n)})", flush=True)
+        if dfr_n:
+            # (``DFR`` N, draft numerics #1: the bit-faithful bound holds the stock rounding point) a sanity bound
+            # here (2x the exact-sum emulation's error); the judge is offline, kernel N vs kernel stock, 1.25x
+            assert e_k <= 2.0 * e_b + 1e-9, f"D-MLP coef (DFR N): rel rms vs fp64 {e_k:.3e} > 2 x emul {e_b:.3e}"
+            _close(mlp_coef, mlp_coef_ref, 1 / 64, 2e-2 * mlp_coef_ref.float().pow(2).mean().sqrt().item(), "D-MLP coef (DFR N)", bad_max=0.001, cos_min=0.99999)  # fmt: skip
+        else:
+            _close(mlp_coef, mlp_coef_ref, 1 / 64, 1e-3, "D-MLP coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
         _close(out, out_ref, 1 / 32, 2e-2, "D-MLP out", bad_max=0.002, cos_min=0.9999)
         # the five layers end to end: this random-weight chain amplifies each layer's bf16
         # rounding flips (the torch chain with fp32 GEMV sums drifts from the fp64 one by as

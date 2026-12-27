@@ -126,6 +126,7 @@ def k3_context(
         "pw": lds.pw.ptr,
         "ring": lds.ring.ptr,
         **({"ystg": lds.ystg.ptr} if ffn.K3_YDBM else {}),
+        **({"l1m": lds.l1m.ptr} if ffn.L1FFN else {}),
         "put": mb.put,
         "put_bf": mb.put_bf,
         "put_words": mb.put_words,

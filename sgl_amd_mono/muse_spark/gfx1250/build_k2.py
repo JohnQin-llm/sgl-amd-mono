@@ -99,9 +99,9 @@ class K2Build(msgspec.Struct, frozen=True):
     # (pshard) the boundary CTAs take no router / pooler job (their tiles spread over the part's other CTAs): their
     # pred task starts right after the boundary part, not behind a pass that waited for x late. Bit-identical
     bfree: bool = False
-    # the pooler and router folded into the o GEMV's all-reduce (``post_attn.fold_ok``: TP4, 2 .. 16 rows): the layer's
-    # fold weights in ``arg_pad``, ``w_pool`` the whole pooler (read in place). Changes the arithmetic on purpose
-    # (closer to float64 than the unfolded chain: tp4mono/kwork/fold64.py)
+    # the pooler and router folded into the o GEMV's all-reduce (``post_attn.fold_ok``: TP4 / TP8, 2 .. 16 rows): the
+    # layer's fold weights in ``arg_pad``, ``w_pool`` the whole pooler (read in place). Changes the arithmetic on
+    # purpose (closer to float64 than the unfolded chain: tp4mono/kwork/fold64.py)
     fold: bool = False
     # (test hook) ``o`` holds the og rows already (the merged launch's ``device.OG_ONCE`` form) and no o flags: a K2
     # launch on its own fed a merged launch's og rows
@@ -109,6 +109,9 @@ class K2Build(msgspec.Struct, frozen=True):
     # (S3, sliding merged launches; needs post_attn.O_TILE) each o CTA merges its head pair's rows from the
     # attention's TGP partials (``attention.merge_rows``) instead of polling the merge's og rows. Bitwise
     part_k2: bool = False
+    # (ATTNX_OSR, post_attn.OSR: read at import, so in the key) the o all-reduce as sentinel words in two layer-parity
+    # copies of ``attn``, re-armed by the boundary after its ss put. Bitwise
+    osr: bool = post_attn.OSR
 
 
 def k2_context(
@@ -267,7 +270,9 @@ def build_k2(key: K2Build):
         **({"fd": 1} if key.fold else {}),
         **({"pk": 1} if key.part_k2 else {}),
         **({"oi": 1} if key.og_in else {}),
+        **({"osr": 1} if key.osr else {}),
     )
+    assert key.osr == post_attn.OSR and (not key.osr or not key.fold), (key.osr, post_attn.OSR, key.fold)
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     flags_offset = sym_bytes(W)
