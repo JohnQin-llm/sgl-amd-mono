@@ -29,11 +29,13 @@ RMSNorm(bf16(out + res_out)) w_final, in place, and moves the epoch on itself
 > 1 a failed wait flags every rank (the guard's flags in D-post's peer buffer).
 """
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import guard
@@ -41,12 +43,14 @@ from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.epoch import kernel_symbol
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    KernArgs,
     butterfly,
     fresh,
     hw_rsq,
     load_ptr64,
     peer_bases,
     rsrc,
+    sload64,
     uniform,
 )
 from sgl_amd_mono.common.plan import (
@@ -71,6 +75,10 @@ _STREAM = fx.Stream(None)
 
 Q_LEN = 8  # rows a request: the draft block
 LAYERS = 5
+# SGLANG_AMD_MONO_MUSE_DD_LAZY=1 (opt-in, default 0; bitwise): every kernel argument and layer weight pointer
+# read where a stage first uses it (``_Args``), not held in SGPRs across the layer loop (637 -> 222 SGPR spills on the
+# served word, 438 -> 119 with DFR EH)
+DD_LAZY = os.environ.get("SGLANG_AMD_MONO_MUSE_DD_LAZY", "0") == "1"
 # the attention output to D-post: each level-2 merge stores its o rows (bf16, device scope) and raises its
 # (request, KV head, row tile)'s flag; the o GEMV CTAs poll those few flags, then load o once (else: the o rows
 # as tagged pairs every CTA polls word by word, a broadcast poll over the attention)
@@ -153,6 +161,56 @@ def _attn_args(a: dict, k_cache, v_cache) -> dict:
     }  # fmt: skip
 
 
+class _Lazy:
+    """A value ``_Args`` builds where it is read (``fn()``), not where it is set."""
+
+    def __init__(self, fn):
+        self.fn = fn
+
+
+class _Args:
+    """The launch's arguments by name, read where a stage asks for them first: a kernel argument from the kernarg
+    segment (``KernArgs``: one scalar load), a ``_Lazy`` entry by its function, anything else as set; a read value is
+    kept for this ``_Args``'s later reads (one SSA value: a poll's first round and its loop share a descriptor) but not
+    passed to a ``child``. So no kernel argument and no layer weight pointer is held in SGPRs across the layer loop
+    (held, they spilled to VGPR lanes)."""
+
+    def __init__(self, ka, names, vals=None):
+        self._ka, self._names, self._vals, self._got = ka, frozenset(names), dict(vals or {}), {}
+
+    def __getitem__(self, k):
+        if k in self._got:
+            return self._got[k]
+        if k in self._vals:
+            v = self._vals[k]
+            if not isinstance(v, _Lazy):
+                return v
+            v = v.fn()
+        elif k in self._names:
+            v = getattr(self._ka(k), k)
+        else:
+            raise KeyError(k)
+        self._got[k] = v
+        return v
+
+    def __setitem__(self, k, v):
+        self._vals[k] = v
+
+    def __contains__(self, k):
+        return k in self._vals or k in self._names
+
+    def get(self, k, default=None):
+        return self[k] if k in self else default
+
+    def child(self):
+        """A copy whose own entries (a layer's) do not reach this one, nor this one's read values it."""
+        return _Args(self._ka, self._names, self._vals)
+
+    def kargs(self, *names):
+        """Kernel arguments ``names``, one scalar load each, read here."""
+        return self._ka(*names)
+
+
 def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
     """Layer ``layer``'s four stages on this CTA (``a``: the launch's arguments with
     the layer's weights and caches)."""
@@ -215,7 +273,7 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         D.coef_shard_s1(cp, npes, a["rank"])
     else:
         D.coef_shard(cp, 1, 0)
-    DH.run_dpre(_own_lanes(cp))
+    nf_pre = DH.run_dpre(_own_lanes(cp))  # (``DFR`` N: D-pre's 1 / rms a token, for D-post's conv1; else None)
     D.hand_barrier()
     # D-post (its context first: the attention prefetches its weights): the o box
     # polled, the attn_out flags
@@ -233,6 +291,8 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         extra["o_box"] = obox
     if cpd:
         extra["cp_part"] = cp["cpart"]
+        if nf_pre is not None:
+            extra["dfr_nf_pre"] = nf_pre
     if shard or s1 == 1:
         extra["coef_box"] = preg(a["sym_post"], dpc, "dpc")
     elif s1 == 2:
@@ -282,6 +342,18 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         assert cpd and npes < D.RS_NPES, "FDR_CTS needs FDR_CP and the one-hop TP sum"
         cm.update(cts_own=co["own_do"], cts_w=npes, cts_base=a["base_a"], cts_cpart=cp["cpart"])
     co["pf_next"] = lambda c: D.coef_prefetch(c, c["bid"], a["w_kp"], cm)
+    if D.eh_on(S, tp):
+        # (``DFR`` EH) each TP sum's wait issues the next front's coefficient head: D-post's D-MLP's, D-MLP's the next
+        # layer's D-pre (its W_kp loaded there; none after the last layer)
+        assert cpd and npes < D.RS_NPES, "DFR EH needs the whole-row coefficient GEMV (FDR_CP, no shard) and the one-hop TP sum"
+        co["eh_issue"] = lambda c: D.eh_mlp(c, cm)
+        wtab = a["wtab"]
+
+        def w_next():
+            nxt = fx.min(layer + 1, fx.Int32(LAYERS - 1))
+            return load_ptr64(wtab, nxt * len(WEIGHTS) + WEIGHTS.index("w_kpa"))
+
+        cm["eh_issue"] = lambda c: D.eh_pre(c, cp, w_next, layer < LAYERS - 1)
     # D-attn: the head flags before the tasks, the o rows into the o box
     attn_key = DA.DAttnBuild(S, Q_LEN, fault_site=fs, fault_after=fa, trace=tr, tp=tp)
     ca = DA.dattn_context(
@@ -299,9 +371,7 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         _own_lanes(ca),
         o_flag=obox if O_FLAGS else None,
         o_box=None if O_FLAGS else obox,
-        prefetch=lambda: DH.o_prefetch(
-            _own_lanes({}), fx.block_idx.x, a["w_o"], co["Q_K"]
-        ),
+        prefetch=lambda: _attn_prefetch(key, a, co, cm),
     )
     D.hand_barrier()
     DH.run_dpost(_own_lanes(co))
@@ -310,28 +380,69 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
     D.hand_barrier()  # the next layer's stages reuse the LDS
 
 
+def _attn_prefetch(key: DDraftBuild, a: dict, co: dict, cm: dict):
+    """D-attn's prefetch hook (after a CTA's attention tasks): D-post's W_o share (``L2PF``), and with ``DFR`` bit 1 in
+    a rows-8 TP-8 launch the idle CTAs' slices of the D-MLP weights (``draft_mlp.dfr_warm``). The window's busy CTAs
+    are static at that shape: the task CTAs follow D-pre's (GQA + 2) KV-head head-row jobs (draft_attn ``tb``), at most
+    ``MAX_TASKS`` of them (a 2048 + 8 key window: 5 partitions x 4 row tiles), and the level-2 merges sit on the last
+    ``n_l2`` CTAs (``mbid``)."""
+    DH.o_prefetch(_own_lanes({}), fx.block_idx.x, a["w_o"], co["Q_K"])
+    S, tp = key.tokens, key.tp
+    if D.DFR & 1 and S == Q_LEN and tp == 8:  # (Python: build-time)
+        head_jobs = (DA.GQA + 2) * DA.local_kv_heads(tp) * S
+        max_tasks = 5 * ((DA.attn_rows(Q_LEN) + 15) // 16)  # (nt 1: a task a row tile)
+        n_l2 = (S // Q_LEN) * DA.local_kv_heads(tp) * ((DA.attn_rows(Q_LEN) + 15) // 16)
+        assert DA.DAttnBuild(S, Q_LEN).nt == 1 and head_jobs + max_tasks < BLOCKS - n_l2
+        D.dfr_warm(_own_lanes(dict(cm)), head_jobs, head_jobs + max_tasks, BLOCKS - n_l2)
+
+
 def run_table_layer(key: DDraftBuild, lds, a: dict, ep, layer):
     """Layer ``layer``: its weights from ``wtab``, its caches the layer's of ``kv``; its
     input the first layer's x or the previous layer's out (res: res_out); ``ep`` the
     step (the epoch word, read at the launch's entry)."""
     layer = fx.Int32(layer)
-    first = layer == 0
-    la = dict(a)
+    if not DD_LAZY:
+        first = layer == 0
+        la = dict(a)
+        for j, nm in enumerate(WEIGHTS):
+            la[nm] = load_ptr64(a["wtab"], layer * len(WEIGHTS) + j)
+        if D.DRH_CTSP:
+            # (``DRH_CTSP``) the previous layer's D-MLP base taps (its conv1, which D-pre now applies; layer 0 never reads it)
+            la["base_prev"] = load_ptr64(a["wtab"], fx.max(layer - 1, fx.Int32(0)) * len(WEIGHTS) + WEIGHTS.index("base"))
+        k, v = a["kv"][0]
+        for i in range(1, LAYERS):
+            k, v = (
+                (layer == i).select(a["kv"][i][0], k),
+                (layer == i).select(a["kv"][i][1], v),
+            )
+        la.update(k_cache=k, v_cache=v)
+        la["first"] = first.select(fx.Int32(1), fx.Int32(0))
+        la["x"] = first.select(a["x"], a["out"])
+        la["res"] = first.select(a["x"], a["res_out"])
+        run_layer(key, lds, la, ep * LAYER_SLOTS + layer + 1, layer)
+        return
+    la = a.child()
+    # (each read where a stage uses it: a scalar load of the layer's wtab row, the select over the kernel arguments)
     for j, nm in enumerate(WEIGHTS):
-        la[nm] = load_ptr64(a["wtab"], layer * len(WEIGHTS) + j)
+        la[nm] = _Lazy(lambda j=j: sload64(la["wtab"] + fx.Int64(layer * len(WEIGHTS) + j) * 8))
     if D.DRH_CTSP:
         # (``DRH_CTSP``) the previous layer's D-MLP base taps (its conv1, which D-pre now applies; layer 0 never reads it)
-        la["base_prev"] = load_ptr64(a["wtab"], fx.max(layer - 1, fx.Int32(0)) * len(WEIGHTS) + WEIGHTS.index("base"))
-    k, v = a["kv"][0]
-    for i in range(1, LAYERS):
-        k, v = (
-            (layer == i).select(a["kv"][i][0], k),
-            (layer == i).select(a["kv"][i][1], v),
-        )
-    la.update(k_cache=k, v_cache=v)
-    la["first"] = first.select(fx.Int32(1), fx.Int32(0))
-    la["x"] = first.select(a["x"], a["out"])
-    la["res"] = first.select(a["x"], a["res_out"])
+        la["base_prev"] = _Lazy(lambda: load_ptr64(la["wtab"], fx.max(layer - 1, fx.Int32(0)) * len(WEIGHTS) + WEIGHTS.index("base")))
+
+    def cache(t):
+        def f():
+            ks = la.kargs(*(f"{t}{i}" for i in range(LAYERS)))
+            c = getattr(ks, f"{t}0")
+            for i in range(1, LAYERS):
+                c = (layer == i).select(getattr(ks, f"{t}{i}"), c)
+            return c
+
+        return _Lazy(f)
+
+    la["k_cache"], la["v_cache"] = cache("k"), cache("v")
+    la["first"] = _Lazy(lambda: (layer == 0).select(fx.Int32(1), fx.Int32(0)))
+    la["x"] = _Lazy(lambda: (layer == 0).select(la.kargs("x").x, la.kargs("out").out))
+    la["res"] = _Lazy(lambda: (layer == 0).select(la.kargs("x").x, la.kargs("res_out").res_out))
     run_layer(key, lds, la, ep * LAYER_SLOTS + layer + 1, layer)
 
 
@@ -421,12 +532,13 @@ def build_ddraft(key: DDraftBuild):
     out / res_out the last layer's), the flags (``dl_flags_layout`` bytes), ``rank``,
     ``epoch``, and ``w_final`` (the final norm's weight, bf16 [H]; 0: no final norm,
     out / res_out the last layer's and the host moves the epoch on)."""
+    assert not D.DFR_M5 or key.npes == 1, "DFR bit 32 (timing-only probe, wrong outputs) builds at npes 1 only"
     S, npes = key.tokens, key.npes
     assert S % Q_LEN == 0 and 1 <= S <= MAX_TOKENS and LAYERS == 5
     name = kernel_symbol(
         "muse_spark_ddraft", s=S, w=npes, f=key.fault_site, t=int(key.trace), **D.symbol_params(key)
     )  # fmt: skip
-    keyed = key_tuple(key, SOURCES) + D.knob_key()
+    keyed = key_tuple(key, SOURCES) + D.knob_key() + ((("dd_lazy", DD_LAZY),) if DD_LAZY else ())
     Lds = _lds_union(key)
     # a failed wait flags every rank: the guard's flags follow D-post's peer regions
     flags_offset = DH.do_sym_bytes(npes)
@@ -439,8 +551,7 @@ def build_ddraft(key: DDraftBuild):
             fault_site=key.fault_site or None, fault_after=key.fault_after,
         )  # fmt: skip
 
-    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
-    def ddraft(
+    def ddraft_body(
         wtab: Int64, k0: Int64, v0: Int64, k1: Int64, v1: Int64, k2: Int64, v2: Int64, k3: Int64, v3: Int64,
         k4: Int64, v4: Int64,
         x: Int64, cos_sin: Int64, positions: Int64, pos64: Int32, slots: Int64, slot64: Int32, res_pre: Int64,
@@ -460,17 +571,27 @@ def build_ddraft(key: DDraftBuild):
             # a plain load: an earlier launch or the host wrote it, and every CTA reads
             # the one line (device-scope loads of a hot line serialize, ~100 ns each)
             ep = uniform(bo.buffer_load(rsrc(epoch), 0, vec_width=1, dtype=T.i32))
-            a = {
-                "wtab": wtab, "kv": [(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)],
-                "x": x, "cos_sin": cos_sin, "positions": positions, "pos64": pos64,
-                "slots": slots, "slot64": slot64, "res_pre": res_pre, "q": q, "coef": coef, "scratch_pre": scratch_pre,
-                "o": o, "page_table": page_table, "table_stride": table_stride, "table_bytes": table_bytes,
-                "req_pool": req_pool, "rpi64": rpi64, "seq_lens": seq_lens, "lens64": lens64,
-                "scale_bits": scale_bits, "scratch_attn": scratch_attn, "attn_out": attn_out,
-                "scratch_post": scratch_post, "sym_post": sym_post, "peers_post": peers_post, "res_out": res_out,
-                "out": out, "scratch_mlp": scratch_mlp, "sym_mlp": sym_mlp, "peers_mlp": peers_mlp, "flags": flags,
-                "rank": rank,
+            # every argument read where a stage uses it (``_Args``: KernArgs scalar loads), not held over the layers, but:
+            # the guard's (held over the launch anyway) and the peer tables (LLVM rematerializes the peer bases at each
+            # push from the arguments); D-pre's and D-MLP's scratch bases (read in both arms of divergent branches, a
+            # loaded base reaches their polls as a VGPR phi: 16 waterfall loops each)
+            held = {
+                "sym_post": sym_post, "peers_post": peers_post, "sym_mlp": sym_mlp, "peers_mlp": peers_mlp, "rank": rank,
+                "scratch_pre": scratch_pre, "scratch_mlp": scratch_mlp,
             }  # fmt: skip
+            a = _Args(ka, [n for n in ka.offs if n not in ("epoch", "w_final")], held)
+            if const_expr(not DD_LAZY):
+                a = {
+                    "wtab": wtab, "kv": [(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)],
+                    "x": x, "cos_sin": cos_sin, "positions": positions, "pos64": pos64,
+                    "slots": slots, "slot64": slot64, "res_pre": res_pre, "q": q, "coef": coef, "scratch_pre": scratch_pre,
+                    "o": o, "page_table": page_table, "table_stride": table_stride, "table_bytes": table_bytes,
+                    "req_pool": req_pool, "rpi64": rpi64, "seq_lens": seq_lens, "lens64": lens64,
+                    "scale_bits": scale_bits, "scratch_attn": scratch_attn, "attn_out": attn_out,
+                    "scratch_post": scratch_post, "sym_post": sym_post, "peers_post": peers_post, "res_out": res_out,
+                    "out": out, "scratch_mlp": scratch_mlp, "sym_mlp": sym_mlp, "peers_mlp": peers_mlp, "flags": flags,
+                    "rank": rank,
+                }  # fmt: skip
             # D-attn's plan, every layer's (the step's requests and page table): its
             # loads beside the epoch word's, its page ids in flight over layer 0's D-pre
             a["attn_plan"] = DA.dattn_plan(
@@ -481,9 +602,19 @@ def build_ddraft(key: DDraftBuild):
             )
             for i in range(LAYERS):
                 run_table_layer(key, lds, a, ep, i)
-            if w_final != 0:
-                stage_final_norm(key, lds, a, epoch, ep, w_final)
+            if const_expr(DD_LAZY):
+                fin = ka("epoch", "w_final")
+                if fin.w_final != 0:
+                    stage_final_norm(key, lds, a, fin.epoch, ep, fin.w_final)
+            else:
+                if w_final != 0:
+                    stage_final_norm(key, lds, a, epoch, ep, w_final)
             csync.IPF_KB[0], csync.IPF_GUARD[0] = 0, False
+
+    ka = KernArgs(
+        [(n, 8 if t is Int64 else 4) for n, t in ddraft_body.__annotations__.items() if n != "return"]
+    )
+    ddraft = flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])(ddraft_body)
 
     @flyc.jit
     def launch(

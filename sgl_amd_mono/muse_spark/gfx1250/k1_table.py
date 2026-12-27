@@ -58,7 +58,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     release_stores,
     step_tag,
 )
-from sgl_amd_mono.muse_spark.gfx1250.layer import NEXTL, NEXTL_QP, k1_ogs_task_rearm, k1_xs_rearm
+from sgl_amd_mono.muse_spark.gfx1250.layer import NEXTL, NEXTL_QP, _with_xins_rearm, k1_ogs_task_rearm, k1_xs_rearm
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
     kvp_word,
     ATTNX_OGS,
@@ -66,9 +66,11 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     GATE_TASKS,
     HEAD_TASKS,
     K1_XSN,
+    K2_XINS,
     OGS_WORDS,
     TOKEN_LANES,
     TOKENS_PER_PASS,
+    XINS_WORDS,
     k1_scratch_layout,
     token_passes,
 )
@@ -95,6 +97,7 @@ class K1TBuild(msgspec.Struct, frozen=True):
     nextl: bool = bool(NEXTL)  # (NEXTL F-d) device-scope outputs, the stream on the task CTAs, k1_done flags
     xsn: bool = K1_XSN  # (NEXTL BND-XS) the step-start re-arm of the sentinel x copy (layer.k1_xs_rearm)
     axo: bool = ATTNX_OGS  # (ATTNX_OGS) the first layer's og sentinel parity re-armed (layer.k1_ogs_task_rearm)
+    xins: bool = K2_XINS  # (K2_XINS) the first layer's xin sentinel parity re-armed (layer.k1_xins_task_rearm)
     qp: int = NEXTL_QP & 1  # (NEXTL QP bit 1) the q rows also as tagged pairs (``k1_qp``), as a standalone K1's
     kvp: int = (NEXTL_QP >> 2) & 1  # (NEXTL KVP) the new tokens' fp8 K / V words also as tagged pairs (``k1_kvp``)
 
@@ -346,6 +349,7 @@ def build_k1t(key: K1TBuild):
     tokens = key.tokens
     assert 1 <= tokens <= MAX_TOKENS and key.tp == TP, key
     assert key.nextl == bool(NEXTL) and key.xsn == K1_XSN and key.axo == ATTNX_OGS, (key, NEXTL, K1_XSN, ATTNX_OGS)
+    assert key.xins == K2_XINS, (key.xins, K2_XINS)
     name = kernel_symbol(
         "muse_spark_k1t",
         **({"tp": key.tp} if key.tp != 8 else {}),
@@ -356,13 +360,14 @@ def build_k1t(key: K1TBuild):
         **({"nx": 1} if key.nextl else {}),
         **({"xs": 1} if key.xsn else {}),
         **({"axo": 1} if key.axo else {}),
+        **({"xin": 1} if key.xins else {}),
         **({"qp": 1} if key.qp else {}),
         **({"kvp": 1} if key.kvp else {}),
     )
     keyed = key_tuple(key, SOURCES)
     ntask = HEAD_TASKS + GATE_TASKS
     grid = ntask if key.nextl else ntask + tokens
-    k1s = key.nextl or key.xsn or key.axo  # (NEXTL / ATTNX_OGS) the K1 state arguments
+    k1s = key.nextl or key.xsn or key.axo or key.xins  # (NEXTL / ATTNX_OGS / K2_XINS) the K1 state arguments
     layout = k1_scratch_layout()
 
     def body(args, scratch=None, epoch=None, layer=None):
@@ -400,6 +405,9 @@ def build_k1t(key: K1TBuild):
                 # tasks (and, under F-d, before their release and k1_done)
                 ogs_k = sreg(scratch, layout["k1_ogs_s"][0], "k1_ogs_s")
                 c["task_pre"] = lambda j: k1_ogs_task_rearm(c, ogs_k, (layer & 1) * OGS_WORDS, j, tokens)
+            if const_expr(key.xins):
+                # (K2_XINS) as build_k1: layer ``layer``'s xin sentinel parity, re-armed by the task CTAs before their tasks
+                _with_xins_rearm(c, sreg(scratch, layout["k1_xins_s"][0], "k1_xins_s"), (layer & 1) * XINS_WORDS, tokens)
         _run_k1t(c, fx.Int32(bid))
 
     def args_of(ids, tq, tk, tv, tg, embed, stream_out, cos_sin, positions, slots, swa_map, k_cache, v_cache, q_out,

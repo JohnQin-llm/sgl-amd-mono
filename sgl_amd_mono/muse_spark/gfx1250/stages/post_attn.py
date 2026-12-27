@@ -103,7 +103,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     TOP_K,
     TP,
 )
-from sgl_amd_mono.muse_spark.gfx1250.die import og_copy
+from sgl_amd_mono.muse_spark.gfx1250.die import cta_die, og_copy
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     ATTNX_OROT,
     OROT_T,
@@ -115,6 +115,8 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     FANOUT,
     FLAG_STRIDE,
     K2_OGR,
+    K2_XND,
+    XND_COPIES,
     OG_COPY_BYTES,
     OG_GAP,
     OG_HINT,
@@ -122,6 +124,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     PF_LINE,
     PUSH_SET,
     acquire_loads,
+    async_copy4,
     async_copy16,
     iprefetch,
     l2_prefetch,
@@ -142,6 +145,7 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     GQA,
     TRACE_LAYERS,
     TRACE_SLOTS,
+    XINS_W,
     token_tiles,
 )
 from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import (
@@ -250,10 +254,13 @@ assert not (OSR and O_SENT), "ATTNX_OSR is its own sentinel form: not with O_SEN
 # SGLANG_AMD_MONO_MUSE_ATTNX_OROT (device.ATTNX_OROT; in LayerBuild's key): an 8-row merged launch's one-stage
 # CTA-major o round as sentinel words (``put_sent_bf``: a bf16 pair a 4 B word, no tag word; SENT_NAN for a payload
 # equal to SENT) in slot (step % 3, layer) of ``attn_rot_s`` ([source][o CTA][token < OROT_T][slot][16 columns], the
-# ``attn`` CTA-major order at OROT_T tokens). The boundary polls its words and never re-arms them. Each merged launch
-# (every width, OROT on) re-arms its layer's slot of the next step (``layer.orot_rearm``) with no release: the slot's
-# readers were step - 2's (two steps ago), its writers are step + 1's (every rank's next step starts after this step's
-# last launch, the logits gather between). Bitwise: the same bf16 values, summed in rank order.
+# ``attn`` CTA-major order at OROT_T tokens). The boundary polls its words without re-arming them (``orot_specs``).
+# OROT 3: the same thread re-arms them at the end of its launch (``layer.orot_tail``), after its last release, so no
+# release waits for those stores. A slot is then armed again by the launch that wrote it: a skipped layer or step
+# leaves its slots armed. The slot's next writer is a launch two step bumps later at least (the next use of
+# step % 3), on the far side of the step's end (a plain kernel after the launch's completion, then the next step's
+# cross-rank rounds). OROT 1 / 2 (screen only): each merged launch re-arms its layer's slot of the next step
+# (``layer.orot_rearm``). Bitwise: the same bf16 values, summed in rank order.
 assert not (ATTNX_OROT and (OSR or O_SENT)), "ATTNX_OROT: its own sentinel form (not with OSR / O_SENT)"
 
 
@@ -278,6 +285,25 @@ def orot_slot(tag, layer, npes: int, nxt: int = 0):
     lay = fx.Int32(layer)
     step = (fx.Int32(tag) - lay - 1) >> (LAYER_SLOTS.bit_length() - 1)  # (LAYER_SLOTS a power of 2)
     return (((step + nxt) % 3) * LAYERS + lay) * orot_slot_words(npes)
+
+
+def orot_specs(reg, tag, layer, W: int, S: int, t, e0):
+    """(ATTNX_OROT) the boundary thread's words in this launch's slot of ``reg`` (``attn_rot_s``) for token ``t``, its
+    columns e0 + 2 PW q .. (``stage_a_part``'s e0): its poll specs [q][source], PW words each. ``stage_a_part`` polls
+    them; OROT 3's ``layer.orot_tail`` re-arms the same specs."""
+    PAIRS = A_PAIRS_MAX // a_parts(S)
+    PW = 2 if PAIRS % 2 == 0 else 1
+    OC = o_ctas(S)
+    rbase = orot_slot(tag, layer, W)
+    return [(reg, rbase + orot_at(src, t, e0 + 2 * PW * q, OC) // 2, PW) for q in range(PAIRS // PW) for src in range(W)]
+
+
+def orot_tail_specs(reg, tag, layer, W: int, S: int, t, part, tid):
+    """(ATTNX_OROT 3) ``orot_specs`` of boundary CTA (token ``t``, part ``part``)'s thread ``tid``: ``stage_a_part``'s
+    e0 from the same expression."""
+    A_PARTS = a_parts(S)
+    NC = 2 * (A_PAIRS_MAX // A_PARTS)
+    return orot_specs(reg, tag, layer, W, S, t, part * (HIDDEN // A_PARTS) + tid * NC)
 # SGLANG_AMD_MONO_MUSE_O_SELF=1 (opt-in, default 0; read at import, not in a key: a cache dir an arm; the CTA-major
 # one-stage form only): the o all-reduce's own-rank partial through this GPU's L2 instead of its own (uncached) peer
 # buffer. An o CTA's wave group whose destination is its own rank stores the rows as tagged pairs to the
@@ -566,6 +592,24 @@ def route0(s: int) -> int:
     return XN0 + s
 
 
+def xnd_span(s: int) -> int:
+    """(K2_XND) the second xn copies' block span: the rows rounded up to whole XCD rounds (8 or 16)."""
+    return 8 * cdiv(s, 8)
+
+
+def xnd_base(s: int) -> int:
+    """(K2_XND) the second xn copies' first block: past the route tasks, on an XCD-round boundary (16 at 8 rows)."""
+    b = 8 * cdiv(route0(s) + s, 8)
+    assert XN0 == 0 and b + xnd_span(s) <= ap0(s), (s, b)
+    return b
+
+
+def xnd_block(s: int, t: int) -> int:
+    """(K2_XND) token t's second xn CTA: XCD (t + 4 + c) & 7 against the first copy's (t + c) & 7, so the two copies
+    sit on the two dies whatever the launch's rotation c (plain dispatch)."""
+    return xnd_base(s) + ((t + 4) % xnd_span(s))
+
+
 def a_parts(s: int) -> int:
     """CTAs a token's attention boundary at width ``s``: the largest power of two
     (at most A_PARTS_MAX) whose tasks fit the A_TASKS_MAX boundary CTAs."""
@@ -678,12 +722,12 @@ def k2_scratch_layout() -> dict:
             ("k2_xbuf", MAX_TOKENS * HIDDEN * 4 // PAIR_BYTES),
             ("k2_xbuf2", MAX_TOKENS * HIDDEN * 2 // PAIR_BYTES),
             ("k2_c1", MAX_TOKENS * HIDDEN * 2 // PAIR_BYTES),
-            ("k2_xinq", MAX_TOKENS * (XQW + XSW) * 4 // PAIR_BYTES),
+            ("k2_xinq", MAX_TOKENS * (XQW + XSW) * 4 // PAIR_BYTES * XND_COPIES),  # (K2_XND: a copy a die)
             ("k2_resflag", MAX_TOKENS * A_PARTS_MAX * FLAG_STRIDE),
             ("k2_rflag", MAX_TOKENS * FLAG_STRIDE),
             # the picks again, tagged, then the scores, tagged (K3's plan and fin tasks poll them)
             ("k2_idx", IDX_COPIES * IDX_PAIRS),  # (MASKW: the mask pairs, then a copy a die)
-            ("k2_xinflag", MAX_TOKENS * FLAG_STRIDE),
+            ("k2_xinflag", MAX_TOKENS * FLAG_STRIDE * XND_COPIES),  # (K2_XND: a copy a die)
             ("k2_oflag", MAX_TOKENS * LOCAL_KV_HEADS * 4 * FLAG_STRIDE),
             ("k2_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
             # K2Build.rlocal: this rank's partial logits of every expert [part][token][expert], tagged
@@ -1779,15 +1823,9 @@ def stage_a_part(c, t, part):
         ws = o_poll_self(c, t, e0, PAIRS // PW, PW)
     else:
         if const_expr(c.get("orot", False)):
-            # (ATTNX_OROT) this layer's slot of ``attn_rot_s``: the same columns' words, no re-arm (the slot is
-            # re-armed a step ahead by ``layer.orot_rearm``)
-            OC = o_ctas(S)
-            rbase = orot_slot(c["mb"].tag, c["layer"], W)
-            specs = [
-                (c["own_rot"], rbase + orot_at(src, t, e0 + 2 * PW * q, OC) // 2, PW)
-                for q in range(PAIRS // PW)
-                for src in range(W)
-            ]
+            # (ATTNX_OROT) this layer's slot of ``attn_rot_s``: the same columns' words, no re-arm here (OROT 3: this
+            # thread's ``layer.orot_tail`` at the launch's end; 1 / 2: ``layer.orot_rearm`` a step ahead)
+            specs = orot_specs(c["own_rot"], c["mb"].tag, c["layer"], W, S, t, e0)
         elif const_expr(ATTN_CM):
             OC = o_ctas(S)
             specs = [
@@ -2507,7 +2545,7 @@ def passes_first(c):
     return job, descs
 
 
-# ---------------------------------------------------------------- the pooler / router fold (K2Build.fold, TP4)
+# ---------------------------------------------------------------- the pooler / router fold (K2Build.fold, TP4 / TP8)
 # alpha, beta and pre_w are per-channel weights and rstd (the post norm) / rstd2 (the pre-FFN norm) per-token
 # scalars, so the pooler and router GEMVs fold into the o GEMV's all-reduce (tp4mono/kwork/fold64.py):
 #
@@ -2528,6 +2566,59 @@ FOLD_C_BYTES = MOE_HIDDEN * Q_K * 2  # fold_w: C_r (bf16 [MOE_HIDDEN][Q_K]), the
 FOLD_A_BYTES = EXPERTS * Q_K * 4  # A_r (fp32 [EXPERTS][Q_K]), then W_r[K_r]^T (fp32 [EXPERTS][Q_K])
 FOLD_BYTES = FOLD_C_BYTES + 2 * FOLD_A_BYTES  # a layer's fold weights a rank
 FOLD_MAX = 16  # rows a fold build at most
+# k of the rank's K slice a thread in the fold's VALU work (the s rows, Rs / Ra and A_r's row): 4 at TP4, 2 at TP8
+FOLD_KPT = Q_K // THREADS  # (a fold build needs 2 or 4: ``fold_ok``)
+
+
+def _fold_s_word(c, s_t, t):
+    """Token ``t``'s s values of this thread's FOLD_KPT k (``s_t``), one bf16 rounding a pair, into ``xs`` (the og
+    rows' layout, ``og_pitch`` floats a token)."""
+    xs, tid = c["xs"], c["tid"]
+    if FOLD_KPT == 4:
+        fx.ptr_store(fx.Vector.from_elements([bf16_pair(s_t[0], s_t[1]), bf16_pair(s_t[2], s_t[3])], fx.Float32), xs + (t * og_pitch(c) + 2 * tid))  # fmt: skip
+    else:
+        fx.ptr_store(bf16_pair(s_t[0], s_t[1]), xs + (t * og_pitch(c) + tid))
+
+
+def _fold_aw_copy(c):
+    """A_r's row bid (Ra's weights, this thread's FOLD_KPT fp32) into ``aw`` by async copies (the thread reads back
+    only what it copied)."""
+    a, tid = c["args"], c["tid"]
+    if FOLD_KPT == 4:
+        async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * tid) * 4), lds_addr(c["aw"]) + 16 * tid)  # fmt: skip
+    else:
+        g = fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + FOLD_KPT * tid) * 4)
+        for q in range(FOLD_KPT):
+            async_copy4(g + fx.Int64(4 * q), lds_addr(c["aw"]) + (4 * FOLD_KPT * tid + 4 * q))
+
+
+def _fold_aw_read(c):
+    """``_fold_aw_copy``'s FOLD_KPT fp32 of this thread from ``aw``."""
+    aw = fx.Vector(fx.ptr_load(c["aw"] + FOLD_KPT * c["tid"], result_type=fx.Vector.make_type(FOLD_KPT, fx.Float32)))
+    return [fx.Float32(aw[q]) for q in range(FOLD_KPT)]
+
+
+def _fold_og_xs(c, t):
+    """Token ``t``'s og values of this thread's FOLD_KPT k as fp32, from the og rows in ``xs``."""
+    xs, tid = c["xs"], c["tid"]
+    if FOLD_KPT == 4:
+        w = fx.Vector(fx.ptr_load(xs + (t * og_pitch(c) + 2 * tid), result_type=fx.Vector.make_type(2, fx.Float32)))
+        lo0, hi0 = bf2_f32(fx.Float32(w[0]).bitcast(fx.Int32))
+        lo1, hi1 = bf2_f32(fx.Float32(w[1]).bitcast(fx.Int32))
+        return [lo0, hi0, lo1, hi1]
+    w = fx.ptr_load(xs + (t * og_pitch(c) + tid))
+    lo0, hi0 = bf2_f32(fx.Float32(w).bitcast(fx.Int32))
+    return [lo0, hi0]
+
+
+def _fold_dot(w, r):
+    """sum_q w[q] r[q] over the thread's FOLD_KPT k, left to right."""
+    p = w[0] * r[0]
+    for q in range(1, len(w)):
+        p = p + w[q] * r[q]
+    return p
+
+
 # SGLANG_AMD_MONO_MUSE_FOLD_PSE=1 (A/B probe, fold builds only; read at import, not in a key: a cache dir an arm): the
 # stream terms (Ps of pooler row tiles, Rs of experts) on the CTAs PSE0 .. PSE0 + BLOCKS / 2 - 1 only, two a CTA
 # (CTA b: tiles / experts 2 (b - PSE0), + 1), which a sliding layer's attention leaves idle (an 8-row sliding layer's
@@ -2686,16 +2777,18 @@ assert not FOLD_PSE or (2 * (BLOCKS // 2) == MOE_HIDDEN // ROWS == EXPERTS and A
 
 
 def fold_ok(tokens: int, npes: int) -> bool:
-    """Whether a K2Build.fold build exists at ``tokens`` rows on an ``npes``-way group: TP4, 2 .. FOLD_MAX rows (no
-    boundary-only CTAs), a pooler row tile, an expert and a thread's four k of the rank's K slice a CTA."""
+    """Whether a K2Build.fold build exists at ``tokens`` rows on an ``npes``-way group: TP4 or TP8 on the whole TP
+    group (the stream terms are K-sliced over every rank), 2 .. FOLD_MAX rows (no boundary-only CTAs), a pooler row
+    tile, an expert and a thread's FOLD_KPT k of the rank's K slice a CTA."""
     return (
-        TP == 4
-        and npes == 4
+        TP in (4, 8)
+        and npes == TP
         and 2 <= tokens <= FOLD_MAX
         and not a_split(tokens)
         and BLOCKS == MOE_HIDDEN // ROWS == EXPERTS
         and Q_K * npes == HIDDEN
-        and Q_K == 4 * THREADS
+        and FOLD_KPT in (2, 4)
+        and Q_K == FOLD_KPT * THREADS
     )
 
 
@@ -2903,10 +2996,19 @@ def s_frags(c, loads):
 
 
 def ra_ogs(c):
-    """(OGREG) Ra's og values: thread tid's 4 k (4 tid ..) of every token as fp32, as ``stage_fold_og`` reads them
-    from ``xs``: from the og pairs (each current by now, this CTA's lanes polled them all: the first round from a
-    cache), or without og_tag from ``o`` at device scope."""
+    """(OGREG) Ra's og values: thread tid's FOLD_KPT k (FOLD_KPT tid ..) of every token as fp32, as ``stage_fold_og``
+    reads them from ``xs``: from the og pairs (each current by now, this CTA's lanes polled them all: the first round
+    from a cache), or without og_tag from ``o`` at device scope. (FOLD_KPT 2: the thread's one og word; a tagged
+    pair spec is two words, so a lane pair polls the same two, read only)"""
     S, tid = c["S"], c["tid"]
+    if FOLD_KPT == 2:
+        if const_expr(c["og_tag"]):
+            specs = [(c["og"], t * (Q_K // 2) + 2 * (tid // 2), 2) for t in range(S)]
+            ws = c.get("poll_og", c["poll_masked"])(specs, limit=len(specs), first_cm=0)
+            ws = [((tid % 2) == 0).select(ws[t][0], ws[t][1]) for t in range(S)]
+        else:
+            ws = [fx.Int32(bo.buffer_load(rsrc(c["args"]["o"]), t * (Q_K // 2) + tid, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV)) for t in range(S)]  # fmt: skip
+        return [list(bf2_f32(ws[t])) for t in range(S)]
     if const_expr(c["og_tag"]):
         og = og_base(c)  # (device.K2_OGR)
         specs = [(og, t * (Q_K // 2) + 2 * tid, 2) for t in range(S)]
@@ -2988,15 +3090,16 @@ def fold_push_held(c, held, region, tile):
 
 @flyc.jit
 def fold_vec(c, w4, rows, region, push=True):
-    """A fold VALU dot (fp32): the thread's four weights ``w4`` times its four k of every token's row (``rows[t]``:
-    four fp32 values), the CTA's sum a token (each wave's by butterflies, then the waves in wave order through
-    ``red``): lane t's of token min(t, S - 1), pushed (``fold_vec_push``) to every rank's fold region ``region``
-    at word MOE_HIDDEN + bid (expert bid). ``push`` off: returned, for the caller's later ``fold_vec_push``."""
+    """A fold VALU dot (fp32): the thread's FOLD_KPT weights ``w4`` times its FOLD_KPT k of every token's row
+    (``rows[t]``: FOLD_KPT fp32 values), the CTA's sum a token (each wave's by butterflies, then the waves in wave
+    order through ``red``): lane t's of token min(t, S - 1), pushed (``fold_vec_push``) to every rank's fold region
+    ``region`` at word MOE_HIDDEN + bid (expert bid). ``push`` off: returned, for the caller's later
+    ``fold_vec_push``."""
     S, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     ps = []
     for t in range_constexpr(S):
         r = rows[t]
-        ps.append(w4[0] * r[0] + w4[1] * r[1] + w4[2] * r[2] + w4[3] * r[3])
+        ps.append(_fold_dot(w4, r))
     ws = [butterfly(p, WAVE_OFFSETS) for p in ps]
     if lane == 0:
         for t in range_constexpr(S):
@@ -3048,26 +3151,26 @@ def stage_fold_pre(c, descs):
     the branch's end), at a CU's HBM share."""
     S, tid, xs = c["S"], c["tid"], c["xs"]
     a = c["args"]
-    wr = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), c["bid"] * Q_K + 4 * tid, 4)
-    k = c["rank"] * Q_K + 4 * tid
-    al = ld_f32(a["alpha"], k, 4)
-    pw = ld_bf(a["pre_w"], k, 4)
-    sts = [ld_f32(a["res"], t * HIDDEN + k, 4, c["res_cm"]) for t in range(S)]
+    wr = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), c["bid"] * Q_K + FOLD_KPT * tid, FOLD_KPT)
+    k = c["rank"] * Q_K + FOLD_KPT * tid
+    al = ld_f32(a["alpha"], k, FOLD_KPT)
+    pw = ld_bf(a["pre_w"], k, FOLD_KPT)
+    sts = [ld_f32(a["res"], t * HIDDEN + k, FOLD_KPT, c["res_cm"]) for t in range(S)]
     sfl = s_frag_loads(c) if const_expr(OGREG) else None  # (OGREG: Ps's B operands' loads, before the copies)
     for it in range_constexpr(O_KH):  # Ps's tiles, behind the stream's loads
         ring_copy(c, it, descs[it])
     rocdl.sched_barrier(0)
-    ss = [[(al[q] * sts[t][q]) * pw[q] for q in range(4)] for t in range(S)]
+    ss = [[(al[q] * sts[t][q]) * pw[q] for q in range(FOLD_KPT)] for t in range(S)]
     if const_expr(not OGREG):
         for t in range_constexpr(S):
-            fx.ptr_store(fx.Vector.from_elements([bf16_pair(ss[t][0], ss[t][1]), bf16_pair(ss[t][2], ss[t][3])], fx.Float32), xs + (t * og_pitch(c) + 2 * tid))  # fmt: skip
+            _fold_s_word(c, ss[t], t)
     region = c["sy"]["k2s_s"][0]
     rs = fold_vec(c, wr, ss, region, push=False)  # (its barrier: the s rows are in ``xs``)
     stamp(c, 4)  # (fold) Rs summed
     fold_tile(c, descs, 0, s_frags(c, sfl) if const_expr(OGREG) else fold_xbs(c), region, 26, issued=O_KH, refill=False)  # (stamps 26, 27)  # fmt: skip
     fold_vec_push(c, rs, region)
     stamp(c, 5)  # (fold) the stream terms pushed
-    async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * tid) * 4), lds_addr(c["aw"]) + 16 * tid)  # fmt: skip
+    _fold_aw_copy(c)
     for it in range_constexpr(O_KH, min(len(descs), c["ring_n"] + O_KH)):
         ring_copy(c, it, descs[it])
     rocdl.sched_barrier(0)
@@ -3089,12 +3192,12 @@ def stage_fold_ps2(c, odescs=None, hold=False):
     NO = fold_early_n(c) if odescs is not None else 0
     seq = odescs is not None and FOLD_EARLY_MODE == 2  # Ps's row tiles one after the other in slots NO ..
     assert c["ring_n"] >= (O_KH if seq else NP) + NO, c["ring_n"]
-    wr0 = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), j0 * Q_K + 4 * tid, 4)
-    wr1 = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), (j0 + 1) * Q_K + 4 * tid, 4)
-    k = c["rank"] * Q_K + 4 * tid
-    al = ld_f32(a["alpha"], k, 4)
-    pw = ld_bf(a["pre_w"], k, 4)
-    sts = [ld_f32(a["res"], t * HIDDEN + k, 4, c["res_cm"]) for t in range(S)]
+    wr0 = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), j0 * Q_K + FOLD_KPT * tid, FOLD_KPT)
+    wr1 = ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES + FOLD_A_BYTES), (j0 + 1) * Q_K + FOLD_KPT * tid, FOLD_KPT)
+    k = c["rank"] * Q_K + FOLD_KPT * tid
+    al = ld_f32(a["alpha"], k, FOLD_KPT)
+    pw = ld_bf(a["pre_w"], k, FOLD_KPT)
+    sts = [ld_f32(a["res"], t * HIDDEN + k, FOLD_KPT, c["res_cm"]) for t in range(S)]
     sfl = s_frag_loads(c) if const_expr(OGREG) else None  # (OGREG: Ps's B operands' loads, before the copies)
     if const_expr(seq):
         for it in range_constexpr(NO):  # (FOLD_EARLY 2) every o tile first, slots 0 .. NO - 1
@@ -3107,10 +3210,10 @@ def stage_fold_ps2(c, odescs=None, hold=False):
         for it in range_constexpr(NO):  # (FOLD_EARLY) the o tasks' first tiles, slots 0 .. NO - 1
             ring_copy(c, it, odescs[it])
     rocdl.sched_barrier(0)
-    ss = [[(al[q] * sts[t][q]) * pw[q] for q in range(4)] for t in range(S)]
+    ss = [[(al[q] * sts[t][q]) * pw[q] for q in range(FOLD_KPT)] for t in range(S)]
     if const_expr(not OGREG):
         for t in range_constexpr(S):
-            fx.ptr_store(fx.Vector.from_elements([bf16_pair(ss[t][0], ss[t][1]), bf16_pair(ss[t][2], ss[t][3])], fx.Float32), xs + (t * og_pitch(c) + 2 * tid))  # fmt: skip
+            _fold_s_word(c, ss[t], t)
     region = c["sy"]["k2s_s"][0]
     rs0 = fold_vec(c, wr0, ss, region, push=False)  # (its barrier: the s rows are in ``xs``)
     rs1 = fold_vec(c, wr1, ss, region, push=False)
@@ -3158,7 +3261,7 @@ def stage_fold_head(c, descs, skip_o=None, pa=True):
     out already (``stage_fold_ps2``). ``pa`` off (FOLD_PALATE): the o tasks' tiles only (``stage_fold_pa`` later)."""
     a, tid = c["args"], c["tid"]
     if const_expr(pa):
-        async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * tid) * 4), lds_addr(c["aw"]) + 16 * tid)  # fmt: skip
+        _fold_aw_copy(c)
     NO = fold_early_n(c) if const_expr(skip_o is not None) else 0
     if const_expr(skip_o is not None):
         if skip_o == 0:
@@ -3174,7 +3277,7 @@ def stage_fold_pa(c, descs):
     """(FOLD_PALATE) after the og rows: A_r's row bid into ``aw``, then Pa's ring tiles (O_KH O_PER_CTA ..). The o
     tasks' waits (``ring_acc``'s default counts) then also cover ``aw``, issued ahead of Pa's tiles."""
     a, tid = c["args"], c["tid"]
-    async_copy16(fx.Int64(a["fold_w"]) + fx.Int64(FOLD_C_BYTES + (c["bid"] * Q_K + 4 * tid) * 4), lds_addr(c["aw"]) + 16 * tid)  # fmt: skip
+    _fold_aw_copy(c)
     for it in range_constexpr(O_KH * O_PER_CTA, min(len(descs), c["ring_n"])):
         ring_copy(c, it, descs[it])
     rocdl.sched_barrier(0)
@@ -3187,21 +3290,16 @@ def stage_fold_og(c, descs, it0, ogb=None):
     to every rank's ``k2p_s``."""
     tid, xs = c["tid"], c["xs"]
     region = c["sy"]["k2p_s"][0]
-    V2F = fx.Vector.make_type(2, fx.Float32)
     if const_expr(ogb is not None):
         ogs = ra_ogs(c)
     else:
         ogs = []
         for t in range_constexpr(c["S"]):
-            w = fx.Vector(fx.ptr_load(xs + (t * og_pitch(c) + 2 * tid), result_type=V2F))
-            lo0, hi0 = bf2_f32(fx.Float32(w[0]).bitcast(fx.Int32))
-            lo1, hi1 = bf2_f32(fx.Float32(w[1]).bitcast(fx.Int32))
-            ogs.append([lo0, hi0, lo1, hi1])
+            ogs.append(_fold_og_xs(c, t))
     fold_tile(c, descs, it0, fold_xbs(c) if const_expr(ogb is None) else ogb, region, 28)  # (stamps 28, 29: Pa's WMMAs, its sums)  # fmt: skip
     stamp(c, 30)  # (fold) Pa pushed
     # A_r's row from ``aw`` (its copy went out before the ring's later tiles: Pa's last wait covered it)
-    aw = fx.Vector(fx.ptr_load(c["aw"] + 4 * tid, result_type=fx.Vector.make_type(4, fx.Float32)))
-    fold_vec(c, [fx.Float32(aw[q]) for q in range(4)], ogs, region)
+    fold_vec(c, _fold_aw_read(c), ogs, region)
 
 
 @flyc.jit
@@ -3215,20 +3313,16 @@ def stage_fold_og2(c, d8, ogb=None):
     j0 = 2 * (c["bid"] - PSE0)
     NO = O_KH * O_PER_CTA
     assert len(d8) == NO + 2 * O_KH and c["ring_n"] >= NO + O_KH, (len(d8), c["ring_n"])
-    wa = [ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES), (j0 + e) * Q_K + 4 * tid, 4) for e in range(2)]
+    wa = [ld_f32(a["fold_w"] + fx.Int64(FOLD_C_BYTES), (j0 + e) * Q_K + FOLD_KPT * tid, FOLD_KPT) for e in range(2)]
     for it in range_constexpr(O_KH):  # tile j0 + 1's pieces (slots of the o tiles: the o tasks are done)
         ring_copy(c, NO + O_KH + it, d8[NO + O_KH + it])
     rocdl.sched_barrier(0)
-    V2F = fx.Vector.make_type(2, fx.Float32)
     if const_expr(ogb is not None):
         ogs = ra_ogs(c)
     else:
         ogs = []
         for t in range_constexpr(c["S"]):
-            w = fx.Vector(fx.ptr_load(xs + (t * og_pitch(c) + 2 * tid), result_type=V2F))
-            lo0, hi0 = bf2_f32(fx.Float32(w[0]).bitcast(fx.Int32))
-            lo1, hi1 = bf2_f32(fx.Float32(w[1]).bitcast(fx.Int32))
-            ogs.append([lo0, hi0, lo1, hi1])
+            ogs.append(_fold_og_xs(c, t))
     xbs = fold_xbs(c) if const_expr(ogb is None) else ogb
     fold_tile(c, d8, NO, xbs, region, 28, issued=NO + 2 * O_KH, refill=False, tile=j0)  # (stamps 28, 29)
     fold_tile(c, d8, NO + O_KH, xbs, region, 0, issued=NO + 2 * O_KH, refill=False, tile=j0 + 1)
@@ -3593,6 +3687,7 @@ def stage_xn(c, t, xin_flag=None):
     blocks K3 would quantize from the bf16 row: ``ffn.stage_xq_cols``)."""
     tid, put = c["tid"], c["put"]
     a = c["args"]
+    assert not (K2_XND and c["fold"]), "K2_XND: the unfolded xn (the bf16-expert layers: the flag copies only)"
     e0 = tid * 8
     xw = ld_bf(a["xn_w"], e0, 8)  # before the poll: after it, a dependent round trip
     if const_expr(c["fold"]):
@@ -3638,18 +3733,32 @@ def stage_xn(c, t, xin_flag=None):
         w0 = fp8_word(q[0], q[1], q[2], q[3])
         w1 = fp8_word(q[4], q[5], q[6], q[7])
         sw = butterfly(e8 << (8 * ((tid // 4) % 4)), (4, 8), _bor)
-        base = t * (XQW + XSW)
+        if const_expr(K2_XND):
+            base = (cta_die() * MAX_TOKENS + t) * (XQW + XSW)  # this die's copy
+        else:
+            base = t * (XQW + XSW)
         bo.buffer_store(fx.Vector.from_elements([w0, w1], fx.Int32), rsrc(c["xinq"]), base + 2 * tid, cache_modifier=CM_DEV)  # fmt: skip
         if tid % 16 == 0:
             bo.buffer_store(
                 sw, rsrc(c["xinq"]), base + XQW + tid // 16, cache_modifier=CM_DEV
             )
+        if const_expr(c.get("xins") is not None):
+            # (K2_XINS) the same words into this die's rows of this layer's parity of the sentinel region (K3 polls
+            # them); a finite input never makes a SENT word (four NaN codes / a NaN scale)
+            # (no Python object bound to a local before the traced if: the scf.if rewriter would carry it as state)
+            xw0 = c["xins"][1] + (cta_die() * MAX_TOKENS + t) * XINS_W
+            c["put"].__self__.put_sent_words(c["xins"][0], xw0 + 2 * tid, [w0, w1])
+            if tid % 16 == 0:
+                c["put"].__self__.put_sent_words(c["xins"][0], xw0 + XQW + tid // 16, [sw])
     stamp(c, 20)  # the expert input stored (bf16 row, MX FP8 blocks)
     if const_expr(xin_flag is not None):
         release_stores()
         lds_barrier()
         if tid == 0:
-            put(xin_flag, t * FLAG_STRIDE, fx.Int32(1))
+            if const_expr(K2_XND):
+                put(xin_flag, (cta_die() * MAX_TOKENS + t) * FLAG_STRIDE, fx.Int32(1))  # this die's copy
+            else:
+                put(xin_flag, t * FLAG_STRIDE, fx.Int32(1))
     stamp(c, 21)  # the token's expert-input flag raised
 
 
@@ -3890,6 +3999,7 @@ def run_k2_fold(c, route_flag, xin_flag, o_flag, QL):
     passes, no pred task. The boundary updates the stream in place only once its token's xn task is done: that task
     read every CTA's Ps, each pushed after the CTA's stream loads (``stage_fold_pre``), so no CTA reads the stream
     after the update (without a K3 in the launch, the flag is K2's own ``xinflag``)."""
+    assert not K2_XND, "K2_XND: the unfolded K2 only"
     S, bid = c["S"], c["bid"]
     A_PARTS = a_parts(S)
     AP = ap0(S)
@@ -4087,4 +4197,10 @@ def run_k2(c, route_flag=None, xin_flag=None, o_flag=None, QL=8):
         stage_route(c, bid - R0, route_flag)
     if (bid >= XN0) & (bid < XN0 + S):
         stage_xn(c, bid - XN0, xin_flag)
+    if const_expr(K2_XND):
+        # (K2_XND) the second copy of token t's xn on block xnd_block(S, t): the other die
+        XB, XM = xnd_base(S), xnd_span(S)
+        t2 = (bid - XB + (XM - 4)) & (XM - 1)
+        if (bid >= XB) & (bid < XB + XM) & (t2 < S):
+            stage_xn(c, t2, xin_flag)
     stamp(c, 7)  # end

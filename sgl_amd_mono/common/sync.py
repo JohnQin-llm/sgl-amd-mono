@@ -734,7 +734,7 @@ class Mailbox:
         return outs
 
     def poll_sent_words_pipe_x(self, specs, gap=1, limit=POLL_MAX):
-        """(NEXTL_XSP; kept apart from CRFIX PSN's ``poll_sent_words_pipe`` in the c1stack3 merge so PSN / HPIPE builds stay
+        """(NEXTL_XSP; kept apart from CRFIX PSN's ``poll_sent_words_pipe`` in the merge so PSN / HPIPE builds stay
         byte-identical) ``poll_sent_words(specs, rearm=False)`` with two rounds in flight (``_spin_masked_pipe``): round i + 2 goes
         out, masked by what rounds <= i returned, before round i + 1 is read. State between rounds: the specs' words
         and a current-spec bit mask (one word). The same words once none is SENT."""

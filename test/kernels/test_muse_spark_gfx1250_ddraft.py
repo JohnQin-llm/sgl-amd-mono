@@ -56,6 +56,11 @@ def _conv32(x, delta, base, D):
     return (c[:, 0] * xb + c[:, 1] * prev).reshape(rows, D.H)
 
 
+def _nf(xf):
+    """(``DFR`` N) a row's 1 / rms (the kernel's norm factor, from the rows' fp32 values) as a [rows, 1] column."""
+    return torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS)
+
+
 def _rms(x, w):
     xf = x.float()
     return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS) * w.float()).to(
@@ -338,6 +343,9 @@ def test_ddraft_matches_the_draft_layers(rows, tp):
         c_atol = 2e-2 * coef_ref.float().pow(2).mean().sqrt().item()
         # (``FDR_CP``: D-pre's coefficients are its scratch's K-part partials, no ``coef`` tensor is written)
         pre_coef = _cp_coef(d.s_pre, DH.dp_scratch_layout(tp)["dp_cpart"], S, D) if getattr(D, "FDR_CP", False) else d.coef  # fmt: skip
+        dfr_n = getattr(D, "dfr_n_on", lambda *_: False)(S, tp)
+        if dfr_n:  # (``DFR`` N: the partials are of u = bf16(sum w), the readers scale the sum by the token's 1 / rms)
+            pre_coef = pre_coef * _nf(d.res_pre.float())
         _close(pre_coef, coef_ref.reshape(S, -1), 1 / 64, c_atol, "D-pre coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
         QK = q_ref.shape[1]
         _close(d.q[:, :QK], q_ref, 1 / 32, 1e-2, "D-pre q", bad_max=0.002, cos_min=0.9999)  # fmt: skip
@@ -378,13 +386,30 @@ def test_ddraft_matches_the_draft_layers(rows, tp):
         mlp_coef = mlp_coef.reshape(MAX_TOKENS, D.COEF_ROWS)[:S]
         if getattr(D, "FDR_CP", False):  # (no reduce writes ``dm_coef``: its K-part partials)
             mlp_coef = _cp_coef(d.s_mlp, D.dm_scratch_layout(tp)["dm_cpart"], S, D)
+            if dfr_n:  # (``DFR`` N, as D-pre's: the norm's fp32 sum res' + attn_out)
+                mlp_coef = mlp_coef * _nf(d.res_pre.float() + d.attn_out.float())
         out_ref, res_ref, mlp_coef_ref = _mlp(
             d.res_pre, d.attn_out, w4, D, tp, mlp_coef
         )
         assert torch.equal(res_out, res_ref), (
             "D-MLP res_out is not bf16(res' + attn_out)"
         )
-        _close(mlp_coef, mlp_coef_ref, 1 / 64, 1e-3, "D-MLP coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
+        # the coefficients vs an fp64 chain from the same inputs (printed for every arm: ``DFR`` N's judge compares the
+        # kernel's error of an N run with the kernel's of a stock run; "emul" = torch's bf16 h with exact sums)
+        s64 = d.res_pre.double() + d.attn_out.double()
+        h64 = s64 * torch.rsqrt(s64.pow(2).mean(-1, keepdim=True) + EPS) * w4["w_post"].double()
+        ref64 = h64 @ w4["w_kp"].double().t()
+        n64 = ref64.pow(2).mean().sqrt()
+        e_k = ((mlp_coef.double() - ref64).pow(2).mean().sqrt() / n64).item()
+        e_b = ((mlp_coef_ref.double() - ref64).pow(2).mean().sqrt() / n64).item()
+        print(f"NUMERICS D-MLP coef rel_rms vs fp64: kernel {e_k:.4e} emul {e_b:.4e} (DFR N {int(dfr_n)})", flush=True)
+        if dfr_n:
+            # (``DFR`` N, draft numerics #1: the bit-faithful bound holds the stock rounding point) a sanity bound
+            # here (2x the exact-sum emulation's error); the judge is offline, kernel N vs kernel stock, 1.25x
+            assert e_k <= 2.0 * e_b + 1e-9, f"D-MLP coef (DFR N): rel rms vs fp64 {e_k:.3e} > 2 x emul {e_b:.3e}"
+            _close(mlp_coef, mlp_coef_ref, 1 / 64, 2e-2 * mlp_coef_ref.float().pow(2).mean().sqrt().item(), "D-MLP coef (DFR N)", bad_max=0.001, cos_min=0.99999)  # fmt: skip
+        else:
+            _close(mlp_coef, mlp_coef_ref, 1 / 64, 1e-3, "D-MLP coef", bad_max=0.001, cos_min=0.99999)  # fmt: skip
         _close(out, out_ref, 1 / 32, 2e-2, "D-MLP out", bad_max=0.002, cos_min=0.9999)
         # the five layers end to end: this random-weight chain amplifies each layer's bf16
         # rounding flips (the torch chain with fp32 GEMV sums drifts from the fp64 one by as

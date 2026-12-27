@@ -146,6 +146,11 @@ LOOP_SPLIT = os.environ.get("SGLANG_AMD_MONO_MUSE_LOOP_SPLIT", "0") == "1"
 # a capture layer's merged verify launch takes the aux build (``set_aux``), the slot address in its ``arg_pad``; the
 # other layers keep their builds
 AUX_FOLD = os.environ.get("SGLANG_AMD_MONO_MUSE_AUX_FOLD", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_ONEOBJ=1 (opt-in, default 0; with AUX_FOLD; bit-identical): every MXFP4 layer's merged verify
+# launch takes the aux build, ``arg_pad`` 0 off the capture layers (``ffn.store_aux`` stores at a nonzero slot only),
+# so a verify step runs one build a kind (no aux / non-aux alternation). Not with FOLD_KINDS (a fold build's arg_pad
+# holds its fold weights)
+ONEOBJ = AUX_FOLD and os.environ.get("SGLANG_AMD_MONO_MUSE_ONEOBJ", "0") == "1"
 # SGLANG_AMD_MONO_MUSE_SKIP=1: a timing diagnostic, the MXFP4 layers skipped (garbage
 # output): the step's cost outside the kernel layers
 SKIP_LAYERS = os.environ.get("SGLANG_AMD_MONO_MUSE_SKIP", "0") == "1"
@@ -264,7 +269,7 @@ LAYERS = os.environ.get("SGLANG_AMD_MONO_MUSE_LAYERS", "")
 BF16_K2 = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"
 # the bf16-expert layers (0 and 61) as a full merged mono launch (attention + K2 + bf16 K3 + next K1) for S <= 16
 BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
-# (GEMMRF R7, 12-25) SGLANG_AMD_MONO_MUSE_K3_BUDDY_BF16=1 (with K3_BUDDY and BF16_MONO; default 0): the bf16-expert layers
+# (12-25) SGLANG_AMD_MONO_MUSE_K3_BUDDY_BF16=1 (with K3_BUDDY and BF16_MONO; default 0): the bf16-expert layers
 # (0 and 61) take ring-buddy copies too (+6.4 GB a GPU at TP8: 2 layers x 32 experts x 100.7 MB). Off: the buddy covers
 # the MXFP4 layers only, as c1_opt serves it.
 BUDDY_BF16 = BF16_MONO and os.environ.get("SGLANG_AMD_MONO_MUSE_K3_BUDDY_BF16", "0") == "1"
@@ -337,7 +342,7 @@ def _f32_bits(value: float) -> int:
 # layers' paths compiled out); SGLANG_AMD_MONO_SPLIT_BUILDS=0 puts every layer on the one build
 SPLIT_BUILDS = os.environ.get("SGLANG_AMD_MONO_SPLIT_BUILDS", "1") == "1"
 # SGLANG_AMD_MONO_MUSE_FOLD (default "": off): the split build kinds ("sliding", "full"; comma-separated) whose merged
-# launches fold the pooler and router into K2's o all-reduce (LayerBuild.fold; ``post_attn.fold_ok``: TP4, 2 .. 16
+# launches fold the pooler and router into K2's o all-reduce (LayerBuild.fold; ``post_attn.fold_ok``: TP4 / TP8, 2 .. 16
 # rows; the pooler whole, not row-sharded; no bf16-expert or aux build). Their layers' fold weights
 # (``post_attn.fold_weights``, FOLD_BYTES a layer a rank) are composed at load, and ``post_attn.FoldRouterSync``
 # recomposes a layer's router part after SGLang's expert placement renumbers it (``register_post_placement``). Changes
@@ -542,8 +547,8 @@ class MuseMonoRunner:
         )
 
         why = []
-        if self.npes != 4:
-            why.append(f"a TP {self.npes} group (the fold is built for TP 4)")
+        if self.npes not in (4, 8):
+            why.append(f"a TP {self.npes} group (the fold is built for TP 4 and TP 8)")
         if not SPLIT_BUILDS:
             why.append("SGLANG_AMD_MONO_SPLIT_BUILDS=0 (the fold builds are the split sliding / full ones)")
         if self.loop_verify:
@@ -1353,6 +1358,10 @@ class MuseMonoRunner:
         if not (AUX_FOLD and q_len == 8 and layers and self.use_kernels and self.use_layer):
             return
         self.aux_ld = len(layers) * HIDDEN
+        # (ONEOBJ) every MXFP4 layer's verify launch takes the aux build: compile those keys too
+        built = layers
+        if ONEOBJ and not self.fold_kinds:
+            built = sorted(set(layers) | {i for i, v in enumerate(self.views) if v.kind == "mxfp4"})
         # (each rank starts at its own share of the widths, as the build's precompile does)
         widths = list(widths)
         start = len(widths) * self.rank // max(self.npes, 1)
@@ -1361,7 +1370,7 @@ class MuseMonoRunner:
                 continue
             for next_k1, kind, bf16_exp in {
                 (self._next_k1(i), self._kind(i, rows, q_len), self.views[i].kind == "bf16")
-                for i in layers
+                for i in built
                 if i < len(self.views) and self._runs(i) and self.merged(i, rows, q_len)
             }:
                 compile_only(self.layer_kernel(rows, q_len, next_k1, kind, bf16_exp=bf16_exp, aux_ld=self.aux_ld))
@@ -1735,10 +1744,13 @@ class MuseMonoRunner:
                 self.caches[i + 1] if next_k1 else self.caches[i]
             )
             cos_sin1 = L1.cos_sin if L1.cos_sin is not None else self.any_cos_sin
-            # (AUX_FOLD) a capture layer's verify launch takes the aux build, its slot address in ``arg_pad``
-            aux_ld = self.aux_ld if q_len == 8 and aux is not None and aux_slot >= 0 else 0
+            # (AUX_FOLD) a capture layer's verify launch takes the aux build, its slot address in ``arg_pad``; (ONEOBJ)
+            # every MXFP4 layer's too, arg_pad 0 off the capture layers
+            cap = aux is not None and aux_slot >= 0
+            one = ONEOBJ and not bf16_exp and not self.fold_kinds
+            aux_ld = self.aux_ld if q_len == 8 and (cap or one) else 0
             aux_at = 0
-            if aux_ld:
+            if aux_ld and cap:
                 if not (aux.dtype == torch.bfloat16 and aux.stride(1) == 1 and aux.stride(0) == aux_ld and aux.shape[0] >= rows):  # fmt: skip
                     raise RuntimeError(
                         f"Muse Spark launch: aux {tuple(aux.shape)} {aux.dtype} strides {aux.stride()}, "

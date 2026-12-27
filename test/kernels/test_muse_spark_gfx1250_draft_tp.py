@@ -309,10 +309,10 @@ class _Group:
             return t.reshape(TRACE_LAYERS, BLOCKS, TRACE_SLOTS).cpu()
 
         sts = {
-            "pre": (stamps(self.s_pre, self.DH.dp_scratch_layout(TP), "dp_trace"), {14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 4: "conv0", 5: "qkv", 6: "heads"}),
+            "pre": (stamps(self.s_pre, self.DH.dp_scratch_layout(TP), "dp_trace"), {14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 20: "cp in", 4: "conv0", 5: "qkv", 6: "heads"}),
             "attn": (stamps(self.s_attn, self.DA.dattn_scratch_layout(self.S, 8, TP), "attn_trace"), {0: "start", 8: "ids in", 6: "flags in", 3: "loop", 17: "ids", 15: "pages in", 16: "p", 4: "chunk 1", 5: "chunks", 18: "tree", 19: "parts out", 1: "tasks", 11: "own", 7: "merge flags", 12: "recs in", 13: "lanes", 14: "own in", 9: "merge fold", 10: "merge stored", 2: "merge"}),
             "post": (stamps(self.s_post, self.DH.do_scratch_layout(), "do_trace"), {0: "start", 4: "o flags", 3: "o in", 1: "o gemv", 15: "pushed", 16: "polled", 10: "summed", 2: "post"}),
-            "mlp": (stamps(self.s_mlp, self.D.dm_scratch_layout(TP), "dm_trace"), {0: "start", 14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 4: "conv0", 5: "gu", 6: "act", 9: "act in", 7: "down", 11: "down red", 15: "pushed", 16: "polled", 10: "summed", 8: "end"}),
+            "mlp": (stamps(self.s_mlp, self.D.dm_scratch_layout(TP), "dm_trace"), {0: "start", 14: "flags", 12: "ss out", 13: "ss in", 1: "norm", 2: "coef", 3: "coef red", 20: "cp in", 21: "hc out", 4: "conv0", 5: "gu", 6: "act", 9: "act in", 7: "down", 11: "down red", 15: "pushed", 16: "polled", 10: "summed", 8: "end"}),
         }  # fmt: skip
         first = sts["pre"][0][0, :, 0]
         t0 = first[first > 0].min().item()

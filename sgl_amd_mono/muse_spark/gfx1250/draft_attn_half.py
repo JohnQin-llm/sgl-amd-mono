@@ -55,12 +55,14 @@ from sgl_amd_mono.common.sync import POLL_MAX, Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
+    hw_rotation,
     TRACE_LAYERS,
     TRACE_SLOTS,
     poll_flags,
     release_stores,
     stamp,
     step_tag,
+    wait_lds_dma,
 )
 from sgl_amd_mono.muse_spark.gfx1250.draft_attn import O_COPIES, o_flag_stride
 from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import (
@@ -113,6 +115,14 @@ from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import (
     stage_coef_reduce_s1,
     stage_conv0,
     stage_norm,
+    stage_norm_h,
+    stage_norm_u,
+    dfr_n_on,
+    DFR_M5,
+    dfr_m5_flag,
+    eh_head_if,
+    eh_lds_min,
+    eh_on,
     symbol_params,
     tp_shapes,
     tp_sum_conv1,
@@ -239,6 +249,22 @@ def dp_lds(tokens: int):
 def do_lds(tokens: int, tp: int = TP):
     S = tokens
     xo_pitch = q_k(tp) + XPAD
+    if eh_on(S, tp):
+        # (``DFR`` EH) dbuf / cf1 past D-MLP's GEMV ring: D-post's TP sum lands D-MLP's coefficient units there
+        used = RING_BYTES + RED_FLOATS * 4 + S * xo_pitch * 2
+        assert used % 16 == 0, used
+        PAD = max(16, (eh_lds_min(S, tp) - used + 15) // 16 * 16)
+
+        @fx.struct
+        class LdsE:
+            ring: fx.Array[fx.Int32, RING_BYTES // 4, 16]
+            red: fx.Array[fx.Float32, RED_FLOATS, 16]
+            xo: fx.Array[fx.BFloat16, S * xo_pitch, 16]
+            ehpad: fx.Array[fx.Int32, PAD // 4, 16]
+            dbuf: fx.Array[fx.Float32, S * MAXC, 16]
+            cf1: fx.Array[fx.Float32, S * TAPS * MAXG, 16]
+
+        return LdsE
 
     @fx.struct
     class Lds:
@@ -418,7 +444,11 @@ def run_dpre(c):
     stamp(c, 0)
     xflag = c.get("xflag")
     pf1 = DRH_PF1 and xflag is not None  # (``DRH_PF1``: the head after the x-in poll)
-    if const_expr(not pf1):
+    # (``DFR`` EH) layers past the first: the previous layer's D-MLP sum issued this front's head (waves < EH_WAVES)
+    eh = eh_on(c["S"], c["tp"]) and xflag is not None and c.get("ctsp") is None
+    if const_expr(eh):
+        eh_head_if(c, bid, c["w_kp"], a["first"] != 0)  # (the first layer: its head here, as without the knob)
+    elif const_expr(not pf1):
         coef_head(c, bid, c["w_kp"])  # (in flight over the waits of the norm)
         coef_prefetch(c, bid, c["w_kp"])
     c["in_cm"] = c.get("xcm", 0)
@@ -429,17 +459,33 @@ def run_dpre(c):
             if const_expr(ctsp is not None):
                 ctsp_kpart(c, kp, ctsp)  # (``DRH_CTSP``: the K part's x summed here, no out flags)
             else:
-                poll_flags(c, [(xflag, kp * RGS, RGS)])
+                if const_expr(DFR_M5):  # (``DFR`` bit 32 bound probe, wrong outputs: one die-local producer's flag)
+                    poll_flags(c, [(xflag, dfr_m5_flag(kp, ((bid + hw_rotation()) & (BLOCKS - 1)) >> 2 & 1), 1)])
+                else:
+                    poll_flags(c, [(xflag, kp * RGS, RGS)])
+            if const_expr(eh):
+                # (``DFR`` EH) the units the previous D-MLP sum issued on waves < EH_WAVES: in (the norm's barriers
+                # hand them to the other waves); nothing else of this CTA's is in flight here
+                wait_lds_dma(0)
     if const_expr(pf1):
         coef_head(c, bid, c["w_kp"])  # (``DRH_PF1``: after the x-in poll, in flight over the norm's ss round)
         coef_prefetch(c, bid, c["w_kp"])
     stamp(c, 14)  # the K part's input flags in
-    if const_expr(ctsp is not None):
-        stage_norm(c, kp, add_first=a["first"] != 0, xk=c["xhc"], xk_global=a["first"] != 0)
+    nfr = None
+    if const_expr(dfr_n_on(c["S"], c["tp"])):
+        # (``DFR`` N) the coefficient GEMV on u over the ss round, then the norm's end; D-post's conv1 reads nfr too
+        rp, wv = stage_norm_u(c, kp, add_first=a["first"] != 0)
+        stamp(c, 1)
+        stage_coef(c, bid, True)
+        nfr = stage_norm_h(c, kp, rp, wv)
+        c["dfr_nf"] = nfr
     else:
-        stage_norm(c, kp, add_first=a["first"] != 0)
-    stamp(c, 1)
-    stage_coef(c, bid, True)
+        if const_expr(ctsp is not None):
+            stage_norm(c, kp, add_first=a["first"] != 0, xk=c["xhc"], xk_global=a["first"] != 0)
+        else:
+            stage_norm(c, kp, add_first=a["first"] != 0)
+        stamp(c, 1)
+        stage_coef(c, bid, True)
     b0 = conv0_base(c, kp)
     stamp(c, 2)
     if const_expr(c.get("s1_peers") is not None):
@@ -462,6 +508,7 @@ def run_dpre(c):
         if c["tid"] == 0:
             put(hflag, bid, fx.Int32(1))
     stamp(c, 6)
+    return nfr
 
 
 # ---------------------------------------------------------------- D-post stages
@@ -531,7 +578,7 @@ def stage_post(c, bid):
         t, tap, g = cf1_item(idx)
         at = t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g
         if const_expr(cpp is not None):
-            return cp_sum(c, cpp, t, (1 * TAPS + tap) * GROUPS + g_lo + g)
+            return cp_sum(c, cpp, t, (1 * TAPS + tap) * GROUPS + g_lo + g, nf=c.get("dfr_nf_pre"))
         if const_expr(box is not None):
             return c["poll"]([(box, at, 1)])[0][0].bitcast(fx.Float32)
         if const_expr(emu is not None):

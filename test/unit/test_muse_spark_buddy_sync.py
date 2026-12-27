@@ -111,7 +111,7 @@ def _rank_main(rank, init, results):
     os.environ["SGLANG_AMD_MONO_MUSE_K3_BUDDY"] = "1"
     R.BUDDY_CHECK = True
     EP._FORCE = True
-    R.BUDDY_BF16 = True  # (GEMMRF R7: opt-in, default off; this rank's process only)
+    R.BUDDY_BF16 = True  # (opt-in, default off; this rank's process only)
     r = _runner(rank)
     r.buddy_w = r._load_buddy()
     ok["load"] = r._buddy_stale() == [] and _equal_prev(r, 1) and _equal_prev(r, 2)

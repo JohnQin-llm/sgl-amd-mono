@@ -56,6 +56,7 @@ from sgl_amd_mono.common.ops import (
     rsrc,
     sum_partials,
     uniform,
+    uniform64,
     wmma_bf16,
 )
 from sgl_amd_mono.common.plan import (
@@ -76,9 +77,11 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     TRACE_LAYERS,
     TRACE_SLOTS,
     acquire_loads,
+    PF_LINE,
     async_copy16,
     hw_rotation,
     l2_prefetch,
+    l2_prefetch_plain_gvs,
     lds_addr,
     lds_load16,
     poll_flags,
@@ -206,7 +209,7 @@ PUSH_IDLE_ROWS = 8
 # rows go to ``dpart`` and the TP sum's CTA adds its column block's KD partials in part order. 1: each CTA the
 # whole K of its column block (``down_kparts``: where the intermediate does not split so)
 DOWN_KPARTS = 8
-# SGLANG_AMD_MONO_MUSE_D8MLP (lanes DR3 / FDR "D8 MLP", default 0 = off): at D8_ROWS rows on TP D8_TP shapes (any
+# SGLANG_AMD_MONO_MUSE_D8MLP (FDR "D8 MLP", default 0 = off): at D8_ROWS rows on TP D8_TP shapes (any
 # other width or TP builds as without it) D-MLP runs ``run_dmlp_d8``, die = shard for the gate / up, the act and the
 # down GEMV. The front (the norm, the coefficient GEMV) takes K part v % K_PARTS on CTA v = (bid + c) & 255 with
 # bits 2 and 4 swapped (c: ``hw_rotation``), so each K part has CTAs on both base dies; CTA v < 2 K_PARTS (one a K
@@ -223,20 +226,20 @@ DOWN_KPARTS = 8
 D8MLP = os.environ.get("SGLANG_AMD_MONO_MUSE_D8MLP", "0") == "1"
 
 
-# SGLANG_AMD_MONO_MUSE_FDR_CP (lane FDR "CP", default 0 = off): where a rank's coefficient rows are all its own
+# SGLANG_AMD_MONO_MUSE_FDR_CP (FDR "CP", default 0 = off): where a rank's coefficient rows are all its own
 # (``coef_shard`` without peers) and no plain ``coef_out`` tensor is asked for, the readers of the coefficients poll
 # the K parts' partials (``cpart``) and sum them in part order from part 0 (``cp_sum``: ``stage_coef_reduce``'s
 # arithmetic, the same bits): conv0 side 0, conv1 side 1. One hand-off fewer before conv0 (no reduce stage, no
 # ``coef`` region read).
 FDR_CP = os.environ.get("SGLANG_AMD_MONO_MUSE_FDR_CP", "0") == "1"
-# SGLANG_AMD_MONO_MUSE_FDR_CTS (lane FDR P9, default 0 = off; D8MLP + FDR_CP, rows <= 8): the consumer-side TP sum. D-MLP's
+# SGLANG_AMD_MONO_MUSE_FDR_CTS (FDR, default 0 = off; D8MLP + FDR_CP, rows <= 8): the consumer-side TP sum. D-MLP's
 # norm does not wait for D-post's attn_out flags: each CTA sums the ranks' pushed pairs of its own K part's 512 columns
 # from the D-post box (``sum_partials``, rank order) and applies conv1 over the part's groups as the column owners do
 # (``cts_kpart``: the same function a pair), so the owner -> consumer hop is gone and the bits are today's.
 FDR_CTS = os.environ.get("SGLANG_AMD_MONO_MUSE_FDR_CTS", "0") == "1"
 KG = K_PART // GROUP  # convolution groups a K part (32)
 
-# SGLANG_AMD_MONO_MUSE_DRH_BAR (lane DRH "D2", default 0 = off): the draft's workgroup barriers that only hand LDS
+# SGLANG_AMD_MONO_MUSE_DRH_BAR (DRH "D2", default 0 = off): the draft's workgroup barriers that only hand LDS
 # over (or end a stage whose LDS the next stage reuses) wait for this wave's LDS operations only (``lds_barrier``).
 # ``gpu.barrier`` lowers to s_wait_storecnt (+ dscnt) + s_barrier on gfx1250 (ISA of the served ddraft), so every
 # wave waited there for its global stores to be acknowledged: pushes, tagged puts, flag stores (a cross-node round
@@ -255,8 +258,36 @@ def knob_key() -> tuple:
     """The import-time knobs above that are set (``FDR_C1``, ``D8MLP``, ``FDR_CP``), as JIT cache key pairs to append
     to ``key_tuple``'s: none at their defaults, so the default keys are unchanged, and a cache shared between arms
     serves each arm its own kernels."""
-    kv = (("fdr_c1", FDR_C1), ("d8mlp", int(D8MLP)), ("fdr_cp", int(FDR_CP)), ("fdr_cts", int(FDR_CTS)), ("drh_bar", DRH_BAR), ("drh_ring3", int(DRH_RING3)), ("drh_pf1", int(DRH_PF1)), ("drh_actf", DRH_ACTF), ("drh_ctsp", int(DRH_CTSP)))
+    kv = (("fdr_c1", FDR_C1), ("d8mlp", int(D8MLP)), ("fdr_cp", int(FDR_CP)), ("fdr_cts", int(FDR_CTS)), ("drh_bar", DRH_BAR), ("drh_ring3", int(DRH_RING3)), ("drh_pf1", int(DRH_PF1)), ("drh_actf", DRH_ACTF), ("drh_ctsp", int(DRH_CTSP)), ("dfr", DFR))
     return tuple((k, v) for k, v in kv if v)
+
+
+def dfr_warm_slices(c, widx, n_idle: int):
+    """(``DFR`` bit 1) slice ``widx`` of ``n_idle`` of the D-MLP gate / up rows (2 I x H bf16) and coefficient rows
+    (COEF_ROWS x H) as SCOPE_SE line prefetches, a line a thread an instruction (lanes past the slice or the matrix
+    repeat its last line). ``c``: the MLP context (``w_gu``, ``w_kp``, ``I``, ``tid``)."""
+    tid = c["tid"]
+    for w, rows in ((c["w_gu"], 2 * c["I"]), (c["w_kp"], COEF_ROWS)):
+        lines = rows * H * 2 // PF_LINE
+        per = -(-lines // n_idle)
+        wb = uniform64(fx.Int64(w))  # (SGPRs: the saddr form)
+        first = widx * per
+        for p in range_constexpr(-(-per // THREADS)):
+            li = fx.min(tid + p * THREADS, fx.Int32(per - 1))
+            gl = fx.min(first + li, fx.Int32(lines - 1))  # (< 2^32 / PF_LINE lines: the offset fits 32 bits)
+            l2_prefetch_plain_gvs(wb, gl * PF_LINE)
+
+
+@flyc.jit
+def dfr_warm(c, busy_lo: int, busy_hi: int, merge_lo: int):
+    """(``DFR`` bit 1) D-attn's prefetch hook: on a CTA outside the attention window's busy CTAs (tasks ``busy_lo`` ..
+    ``busy_hi`` - 1, level-2 merges ``merge_lo`` ..), its slice of the D-MLP weights (``dfr_warm_slices``)."""
+    bid = c["bid"]
+    n_idle = BLOCKS - (busy_hi - busy_lo) - (BLOCKS - merge_lo)
+    idle = (bid < busy_lo) | ((bid >= busy_hi) & (bid < merge_lo))
+    widx = (bid < busy_lo).select(bid, bid - (busy_hi - busy_lo))
+    if idle:
+        dfr_warm_slices(c, widx, n_idle)
 
 
 def cp_on(c: dict) -> bool:
@@ -264,23 +295,101 @@ def cp_on(c: dict) -> bool:
     return bool(c.get("cp")) and c.get("coef_out") is None
 
 
-def cp_sum(c, cpart, t, row):
+def cp_sum(c, cpart, t, row, nf=None):
     """(``FDR_CP``) this rank's coefficient (token ``t``, ``row``): the K parts' partials in ``cpart`` polled in one
-    batch, summed in part order from part 0 as ``stage_coef_reduce`` sums them."""
+    batch, summed in part order from part 0 as ``stage_coef_reduce`` sums them. ``nf`` (``DFR`` N: the producing
+    stage's 1 / rms of each token, ``stage_norm_h``'s uniform list): the sum times the token's."""
     got = c["poll"]([(cpart, (kp * MAX_TOKENS + t) * COEF_ROWS + row, 1) for kp in range(K_PARTS)], K_PARTS)
     v = got[0][0].bitcast(fx.Float32)
     for kp in range(1, K_PARTS):
         v = v + got[kp][0].bitcast(fx.Float32)
+    if nf is not None:
+        v = v * nf_pick(nf, t)
     return v
+
+
+def dfr_m5_flag(kp, die):
+    """(``DFR`` bit 32 probe) the flag index of the first column-block owner of K part ``kp`` (bids kp RGS ..) on die
+    ``die`` (the die of bid b: ((b + rot) & (BLOCKS - 1)) >> 2 & 1, ``d8_roles``'s)."""
+    rot = hw_rotation()
+    base = kp * RGS
+    f = base
+    for k in range(7, -1, -1):
+        f = ((((base + k + rot) & (BLOCKS - 1)) >> 2) & 1 == die).select(base + k, f)
+    return f
+
+
+def nf_pick(nf, t):
+    """(``DFR`` N) token ``t``'s entry of the uniform list ``nf`` (``t`` traced)."""
+    v = nf[0]
+    for k in range(1, len(nf)):
+        v = (t == k).select(nf[k], v)
+    return v
+
+
+def dfr_n_on(S: int, tp: int) -> bool:
+    """(``DFR`` N) whether a build of S rows at TP tp takes the deferred norm (Python: build-time)."""
+    return DFR_N and d8_on(S, tp) and FDR_CP and not FDR_CTS and not DRH_CTSP
+
+
+def eh_on(S: int, tp: int) -> bool:
+    """(``DFR`` EH) whether a D-draft build of S rows at TP tp issues its coefficient heads in the preceding TP sum's
+    wait (Python: build-time). The stage launches built alone never do (their callers pass no hook)."""
+    return DFR_EH and d8_on(S, tp) and FDR_CP and not FDR_CTS and not DRH_CTSP and not DRH_PF1 and not S1SHARD and not MLPC
+
+
+def eh_lds_min(S: int, tp: int) -> int:
+    """(``DFR`` EH) the LDS byte past which D-post keeps the fields it reads after its TP sum's pushes (dbuf, cf1):
+    the end of D-MLP's GEMV ring, where D-post's sum lands D-MLP's coefficient units."""
+    return WAVES * mlp_ring(S, tp) * UNIT_BYTES
+
+
+@flyc.jit
+def eh_issue(c, cc, bid, w_kp, live=None):
+    """(``DFR`` EH) ``coef_head`` of the coefficient stage context ``cc`` (its ring, its ring depth, its tile split)
+    for CTA index ``bid`` and weights ``w_kp``, issued on this CTA's waves < EH_WAVES for themselves and for wave +
+    EH_WAVES (where ``live``, a traced flag, holds; None: always). ``c``: the calling stage's context (its lanes)."""
+    on = c["wave"] < EH_WAVES
+    if const_expr(live is not None):
+        on = on & live
+    if on:
+        # (a loop, not unrolled: the layer loop's body is past the I$, so each copy of the head's code costs its
+        # neighbours' fetch [M npes-1 trace: the unrolled form's attention chunk compute +0.9 us/layer])
+        for k in range(WAVES // EH_WAVES):
+            hc = dict(cc)
+            hc.update(lane=c["lane"], wave=c["wave"] + k * EH_WAVES)
+            coef_head(hc, bid, w_kp)
+
+
+@flyc.jit
+def eh_head_if(c, bid, w_kp, live):
+    """(``DFR`` EH) ``coef_head`` as without the knob (every wave its own units, the GEMV's waits count them) where
+    ``live`` (a traced flag) holds: D-pre's first layer, whose front no TP sum precedes."""
+    if live:
+        coef_head(c, bid, w_kp)
+
+
+def eh_mlp(c, cm):
+    """(``DFR`` EH) D-post's hook after its TP sum's pushes: D-MLP's coefficient head (``cm``: D-MLP's context; the
+    D8 front's CTA index ``d8_roles``' v, as ``run_dmlp_d8`` takes it)."""
+    v = d8_roles(c)[0]
+    eh_issue(c, cm, v, cm["w_kp"])
+
+
+def eh_pre(c, cp, w_next, live):
+    """(``DFR`` EH) D-MLP's hook after its TP sum's pushes: the next layer's D-pre coefficient head (``cp``: this
+    layer's D-pre context, the same ring and split; ``w_next``: a thunk of the next layer's W_kp address, loaded
+    here; ``live``: a next layer exists)."""
+    eh_issue(c, cp, c["bid"], w_next(), live)
 
 D8_ROWS = 8  # the width D8 builds for (S = 8: a token a thread's hc chunk, 512 of them)
 D8_TP = 8
-# SGLANG_AMD_MONO_MUSE_DRH_RING3 (lane DRH "P6", default 0 = off): D-MLP's GEMV rings at TP 8 three units a wave
+# SGLANG_AMD_MONO_MUSE_DRH_RING3 (DRH, default 0 = off): D-MLP's GEMV rings at TP 8 three units a wave
 # (``mlp_ring``: 2 today, 4 does not fit) and D8's gate / up ring three (the hc parts then end at exactly LDS_BYTES).
 # One more unit in flight a wave: the streams' in-flight bytes a CU go 128 -> 192 KB (gate / up at 73 % of the HBM
-# floor, down at 78 % [M trc1]). Only when copies issue changes; every unit is consumed in the same order: bitwise.
+# floor, down at 78 % [M]). Only when copies issue changes; every unit is consumed in the same order: bitwise.
 DRH_RING3 = os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_RING3", "0") == "1"
-# SGLANG_AMD_MONO_MUSE_DRH_PF1 (lane DRH "POLLQ-1", default 0 = off): poll first, copies after (B-proto P4; [M DR2]
+# SGLANG_AMD_MONO_MUSE_DRH_PF1 (DRH, default 0 = off): poll first, copies after ([M]
 # poll-first 4.32 -> 1.44 us at a target level). D-pre's and D-MLP's coefficient-GEMV ring head goes out after the x-in
 # flag poll instead of before it: a gfx1250 poll queues behind the wave's own async copies (16 a wave here, ~1.7 us to
 # land), while the K part's 16 producers' flags are in ~0.5-1 us after this CTA's own previous stage. The head stays in
@@ -296,8 +405,8 @@ D8_HC = D8_ROWS * K_PART * 2  # a K part's hc slice (bytes)
 D8_HC_LDS = WAVES * D8_RING * UNIT_BYTES  # the hc parts' LDS offset (wave w's part at + w D8_HC)
 D8_FLAG = 16  # pairs between two hc flags (a 128 B line a flag)
 D8_TW = 2 * ROWS  # rows of a column block (MAXG groups of 16) in a twin message
-# SGLANG_AMD_MONO_MUSE_DRH_ACTF (lane DRH "DM2-act", default 0 = off; D8MLP only): the act hand-off (gate / up owners ->
-# their die's down CTAs) as values + one flag a producer CTA (B-proto P1, DR2 X2 [M r1b npes 1: flags + coarse reads beat
+# SGLANG_AMD_MONO_MUSE_DRH_ACTF (DRH, default 0 = off; D8MLP only): the act hand-off (gate / up owners ->
+# their die's down CTAs) as values + one flag a producer CTA ([M npes 1: flags + coarse reads beat
 # device-scope tagged pairs, -28.5 us/launch for two such hand-offs]) instead of tagged pairs. A producer (die d, die rank
 # r) stores its nd dims of every token as bf16 pairs in slot [layer][d][r][token][16 dims] (a 256 B block: its own two
 # lines, so no line mixes values of two flags), waits for every store (release_stores), a barrier, then its flag (a line
@@ -312,13 +421,58 @@ ACTF_SLOT = 2 * ACTF_RANKS * 8 * ACTF_ROW  # a layer's values [die][rank][token]
 ACTF_SLOTS = 5  # a slot a draft layer (draft_layer.LAYERS)
 ACTF_VBYTES = ACTF_SLOTS * ACTF_SLOT
 ACTF_FL = 16  # pairs between two flags (a 128 B line a flag)
-# SGLANG_AMD_MONO_MUSE_DRH_CTSP (lane DRH "CTS-pre", default 0 = off; needs FDR_CP, D8MLP, the one-hop TP sum): FDR_CTS at
+# SGLANG_AMD_MONO_MUSE_DRH_CTSP (DRH, default 0 = off; needs FDR_CP, D8MLP, the one-hop TP sum): FDR_CTS at
 # the D-pre front. In layers 1-4 D-pre does not wait for the previous layer's out flags: each CTA sums its K part's columns
 # from the previous D-MLP's box (the ranks' pushed pairs, rank order, ``sum_partials``) and applies that D-MLP's conv1 (its
 # side-1 coefficient partials, ``cp_sum``, and the previous layer's base taps) as the column owners do (``cts_kpart``), into
 # the LDS rows the norm reads. Its polls take the previous layer's tag. The owners still store out (the final norm reads it).
 # The same function a pair as the owners': bitwise.
 DRH_CTSP = os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_CTSP", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_DFR ("DFR", the draft fused-level rewrite; bitmask, default 0 = off).
+# Bit 1 (W): in a rows-8 TP-8 launch the CTAs that are idle in the attention window
+# (not D-attn's task CTAs nor its level-2 merge CTAs: draft_layer passes their static ranges) warm the layer's D-MLP
+# gate / up and coefficient weights in the memory-side cache from D-attn's prefetch hook (``dfr_warm``): SCOPE_SE line
+# prefetches in the served saddr form, one contiguous slice of each matrix a CTA. Loads only: the bits are unchanged.
+DFR = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DFR", "0"))
+assert 0 <= DFR < 256, DFR
+# Bit 8 (N, draft-numerics class #1, approved 12-25): in the D8 shapes (rows 8, TP 8, FDR_CP, no FDR_CTS / DRH_CTSP)
+# the coefficient GEMV of D-pre and D-MLP runs on u = bf16(sum w) (the fp32 sum res + x times the norm weight, no
+# 1 / rms) right after the K part's rows are in, before the sums of squares are polled (``stage_norm_u``); the norm
+# then finishes (``stage_norm_h``: h exactly as ``stage_norm``'s) and every coefficient reader scales the K parts'
+# summed partials by the token's 1 / rms (``cp_sum`` with ``nf``). The ss round leaves the coefficient path; hc, the
+# GEMVs and everything after a coefficient are the same arithmetic. Only the coefficients' rounding point moves.
+DFR_N = bool(DFR & 8)
+# Bit 32 (M5 bound probe, TIMING ONLY, WRONG OUTPUTS: never in a digest or check gate, npes 1 only): at the D-MLP and
+# D-pre x-in hand-offs a front CTA polls ONE producer flag of its K part on its own die (``dfr_m5_flag``) instead of
+# the K part's RGS column-block owners on both dies, then reads the rows as usual (half may be stale). The Δ bounds
+# what any die-local form of these two hand-offs can save. Refused at import unless the bench harness says so
+# (DRAFT_TIMING_PROBE=1), and at build unless npes == 1: no served, kit or E2E path can take it.
+DFR_M5 = bool(DFR & 32)
+# Bit 2 (P-hc, bitwise: issue order only): a D8 hc owner issues its gate / up ring head after its hc parts' polls and
+# copies, not between its publish and its polls (its polls queued behind ~1.4 us of head copies [M]).
+# Bit 64 (P-act, bitwise: issue order only): the D8 down GEMV's head goes out after the act rows' poll, not before.
+# Bit 4 (SSP, bitwise): the norm's sums of squares go out from every CTA of the K part (CTA j: copy j; each computed
+# the same sums from the same rows) instead of all SS_COPIES copies from the part's first CTA, which also stores res'
+# (skew read-out [M]: the 16 publishers reached their put 0.3-0.55 us after the part's other CTAs).
+DFR_SSP = bool(DFR & 4)
+DFR_PHC = bool(DFR & 2)
+DFR_PACT = bool(DFR & 64)
+# Bit 128 (EH, bitwise: issue time and LDS placement only; 12-26): in D-draft's D8 shapes the two
+# coefficient GEMVs' heads (a CTA's whole share, 2 units a wave) go out in the PRECEDING TP sum's wait, after its
+# pushes: D-MLP's in D-post's sum, the next layer's D-pre in D-MLP's sum (layers 0 .. LAYERS - 2; layer 0's D-pre
+# keeps its head at its start). Today each front issues its head right before its x-in poll, so the poll and the
+# front's first stores wait for ~128 KB of the CU's own copy issue, HBM-throttled when all CTAs issue at once
+# [M npes-1 per-CTA stamps: late-head consumers see the flag 2.2-2.5 us after their K part's last producer, early-head
+# ones 1.3-1.7]; the TP sum's wait is a remote round (>= 2 us, HBM idle on the CU). Waves < EH_WAVES issue the units
+# of waves w and w + EH_WAVES (the idle-push form's pushing waves never issue: their loads would wait for their
+# cross-GPU stores' acks); the front waits for them (``wait_lds_dma(0)``) before its norm's barriers. The units land
+# in the slots the front's ``gemv`` reads them from (the same ring, slot and swizzle), so the GEMV's bits are today's;
+# D-post's dbuf / cf1 move past D-MLP's ring (``eh_lds_min``) so the copies land on no live LDS.
+DFR_EH = bool(DFR & 128)
+EH_WAVES = 8  # the issuing waves (each its own units and those of wave + EH_WAVES)
+assert not DFR_M5 or os.environ.get("DRAFT_TIMING_PROBE") == "1", (
+    "SGLANG_AMD_MONO_MUSE_DFR bit 32 is a timing-only probe with wrong outputs: set DRAFT_TIMING_PROBE=1 (bench harness only)"
+)
 assert D8_DIMS[0] * (BLOCKS // 2) == D8_G0 * D8_KW and D8_DIMS[1] * (BLOCKS // 2) == (D8_WK - D8_G0) * D8_KW
 assert K_PARTS * K_PART == H and BLOCKS % K_PARTS == 0 and GROUPS % K_PARTS == 0
 assert THREADS % CL == 0 and UNIT_CHUNKS == 16 and COPIES * WAVE == ROWS * UNIT_CHUNKS
@@ -1118,7 +1272,15 @@ def stage_norm(c, kp, add_first=None, nb=None, xk=None, xk_global=None):
                 fx.ptr_store(ss, ssw + (t * 2 + cl // WAVE))
         rp.append(s8)
     gpu.barrier()
-    if bid < K_PARTS:
+    if const_expr(DFR_SSP and SS_COPIES == RGS):
+        # (``DFR`` SSP) every CTA of the part computed the same sums: CTA j of the part puts copy j (a token a thread)
+        if tid < S:
+            put(
+                c["ss"],
+                ((bid // K_PARTS) * K_PARTS + kp) * MAX_TOKENS + tid,
+                fx.ptr_load(ssw + 2 * tid) + fx.ptr_load(ssw + (2 * tid + 1)),
+            )
+    elif bid < K_PARTS:
         # every copy of the part's sums (a token and a copy a thread)
         for q in range_constexpr(-(-S * SS_COPIES // THREADS)):
             idx = tid + q * THREADS
@@ -1154,6 +1316,115 @@ def stage_norm(c, kp, add_first=None, nb=None, xk=None, xk_global=None):
             ).to(fx.BFloat16)
             fx.ptr_store(hv, xh + (t * XP + 8 * cl))
     hand_barrier()
+
+
+@flyc.jit
+def stage_norm_u(c, kp, add_first=None, nb=None):
+    """(``DFR`` N) ``stage_norm``'s first half: res' out and the K part's sums of squares out as there, then
+    u = bf16(sum w) (the fp32 sum res + x, the norm weight, no 1 / rms) -> ``xh``: the coefficient GEMV's B. Returns
+    (the fp32 sums, w) for ``stage_norm_h``."""
+    S, tid, bid = c["S"], c["tid"], c["bid"]
+    if const_expr(nb is not None):
+        bid = nb
+    put, ssw, xh = c["put"], c["ssw"], c["xh"]
+    a_res, a_x, a_w, a_out = c["norm"]
+    cl, t0 = chan_lanes(c)
+    ch = kp * K_PART + 8 * cl
+    xcm, ocm = c.get("in_cm", 0), c.get("xcm", 0)
+    r_res, r_x, r_out = rsrc(a_res), rsrc(a_x), rsrc(a_out)
+    wv = fx.Vector(
+        bo.buffer_load(rsrc(a_w), ch // 2, vec_width=4, dtype=T.i32)
+    ).bitcast(fx.BFloat16)
+    NP = -(-S // TPP)
+    rp = []
+    for j in range_constexpr(NP):
+        t = fx.min(t0 + TPP * j, S - 1)
+        xv = fx.Vector(bo.buffer_load(r_x, (t * H + ch) // 2, vec_width=4, dtype=T.i32, cache_modifier=xcm)).bitcast(fx.BFloat16)  # fmt: skip
+        rv = fx.Vector(bo.buffer_load(r_res, (t * H + ch) // 2, vec_width=4, dtype=T.i32, cache_modifier=xcm)).bitcast(fx.BFloat16)  # fmt: skip
+        if const_expr(add_first is None):
+            s8 = [fx.Float32(rv[e]) + fx.Float32(xv[e]) for e in range(8)]
+        else:
+            s8 = [add_first.select(fx.Float32(xv[e]), fx.Float32(rv[e]) + fx.Float32(xv[e])) for e in range(8)]  # fmt: skip
+        r8 = [bf16_round(v) for v in s8]  # res'
+        ss = s8[0] * s8[0]
+        for e in range_constexpr(1, 8):
+            ss = ss + s8[e] * s8[e]
+        ss = butterfly(ss, (1, 2, 4, 8, 16))  # a wave's 32 lanes
+        live = t0 + TPP * j < S
+        if live:
+            if bid < K_PARTS:
+                bo.buffer_store(fx.Vector.from_elements(r8, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32), r_out, (t * H + ch) // 2, cache_modifier=ocm)  # fmt: skip
+            if c["lane"] == 0:
+                fx.ptr_store(ss, ssw + (t * 2 + cl // WAVE))
+        rp.append(s8)
+    gpu.barrier()
+    if const_expr(DFR_SSP and SS_COPIES == RGS):
+        # (``DFR`` SSP) every CTA of the part computed the same sums: CTA j of the part puts copy j (a token a thread)
+        if tid < S:
+            put(
+                c["ss"],
+                ((bid // K_PARTS) * K_PARTS + kp) * MAX_TOKENS + tid,
+                fx.ptr_load(ssw + 2 * tid) + fx.ptr_load(ssw + (2 * tid + 1)),
+            )
+    elif bid < K_PARTS:
+        # every copy of the part's sums (a token and a copy a thread)
+        for q in range_constexpr(-(-S * SS_COPIES // THREADS)):
+            idx = tid + q * THREADS
+            t = idx % S
+            if idx < S * SS_COPIES:
+                put(
+                    c["ss"],
+                    ((idx // S) * K_PARTS + kp) * MAX_TOKENS + t,
+                    fx.ptr_load(ssw + 2 * t) + fx.ptr_load(ssw + (2 * t + 1)),
+                )
+    stamp(c, 12)  # the part's rows in and its sum of squares out
+    for j in range_constexpr(NP):
+        t = t0 + TPP * j
+        if t < S:
+            uv = fx.Vector.from_elements(
+                [rp[j][e] * fx.Float32(wv[e]) for e in range(8)], fx.Float32
+            ).to(fx.BFloat16)
+            fx.ptr_store(uv, xh + (t * XP + 8 * cl))
+    hand_barrier()
+    return rp, wv
+
+
+@flyc.jit
+def stage_norm_h(c, kp, rp, wv, nb=None):
+    """(``DFR`` N) ``stage_norm``'s second half, after the coefficient GEMV read u: every part's sums of squares
+    polled, 1 / rms a token (the same sum order), h = RMSNorm(sum) w -> ``xh`` as ``stage_norm`` makes it. Returns
+    the S tokens' 1 / rms as wave-uniform values (the coefficient readers' ``nf``)."""
+    S, tid, bid = c["S"], c["tid"], c["bid"]
+    if const_expr(nb is not None):
+        bid = nb
+    ssl, nf, xh = c["ssl"], c["nf"], c["xh"]
+    cl, t0 = chan_lanes(c)
+    NP = -(-S // TPP)
+    hand_barrier()  # (the coefficient GEMV's last reads of u are done)
+    cp0 = (bid % SS_COPIES) * K_PARTS
+    poll_items(
+        c, S * K_PARTS, S * K_PARTS,
+        lambda idx: [(c["ss"], (cp0 + idx % K_PARTS) * MAX_TOKENS + idx // K_PARTS, 1)],
+        lambda idx, got: fx.ptr_store(got[0][0].bitcast(fx.Float32), ssl + idx),
+    )  # fmt: skip
+    hand_barrier()
+    stamp(c, 13)  # every part's sums of squares in
+    if tid < S:
+        tot = fx.ptr_load(ssl + tid * K_PARTS)
+        for p in range_constexpr(1, K_PARTS):
+            tot = tot + fx.ptr_load(ssl + (tid * K_PARTS + p))
+        fx.ptr_store(hw_rsq(tot / float(H) + EPS), nf + tid)
+    hand_barrier()
+    for j in range_constexpr(NP):
+        t = t0 + TPP * j
+        if t < S:
+            f = fx.ptr_load(nf + t)
+            hv = fx.Vector.from_elements(
+                [rp[j][e] * f * fx.Float32(wv[e]) for e in range(8)], fx.Float32
+            ).to(fx.BFloat16)
+            fx.ptr_store(hv, xh + (t * XP + 8 * cl))
+    hand_barrier()
+    return [fx.Int32(uniform(fx.ptr_load(nf + k).bitcast(fx.Int32))).bitcast(fx.Float32) for k in range(S)]
 
 
 def kpart_tiles(c, total_tiles: int, bid):
@@ -1270,10 +1541,11 @@ def cp_conv0_deltas(c, kp):
     for q in range_constexpr(-(-N // THREADS)):
         idx = fx.min(tid + q * THREADS, N - 1)
         t, tap, g = idx // (TAPS * GP), (idx // GP) % TAPS, idx % GP
-        v = cp_sum(c, c["cpart"], t, (0 * TAPS + tap) * GROUPS + kp * GP + g)
+        v = cp_sum(c, c["cpart"], t, (0 * TAPS + tap) * GROUPS + kp * GP + g, nf=c.get("dfr_nf"))
         if tid + q * THREADS < N:
             fx.ptr_store(v, red + idx)
     hand_barrier()
+    stamp(c, 20)  # (trace) the K parts' coefficient partials in (CP)
 
 
 @flyc.jit
@@ -1614,6 +1886,9 @@ def tp_sum_conv1(c, bid, out, coef_cf1, boxes):
                     for pe in range_constexpr(W):
                         put_bf(peers[pe], (rank * MAX_TOKENS + t) * H + col, [v0, v1])
     stamp(c, 15)  # (trace) the pushes issued
+    eh = c.get("eh_issue")
+    if const_expr(eh is not None):
+        eh(c)  # (``DFR`` EH) the next front's coefficient head, over this sum's remote round
     # side 1's deltas of this block's groups: (token, tap, group) a thread
     N1 = S * TAPS * MAXG
     for p in range_constexpr(-(-N1 // THREADS)):
@@ -1714,7 +1989,7 @@ def cf1_item(idx):
 
 
 # ---------------------------------------------------------------- D8MLP: die = shard for the gate / up, act and down
-# (lane FDR 12-24, TP 8 form of DR3's parked WIP; ``run_dmlp_sel`` dispatches here only with SGLANG_AMD_MONO_MUSE_D8MLP=1)
+# (FDR 12-24, TP 8 form of an earlier parked draft; ``run_dmlp_sel`` dispatches here only with SGLANG_AMD_MONO_MUSE_D8MLP=1)
 def d8_roles(c):
     """(``D8MLP``) this CTA's roles: (v, kp, die, d0, nd). v: the front's CTA index, (bid + c) & 255 with bits 2
     and 4 swapped (a bijection: K part v % K_PARTS, its RGS row ranges v / K_PARTS as ``kpart_tiles``), so a K
@@ -1793,6 +2068,7 @@ def d8_gu_act(c, kp, die, v, d0, nd):
         gpu.barrier()
         if tid == 0:
             put(c["hcf"], v * D8_FLAG, fx.Int32(1))
+        stamp(c, 21)  # (trace) the owner's hc slice and flag out
 
     reader = v >= 2 * K_PARTS
     owner = v < 2 * K_PARTS
@@ -1800,7 +2076,8 @@ def d8_gu_act(c, kp, die, v, d0, nd):
         head()  # (over the owners' conv0: nothing of this CTA waits before the hc flags)
     if owner:
         publish_hc()
-        head()  # (after the publish: conv0's polls do not queue behind it)
+        if const_expr(not DFR_PHC):
+            head()  # (after the publish: conv0's polls do not queue behind it)
     stamp(c, 4)
     # wave w's hc part: its die's owner of K part w, polled by the wave, then 16 copies (device scope) into its part
     c["poll"]([(c["hcf"], (K_PARTS * die + wave) * D8_FLAG, 1)])
@@ -1810,6 +2087,9 @@ def d8_gu_act(c, kp, die, v, d0, nd):
     for m in range_constexpr(D8_HC // (WAVE * 16)):
         async_copy16(gsl + fx.Int64(m * WAVE * 16), lsl + m * WAVE * 16, CM_DEV)
     wait_lds_dma(0)
+    if const_expr(DFR_PHC):
+        if owner:
+            head()  # (``DFR`` P-hc: after the hc parts are in; the loop's counts hold: nothing else is in flight)
     # the B operand of step ks: token min(l % 16, S - 1), lane half h = l / 16: [r][token] chunks r = 4 ks + 2 e + h
     hcb = fresh(ring + D8_HC_LDS + wave * D8_HC + (lane // 16) * 128 + fx.min(lane % 16, S - 1) * 16)
 
@@ -1906,7 +2186,8 @@ def d8_down_die(c, d: int, bid):
         return (t < MAXG).select(lo0 + t, lo1 + (t - MAXG))
 
     use = gemv_head if PRE else (lambda *a, **k: gemv_prefetch(*a, RING, **k))
-    use(c, c["w_down"], I, k0, klen, fx.Int32(0), fx.Int32(NT), NT, tmap=tmap, wk=ng)
+    if const_expr(not DFR_PACT):
+        use(c, c["w_down"], I, k0, klen, fx.Int32(0), fx.Int32(NT), NT, tmap=tmap, wk=ng)
     XI = _xa_cols(c["tp"], 1)
     if const_expr(DRH_ACTF):
         # (``DRH_ACTF``) the die's 128 producer flags (one a thread; a barrier and an acquire), then its values
@@ -1948,6 +2229,8 @@ def d8_down_die(c, d: int, bid):
                 vv = fx.Vector.from_elements([fx.Int32(w) for h in range(2) for w in got[2 * q + h]], fx.Int32)
                 fx.ptr_store(vv.bitcast(fx.BFloat16), xa + (t * XI + 8 * k8))
     hand_barrier()
+    if const_expr(DFR_PACT):
+        use(c, c["w_down"], I, k0, klen, fx.Int32(0), fx.Int32(NT), NT, tmap=tmap, wk=ng)  # (``DFR`` P-act: after the act poll)
     stamp(c, 9)  # the activations in (the GEMV after)
 
     def fold(i, at):
@@ -2074,7 +2357,8 @@ def run_dmlp_d8(c):
     aflag = c.get("aflag")
     cts = c.get("cts_own")
     pf1 = DRH_PF1 and cts is None and aflag is not None  # (``DRH_PF1``: the head after the x-in poll)
-    if const_expr(not pf1):
+    eh = eh_on(c["S"], c["tp"]) and cts is None and aflag is not None  # (``DFR`` EH: D-post's sum issued the head)
+    if const_expr(not pf1 and not eh):
         coef_head(c, v, c["w_kp"])  # (in flight over the waits of the norm)
     if const_expr(cts is not None):
         # (``FDR_CTS``) no attn_out flags: this K part's x from the D-post box (its pairs are the poll)
@@ -2082,14 +2366,30 @@ def run_dmlp_d8(c):
         cts_kpart(c, kp, cts, c["cts_w"], c["cts_base"], lambda t, tap, g: cp_sum(c, cpd, t, (1 * TAPS + tap) * GROUPS + g))  # fmt: skip
         c["in_cm"] = CM_DEV
     elif const_expr(aflag is not None):
-        poll_flags(c, [(aflag, kp * RGS, RGS)])
+        if const_expr(DFR_M5):  # (bound probe, wrong outputs: one die-local producer's flag)
+            poll_flags(c, [(aflag, dfr_m5_flag(kp, die), 1)])
+        else:
+            poll_flags(c, [(aflag, kp * RGS, RGS)])
         c["in_cm"] = CM_DEV
     if const_expr(pf1):
         coef_head(c, v, c["w_kp"])  # (``DRH_PF1``: after the x-in poll, in flight over the norm's ss round)
+    if const_expr(eh):
+        # (``DFR`` EH) the coefficient units waves < EH_WAVES issued in D-post's sum: in (the norm's barriers hand
+        # them to the other waves); nothing else of this CTA's is in flight here
+        wait_lds_dma(0)
     stamp(c, 14)
-    stage_norm(c, kp, nb=v, xk=c["xhc"] if cts is not None else None)
-    stamp(c, 1)
-    stage_coef(c, v, True)
+    nfr = None
+    if const_expr(dfr_n_on(c["S"], c["tp"])):
+        # (``DFR`` N) the coefficient GEMV on u over the ss round, then the norm's end
+        rp, wv = stage_norm_u(c, kp, nb=v)
+        stamp(c, 1)
+        stage_coef(c, v, True)
+        nfr = stage_norm_h(c, kp, rp, wv, nb=v)
+        c["dfr_nf"] = nfr
+    else:
+        stage_norm(c, kp, nb=v, xk=c["xhc"] if cts is not None else None)
+        stamp(c, 1)
+        stage_coef(c, v, True)
     stamp(c, 2)
     if const_expr(c.get("s1_peers") is not None):
         stage_coef_reduce_s1(c, bid)
@@ -2105,7 +2405,7 @@ def run_dmlp_d8(c):
     def coef_cf1(idx, g_lo):
         t, tap, g = cf1_item(idx)
         if const_expr(cp_on(c)):
-            return cp_sum(c, c["cpart"], t, (1 * TAPS + tap) * GROUPS + g_lo + g)
+            return cp_sum(c, c["cpart"], t, (1 * TAPS + tap) * GROUPS + g_lo + g, nf=nfr)
         if const_expr(c.get("s1_emu", False)):
             # (``S1SHARD`` EMU, perf-only: side 1 as it is in ``coef``, no tag check; WRONG OUTPUTS)
             at = t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g

@@ -56,6 +56,10 @@ def local_start_of(rank: int) -> int:
 
     return rank * (EXPERTS // NP)
 LAYERS = int(os.environ.get("MUSE_CHAIN_LAYERS", "3"))  # merged launches a chain (the stress graph repeats it)
+# MUSE_STEP_SKIP=k (default 0): each chain pass bumps the step k more times after its layers, as served steps that move
+# the step counter without running these layers do (with MUSE_GRAPH_ROUNDS: a replay that reads a slot an earlier pass
+# on other inputs left shows as a difference; ATTNX_OROT's stale-slot check)
+STEP_SKIP = int(os.environ.get("MUSE_STEP_SKIP", "0"))
 MAX_BLOCKS = 22528  # a page table row: 360448 keys (a 350K full layer)
 POSITIONS = 4096
 THETA = 500000.0
@@ -82,6 +86,10 @@ assert not HM_ROWS or KIND in ("full", "sliding"), "MUSE_HM: kind full, or slidi
 HMK = {"kv_rows": HM_ROWS} if HM_ROWS else {}
 WINDOW_ = 2047 if KIND == "sliding" else 0
 ROPE, USE_SWA = (1, 1) if KIND == "sliding" else (0, 0)
+# MUSE_FKIND=full (the layer form's full arm): build the full layers as the runner's split "full" build (kind "full")
+# instead of the general one (kind ""); the served full key. Unset: unchanged.
+# (merge) the C1 base's MUSE_KFULL=1 (BKIND) is the same switch: either one picks the split "full" build
+LKIND = "sliding" if KIND == "sliding" else ("full" if os.environ.get("MUSE_FKIND", "") == "full" or os.environ.get("MUSE_KFULL", "0") == "1" else "")
 # MUSE_KINDS (the loop form's bench): the chain's layers of both kinds, as the model interleaves them: "model" = model
 # layer LAYER0 + li full iff its index is 1 mod 4 (16 full of 62), or one f / s a layer. Every layer's window, RoPE
 # and SWA (attention, K1, the loop's descriptors) follow its kind; the bench adds the "split" variant: the merged
@@ -170,7 +178,8 @@ RW_EARLY = os.environ.get("MUSE_RW_EARLY", "0") == "1"  # every build: the route
 PFIRST = os.environ.get("MUSE_PFIRST", "0") == "1"  # every build: the pooler groups before the router job
 OG_SKEW = os.environ.get("MUSE_OG_SKEW", "0") == "1"  # every build: the og rows' LDS token pitch skewed by 16 B
 BFREE = os.environ.get("MUSE_BFREE", "0") == "1"  # every build: the boundary CTAs without a router / pooler job
-# every build: the pooler / router folded into the o all-reduce (K2Build.fold; TP4, 2 .. 16 rows; the pooler whole)
+# every build: the pooler / router folded into the o all-reduce (K2Build.fold; TP4 / TP8 at npes = TP, 2 .. 16 rows;
+# the pooler whole)
 FOLD = os.environ.get("MUSE_FOLD", "0") == "1"
 OG_TAG = os.environ.get("MUSE_OG_TAG", "0") == "1"  # merged builds: the merge -> K2 og words as tagged pairs
 MSPLIT = int(os.environ.get("MUSE_MSPLIT", "1"))  # merged builds: merge jobs a row tile (1, 2, 4)
@@ -204,6 +213,9 @@ ROTSWEEP = os.environ.get("MUSE_ROTSWEEP", "0") == "1"
 # rows): every row routes among that layer's real expert set, so the ranks' expert loads (EP skew) are the served
 # ones' sets; the random logits choose within it. The same bias on every rank.
 PICKS_HOT = os.environ.get("MUSE_PICKS_HOT", "")
+# MUSE_PICKS_ROW0=1 (with MUSE_PICKS_HOT): the bias lifts (+2) only the logged step's row 0 picks of each layer, so every
+# row routes to exactly those 8 experts whatever the logits: forced, work-matched routing for A/Bs of numerics forms
+PICKS_ROW0 = os.environ.get("MUSE_PICKS_ROW0", "0") == "1"
 
 
 def _hot_experts(li):
@@ -214,7 +226,8 @@ def _hot_experts(li):
 
     path, _, step = PICKS_HOT.partition(":")
     ids = np.load(path)["ids"]  # [steps, layers, rows, top_k] uint8, 255 = none
-    v = ids[int(step or 0), (LAYER0 + li) % ids.shape[1]].reshape(-1)
+    v = ids[int(step or 0), (LAYER0 + li) % ids.shape[1]]
+    v = v[:1].reshape(-1) if PICKS_ROW0 else v.reshape(-1)
     return sorted(set(int(e) for e in v if e != 255))
 
 
@@ -280,7 +293,7 @@ class LayerW:
         self.bias = rn(EXPERTS) * 0.01
         hot = _hot_experts(seed - 100)  # (MUSE_PICKS_HOT; Chain builds chain layer li with seed 100 + li)
         if hot is not None:
-            self.bias[hot] += 1.0
+            self.bias[hot] += 2.0 if PICKS_ROW0 else 1.0
         elif _yd_local_routing():
             # (K3_YD at NP < TP, no picks file) every pick on an expert a running rank computes (``_yd_local_routing``)
             for r in range(NP):
@@ -472,14 +485,14 @@ def _kernels(S, ql, pshard, form="layer"):
         "layer": build_layer(
             LayerBuild(
                 tokens=S, q_len=ql, npes=NP, next_k1=True, pshard=pshard, ug_dyn=UG_DYN,
-                kind=BKIND, trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L, **HMK,
+                kind=LKIND, trace=TRACE, **({"buddy": True} if BUDDY else {}), **SO, **SO_L, **HMK,
             )  # fmt: skip
         ),
         **({
             f"b1{c[0]}": build_layer(
                 LayerBuild(
                     tokens=S, q_len=ql, npes=NP, next_k1=c != "head", pshard=pshard, ug_dyn=UG_DYN,
-                    kind=BKIND, trace=TRACE, cut=c, b1_hoist=B1H and c == "mid",
+                    kind=LKIND, trace=TRACE, cut=c, b1_hoist=B1H and c == "mid",
                     **SO, **SO_L,
                 )  # fmt: skip
             )
@@ -771,7 +784,7 @@ def _chain(K, C, epoch, stream, merged, pshard, reps=1, form="layer"):
                     _merged(K, C, li, epoch, stream, pshard, split=form == "split" or (form == "layer" and bool(KINDS)))
                 else:
                     _four(K, C, li, epoch, stream, pshard)
-        epoch[0] += 1
+        epoch[0] += 1 + STEP_SKIP
 
 
 def _outs(C):
@@ -1430,6 +1443,9 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
             res.update(_judge(K, C, epoch, stream, pshard))
         elif which == "bench":
             res.update(_bench(K, C, epoch, form, pshard))
+            # the chain's last layer's picks (each row's sorted ids): arms on the same seeds route alike unless their logits
+            # differ at a near tie (a work confound for an A/B of numerics forms; MUSE_PICKS_ROW0 forces them)
+            res["ids_last"] = ";".join(",".join(str(int(e)) for e in sorted(r)) for r in C.ids[:S].tolist())
             try:
                 res["leaf_checks"] = _leaf_check(C, rank)  # (K3_LEAF = 3) the last K3's leaf words, bit for bit
             except Exception as ex:

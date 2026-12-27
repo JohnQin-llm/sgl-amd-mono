@@ -99,9 +99,9 @@ class K2Build(msgspec.Struct, frozen=True):
     # (pshard) the boundary CTAs take no router / pooler job (their tiles spread over the part's other CTAs): their
     # pred task starts right after the boundary part, not behind a pass that waited for x late. Bit-identical
     bfree: bool = False
-    # the pooler and router folded into the o GEMV's all-reduce (``post_attn.fold_ok``: TP4, 2 .. 16 rows): the layer's
-    # fold weights in ``arg_pad``, ``w_pool`` the whole pooler (read in place). Changes the arithmetic on purpose
-    # (closer to float64 than the unfolded chain: tp4mono/kwork/fold64.py)
+    # the pooler and router folded into the o GEMV's all-reduce (``post_attn.fold_ok``: TP4 / TP8, 2 .. 16 rows): the
+    # layer's fold weights in ``arg_pad``, ``w_pool`` the whole pooler (read in place). Changes the arithmetic on
+    # purpose (closer to float64 than the unfolded chain: tp4mono/kwork/fold64.py)
     fold: bool = False
     # (test hook) ``o`` holds the og rows already (the merged launch's ``device.OG_ONCE`` form) and no o flags: a K2
     # launch on its own fed a merged launch's og rows

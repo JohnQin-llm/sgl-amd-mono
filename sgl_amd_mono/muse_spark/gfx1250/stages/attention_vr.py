@@ -58,6 +58,7 @@ from sgl_amd_mono.common.ops import (
     wmma_bf16,
 )
 from sgl_amd_mono.common.plan import THREADS, WAVES
+from sgl_amd_mono.common import sync as csync
 from sgl_amd_mono.common.sync import _spin as sync_spin
 from sgl_amd_mono.common.sync import MASK_OOB
 from sgl_amd_mono.muse_spark.gfx1250.config import (
@@ -70,6 +71,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     WINDOW,
 )
 from sgl_amd_mono.muse_spark.gfx1250.device import (
+    ATTNX_RIPF,
     ATTNX_RTE,
     FLAG_STRIDE,
     K2_OGR,
@@ -263,6 +265,9 @@ def run_ax(c, o_flag):
     die = uniform(die_)
     mi = uniform(rk_)  # the member index on its die (a member below MEMBERS / 2)
     if mi < MEMBERS // 2:
+        if const_expr(ATTNX_RIPF > 0):
+            if wave == 0:  # (ATTNX_RIPF) the stage's code from here, in flight while the entry's loads and waits run
+                csync.ipf_window(ATTNX_RIPF)
         h = uniform(die + 2 * (mi >> LG))
         jj = uniform(mi & (GRP - 1))
         q_row = tid // (HEAD_DIM // 8)
@@ -658,6 +663,11 @@ def run_ax(c, o_flag):
             if tid < OREP:
                 put(o_flag, f_at + tid * (N_L2 * FLAG_STRIDE), fx.Int32(1))
         stamp(c, 19)  # (trace) the join done (the task loop's "merge job ends")
+    if const_expr(ATTNX_RIPF > 0):
+        if (mi >= MEMBERS // 2) & (wave == 0):
+            # (ATTNX_RIPF) a CTA without attention work goes from the entry straight to its k1_done wait (F-d) and K2:
+            # that code's window, from here
+            csync.ipf_window(ATTNX_RIPF)
     if const_expr(K1W is not None):
         K1W_T = c.get("k1_wait_lazy") or K1W  # (NEXTL QP bit 2) a lazy poll: needed only before K2 / K3 / K1
         if mi >= MEMBERS // 2:

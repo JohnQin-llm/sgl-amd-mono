@@ -1,0 +1,42 @@
+# The lines of this commit that differ from the served tree: comment text with an internal label, rewritten neutrally.
+# Token-compared with the served files: 37 comment lines, 1 docstring line (sync.py), 1 assertion message (draft_mlp.py);
+# no code change. path:line (this commit)
+sgl_amd_mono/common/sync.py:737
+sgl_amd_mono/muse_spark/gfx1250/device.py:99
+sgl_amd_mono/muse_spark/gfx1250/device.py:114
+sgl_amd_mono/muse_spark/gfx1250/device.py:467
+sgl_amd_mono/muse_spark/gfx1250/device.py:471
+sgl_amd_mono/muse_spark/gfx1250/device.py:472
+sgl_amd_mono/muse_spark/gfx1250/draft_layer.py:78
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:212
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:229
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:235
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:242
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:387
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:390
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:392
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:408
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:409
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:424
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:431
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:432
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:448
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:452
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:460
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:474
+sgl_amd_mono/muse_spark/gfx1250/draft_mlp.py:1992
+sgl_amd_mono/muse_spark/gfx1250/layout.py:62
+sgl_amd_mono/muse_spark/gfx1250/layout.py:88
+sgl_amd_mono/muse_spark/gfx1250/runner.py:272
+sgl_amd_mono/muse_spark/gfx1250/stages/ffn.py:394
+sgl_amd_mono/muse_spark/gfx1250/stages/ffn.py:395
+sgl_amd_mono/muse_spark/gfx1250/stages/ffn.py:396
+sgl_amd_mono/muse_spark/gfx1250/stages/ffn.py:403
+sgl_amd_mono/muse_spark/gfx1250/stages/ffn.py:411
+sgl_amd_mono/muse_spark/gfx1250/stages/ffn.py:441
+sgl_amd_mono/muse_spark/gfx1250/stages/ffn.py:442
+sgl_amd_mono/muse_spark/gfx1250/stages/ffn.py:3272
+sgl_amd_mono/muse_spark/gfx1250/stages/pre_attn.py:2521
+sgl_amd_mono/muse_spark/gfx1250/stages/pre_attn.py:2627
+test/kernels/test_muse_spark_tpn_layer_gfx1250.py:91
+test/unit/test_muse_spark_buddy_sync.py:114

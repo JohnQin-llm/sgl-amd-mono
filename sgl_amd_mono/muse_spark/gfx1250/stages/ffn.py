@@ -104,6 +104,7 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     OROT_T,
     ROT,
     TRACE_WAITS,
+    K2_XND,
     ATTN_COLS,
     FLAG_STRIDE,
     PF_LINE,
@@ -131,8 +132,8 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     wave_rank,
     wstamp,
 )
-from sgl_amd_mono.muse_spark.gfx1250.die import DIE_BLOCKS, XCDS, rank_up, xcd_of
-from sgl_amd_mono.muse_spark.gfx1250.layout import K1_XDAF, K1_XMB_PAIRS, K1_XREP, K1_XSN, K1_XSN_WORDS, TRACE_LAYERS, TRACE_SLOTS, k1_scratch_layout
+from sgl_amd_mono.muse_spark.gfx1250.die import DIE_BLOCKS, XCDS, cta_die, rank_up, xcd_of
+from sgl_amd_mono.muse_spark.gfx1250.layout import BND2, BX, K1_XDAF, K1_XMB_PAIRS, K1_XREP, K1_XSN, K1_XSN_WORDS, TRACE_LAYERS, TRACE_SLOTS, XINS_W, k1_scratch_layout
 from sgl_amd_mono.muse_spark.gfx1250.stages.mxfp4 import (
     fp8_byte,
     fp8_word,
@@ -343,17 +344,21 @@ assert not K3_FIN_LATE or K3_SENT & 1, K3_SENT
 # the words. Bitwise (store order only).
 K3_BND_LATE = os.environ.get("SGLANG_AMD_MONO_K3_BND_LATE", "0") == "1"
 assert not K3_BND_LATE or K3_SENT & 2, K3_SENT
+# (layout.BX) the next K1 reads the unpooled rows: every word has many readers, so no sentinel unp (no re-arm)
+assert not BX or not (K3_SENT & 2 or UNP_FULL), ("BX: the unp rows as tagged pairs (K3_SENT bit 2 off, UNP_FULL 0)", K3_SENT)
+# (layout.BND2) two readers of every unpooled word (the bnd task once a die): no sentinel unp (no re-arm), the BND_FIN map
+assert not BND2 or not (K3_SENT & 2 or UNP_FULL or K3_BND_LATE), ("BND2: the unp rows as tagged pairs (K3_SENT bit 2 off)", K3_SENT)
 # (MONO-A M1b) SGLANG_AMD_MONO_K3_BND_NOREL (K1_XDAF, without BND_LATE; default 0): in a merged launch whose layer ends
 # with the launch (``c["ends_launch"]``, set by ``layer.build_layer``), the bnd does not wait for its stream (``res``)
 # stores: their only reader is the next launch's K2 boundary, which stream order already puts after them, and the next
 # K1 reads x from the pairs (data as flag), not from ``res``. Saves the wait on the bnd CTAs, which run K1 head tasks
 # next. Bitwise (the same stores). Never in a layer loop (its next layer reads ``res`` in the same launch).
 K3_BND_NOREL = os.environ.get("SGLANG_AMD_MONO_K3_BND_NOREL", "0") == "1"
-# SGLANG_AMD_MONO_MUSE_FOLD (TP4; default "": off; the runner's fold kinds): the peer buffer carries the K2 fold's
-# partial regions (``k2p_s`` / ``k2s_s``, K2Build.fold), after the guard flags that follow the TP4 layout's other
+# SGLANG_AMD_MONO_MUSE_FOLD (TP4 / TP8; default "": off; the runner's fold kinds): the peer buffer carries the K2 fold's
+# partial regions (``k2p_s`` / ``k2s_s``, K2Build.fold), after the guard flags that follow the layout's other
 # regions. Off: the T3 layout. On or off: the same guard flag offset (a build constant), so a non-fold launch's ISA
 # is the T3 layout's
-FOLD_SYM = TP == 4 and os.environ.get("SGLANG_AMD_MONO_MUSE_FOLD", "") != ""
+FOLD_SYM = TP in (4, 8) and os.environ.get("SGLANG_AMD_MONO_MUSE_FOLD", "") != ""
 # SGLANG_AMD_MONO_K3_XFIRST (default 1) / K3_MIDFIRST (TP4; default 0; A/B): a CU's loads queue behind its own earlier async
 # copies (~72 GB/s a CU, the draft agent's node-e probe), so a poll or a staged read issued right behind a ring
 # prologue (16 waves x 8 KB) waits ~1.8 us for it. XFIRST: the ug's x loads (``xq_all_loads``) go out before the ug
@@ -386,16 +391,24 @@ assert not (K3_DNPRE and K3_MIDFIRST), "K3_DNPRE splits the default order's prol
 K3_DNJ = int(os.environ.get("SGLANG_AMD_MONO_K3_DNJ", "0"))  # (any TP size, opt-in: the mids are this GPU's)
 assert K3_DNJ in (0, 1, 3), K3_DNJ
 assert not (K3_DNJ and K3_MIDFIRST == 2), "K3_MIDFIRST 2 issues the unmasked first round"
-# SGLANG_AMD_MONO_MUSE_FFNJ (lane FFNJ, default 0; bits; any TP size): the dn K-split rounds' mids hand-off in the
-# per-k-block form NVIDIA serves (TRT-LLM persistent_experts: an FC2 k-block waits only for the FC1 tiles it reads).
-# 1: the mids poll's first round goes out ahead of the dn ring prologue and is waited after it (FK3's K3_MIDK form,
+# SGLANG_AMD_MONO_MUSE_FFNJ (default 0; bits; any TP size): the dn K-split rounds' mids hand-off in the
+# per-k-block form (an FC2 k-block waits only for the FC1 tiles it reads).
+# 1: the mids poll's first round goes out ahead of the dn ring prologue and is waited after it (the K3_MIDK form,
 # masked under K3_DNJ): the poll's round trip no longer queues behind the prologue's copies. 2: a K range waits only
 # for its own mids: wave w stages the mid blocks of K quarter w // 4 (columns w % 4 and w % 4 + 4), counts itself in
 # its quarter's LDS word, and a K-split wave streams once the quarters of its K range are counted, with no workgroup
 # barrier. Bitwise: the same words land in the same LDS slots and the same products accumulate in the same order.
 FFNJ = int(os.environ.get("SGLANG_AMD_MONO_MUSE_FFNJ", "0"))
 assert FFNJ in (0, 1, 2, 3), FFNJ
-# SGLANG_AMD_MONO_MUSE_L1FFN=1 (lane FFNJ, default 0; NUMERICS CLASS, approved by the user 12-25: the split-K
+# SGLANG_AMD_MONO_MUSE_FFNJ_DNPRE=1 (default 0; any TP size; read at import, not in a build key: a cache dir
+# an arm): under FFNJ bit 1 (the mids poll's first round ahead of the dn ring prologue, its wait after it) only K3_DNPRE
+# of a wave's prologue chunks go out between that first round and the wait, the rest right after the wait (K3_DNPRE's
+# split, which the FFNJ 1 order otherwise skips). A CU's re-polls of the mids then queue behind those chunks only, not
+# behind every wave's whole prologue (~8.5 KB a wave). Bitwise: the same copies into the same ring slots in the same
+# order, only split around the wait.
+FFNJ_DNPRE = os.environ.get("SGLANG_AMD_MONO_MUSE_FFNJ_DNPRE", "0") == "1"
+assert not FFNJ_DNPRE or (FFNJ & 1 and K3_DNPRE > 0), "SGLANG_AMD_MONO_MUSE_FFNJ_DNPRE splits FFNJ 1's prologue by K3_DNPRE"
+# SGLANG_AMD_MONO_MUSE_L1FFN=1 (default 0; NUMERICS CLASS (approved 12-25): the split-K
 # join-free down projection): K3's experts without the ug -> dn join (``K3_WAVE`` 2, <= 8 rows). A CTA keeps its ug
 # items' mids (its contiguous range of (tile, 32-mid block) units) in LDS (``l1m``), streams W2's K-slice of those
 # blocks for all of the tile's rows and stores fp32 partial y rows a (segment, super-row) (``stage_l1_dn``,
@@ -425,8 +438,8 @@ assert not K3_DIESLOT or ROT in tuple("01234567"), f"K3_DIESLOT needs a constant
 # ``k3_fslot``: die FDIE - 1's CTAs take ids 0 .. BLOCKS / 2 - 1 in die rank order (``k3_slot``'s rank), the other
 # die's CTAs the rest. ``k3_bases``' fin tasks (ids S .. S + S AP) and unpool jobs (ids 0 .. S, S + S AP ..) then sit
 # on one die while they fit its BLOCKS / 2 CTAs (8 rows: 32 + 64), so an unpool CTA's poll of the S AP fin flags has
-# no cross-die producer (np8 traced b11 tr8: fin summed -> every unpool CTA's flags in, 2.0 us p50; a die-local fan-in
-# is ~0.9 us loaded and any cross-die member ~2.3 [M JOIN wscan]), and the staged fin rows were written on the same
+# no cross-die producer (np8 trace: fin summed -> every unpool CTA's flags in, 2.0 us p50; a die-local fan-in
+# is ~0.9 us loaded and any cross-die member ~2.3 [M]), and the staged fin rows were written on the same
 # die. Only the CU that runs a task moves: bitwise. 1 = die 0, 2 = die 1.
 K3_FDIE = int(os.environ.get("SGLANG_AMD_MONO_K3_FDIE", "0"))
 assert K3_FDIE in (0, 1, 2), K3_FDIE
@@ -685,7 +698,9 @@ def k3_scratch_layout() -> dict:
         + ([("k3_leaf", (UNP_TASKS if K3_LEAF == 1 else BLOCKS) * MAX_TOKENS)] if K3_LEAF else [])
         + ([("k3_leafw", LEAF_GROUPS * MAX_TOKENS)] if K3_LEAF == 3 else [])
         # (K3_LEAF = 3, trace builds) the combiners' cycle stamps, [layer % TRACE_LAYERS][w][LEAF_TS] int64
-        + ([("k3_leaft", TRACE_LAYERS * LEAF_GROUPS * LEAF_TS)] if K3_LEAF == 3 else []),
+        + ([("k3_leaft", TRACE_LAYERS * LEAF_GROUPS * LEAF_TS)] if K3_LEAF == 3 else [])
+        # (layout.BND2) a token's flag (FLAG_STRIDE pairs apart): its second bnd copy has read the old stream (``res``)
+        + ([("k3_bnd2f", MAX_TOKENS * FLAG_STRIDE)] if BND2 else []),
         align=256,
     )  # fmt: skip
 
@@ -896,6 +911,16 @@ def cat(parts):
 
 def ld4(r, i, cm=0):
     return fx.Vector(bo.buffer_load(r, i, vec_width=4, dtype=T.i32, cache_modifier=cm))
+
+
+def xnd_flag0(c):
+    """(K2_XND) the first of this CTA's die's ``k2_xinflag`` flags (0: one copy)."""
+    return cta_die() * (MAX_TOKENS * FLAG_STRIDE) if K2_XND else 0
+
+
+def xnd_word0(c):
+    """(K2_XND) the first dword of this CTA's die's ``k2_xinq`` copy (0: one copy)."""
+    return cta_die() * (MAX_TOKENS * (XQW + XSW)) if K2_XND else 0
 
 
 def inv_dev():
@@ -1124,6 +1149,9 @@ def xq_all_loads(c):
     n4 = S * (XQW + XSW) // 4
     r = rsrc(c["args"]["xinq"])
     cm = 0 if c.get("entry_plain") else CM_DEV
+    if const_expr(K2_XND):
+        w0 = xnd_word0(c)  # (K2_XND) this die's copy
+        return [ld4(r, w0 + 4 * fx.min(tid + THREADS * i, n4 - 1), cm) for i in range(cdiv(n4, THREADS))]  # fmt: skip
     return [ld4(r, 4 * fx.min(tid + THREADS * i, n4 - 1), cm) for i in range(cdiv(n4, THREADS))]  # fmt: skip
 
 
@@ -3241,7 +3269,7 @@ K3_FFL_GAP = int(os.environ.get("SGLANG_AMD_MONO_K3_FFL_GAP", "0"))
 # each piece's fin flag lands (wave w: pieces w PPW ..), instead of every wave waiting for all S x parts flags and
 # then the whole 64 KB (at 8 rows; ~0.9 us on the CU's ~72 GB/s path) going out at once: the staging overlaps the
 # last fin tasks' (fin done p50 -> max ~0.6 us). The same rows in the same LDS places (bitwise).
-K3_FCHUNK = os.environ.get("SGLANG_AMD_MONO_K3_FCHUNK", "0") == "1"  # (12-24 FK3: any TP size, opt-in; TP8 KT local)
+K3_FCHUNK = os.environ.get("SGLANG_AMD_MONO_K3_FCHUNK", "0") == "1"  # (12-24: any TP size, opt-in; TP8 KT local)
 # SGLANG_AMD_MONO_K3_DRF (TP4 with K3_YD; default 0, lane JOIN): every fin task once a die, so an unpool CTA polls its
 # own die's fin flags and stages its own die's ``k3_fbuf`` copy (a fan-in from the other die costs ~1 us loaded on
 # gfx1250, whatever its width). Fin task j = t AP + part runs on die d's j-th block of CTAs fin0 .. fin0 + 2 S AP
@@ -3347,6 +3375,8 @@ def xq_dma_wave(c):
     the caller waits ``wait_lds_dma(0)`` and the barrier."""
     S, lane, xcol = c["S"], c["lane"], c["xcol"]
     xq = c["args"]["xinq"]
+    if const_expr(K2_XND):
+        xq = xq + fx.Int64(xnd_word0(c) * 4)  # (K2_XND) this die's copy
     cm = 0 if c.get("entry_plain") else CM_DEV
     W_TOK = XQW + XSW
     assert (XQW * 4) % 512 == 0 and XSW * 4 <= 512 and (XQP * 4) % 16 == 0 and (XS_BASE * 4) % 16 == 0
@@ -3358,10 +3388,41 @@ def xq_dma_wave(c):
 
 
 @flyc.jit
+def xins_stage(c):
+    """(K2_XINS) Every token's MX FP8 blocks from this CTA's die's rows of this layer's parity of the xin sentinel words
+    (``c["xins"]``): every thread polls its 16 B units (S x XINS_W / 4 of them over the CTA; a unit never straddles the
+    codes / scales boundary), then writes them where ``stage_xq_all`` / ``xq_dma_wave`` put them (codes at xcol[t XQP
+    ..], scales at xcol[XS_BASE + t XSW ..]). Not re-armed here: every K3 CTA of the die reads every word; the next K1
+    of this parity re-arms it (``layer.k1_xins_task_rearm``). The caller's barrier closes it. A thread past the last
+    unit takes the last unit (clamped) and stores the same words to the same place as its owner: no traced if."""
+    S, tid, xcol = c["S"], c["tid"], c["xcol"]
+    assert XINS_W == XQW + XSW and XQW % 4 == 0 and XSW % 4 == 0, (XINS_W, XQW, XSW)
+    U = XINS_W // 4  # 16 B units a token
+    n = S * U
+    base = c["xins"][1] + cta_die() * (MAX_TOKENS * XINS_W)
+    us = [fx.min(tid + THREADS * i, fx.Int32(n - 1)) for i in range(cdiv(n, THREADS))]
+    got = c["poll"].__self__.poll_sent_words(
+        [(c["xins"][0], base + (u // U) * XINS_W + (u % U) * 4, 4) for u in us], rearm=False
+    )
+    for i in range_constexpr(len(us)):
+        t, o = us[i] // U, (us[i] % U) * 4
+        at = (o < XQW).select(t * XQP + o, XS_BASE + t * XSW + (o - XQW))
+        fx.ptr_store(fx.Vector.from_elements(got[i], fx.Int32).bitcast(fx.Float32), xcol + at)
+
+
+@flyc.jit
 def pfx_stage_x(c):
     """``K3_PFX``: wait for the expert input (``c["pfx_wait"]``'s flags, threads 0 ..), then stage x
-    (``stage_xq_all``'s layout, one barrier)."""
-    if const_expr(K3_PFX == 2):
+    (``stage_xq_all``'s layout, one barrier). (K2_XINS) the input from its sentinel words, every thread
+    (``xins_stage``); the flags left in ``pfx_wait`` are the stream columns' only."""
+    if const_expr(c.get("xins") is not None):
+        assert K3_PFX == 2, "K2_XINS: the PFX 2 staging"
+        if const_expr(len(c["pfx_wait"]) > 0):
+            poll_flags(c, c["pfx_wait"], sync=False)
+            acquire_loads()
+        xins_stage(c)
+        lds_barrier()
+    elif const_expr(K3_PFX == 2):
         poll_flags(c, c["pfx_wait"], sync=False)  # (<= 32 flags: wave 0 alone)
         acquire_loads()
         if c["wave"] == PFX_WAVE:
@@ -4248,12 +4309,23 @@ def stage_dn_r(c, n_tiles):
         ffq = stage_mid and not mid_first and ffnj_q_on(S, kp_val)
         dn_pre = pre_split(K3_DNPRE if (stage_mid and not (mid_first or mid_issue)) else 0, [None], n_chunks)  # (1 super-row)
         dn_rest = dn_pre < ring_depth(1)  # (K3_DNPRE: the prologue's rest after the mids)
+        mk_pre = pre_split(K3_DNPRE if (FFNJ_DNPRE and midk) else 0, [None], n_chunks)  # (FFNJ_DNPRE: FFNJ 1's split)
+        mk_rest = mk_pre < ring_depth(1)
         if const_expr(not (mid_first or mid_issue)):
             if live:
                 ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks, cnt=dn_pre)
         if ti < n_tiles:
             e, col0, n = tile_info(c, ti, n_tiles)
-            if const_expr(mid_issue):
+            if const_expr(mid_issue and mk_rest):
+                # (FFNJ_DNPRE) the poll's first round, mk_pre prologue chunks, the wait, then the prologue's rest
+                first = stage_mid_q(c, e, col0, n, issue_only=True, qmap=ffq)
+                if live:
+                    ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks, cnt=mk_pre)
+                stage_mid_q(c, e, col0, n, first=first, qmap=ffq)
+                stamp(c, 12)  # the tile's mids arrived (trace builds)
+                if live:
+                    ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks, first=mk_pre)
+            elif const_expr(mid_issue):
                 first = stage_mid_q(c, e, col0, n, issue_only=True, qmap=ffq)
                 if live:
                     ring_prologue_raw(c, dn_srcs(c, tic, blkc, n_tiles)[3], kc_lo=kc_lo, n_chunks=n_chunks)
@@ -6572,8 +6644,10 @@ def stage_unpool3(c, w0, issued=False):
 
 # ---------------------------------------------------------------- 5. the boundary
 @flyc.jit
-def stage_bnd(c, t, x_flag=None, x_put=None):
-    """bnd task t: the token's whole unpooled row (16 elements a thread, from every
+def stage_bnd(c, t, x_flag=None, x_put=None, prim=None):
+    """(``prim``, layout.BND2: the task's usual CTA, else its second copy on the other die; both store only their own
+    die's sentinel x copy, the usual one alone attn_out / res / aux.)
+    bnd task t: the token's whole unpooled row (16 elements a thread, from every
     rank's pushes) through the post norm with input scale (eps 1e-8), the gated
     residual (the fp32 stream in place) and the next layer's pre-attention norm
     (eps 1e-5) -> ``attn_out``. On the last layer the stream is rounded to bf16
@@ -6582,6 +6656,7 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
     ``x_put``, the next layer's mailbox): the next layer's K1 runs later in this
     launch; the token's flag."""
     tid, poll = c["tid"], c["poll"]
+    bnd2 = BND2 and prim is not None  # (layout.BND2: from run_k3's BND2 branch, a merged launch's next-K1 bnd)
     own_unp = (
         c["unpl"] if UNP_FULL else c["own_unp"]
     )  # UNP_FULL: this rank's own whole rows (device scope)
@@ -6664,7 +6739,13 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
             for i in range_constexpr(2):
                 fx.ptr_store(fx.Vector.from_elements([w.bitcast(fx.Float32) for w in xw[i]], fx.Float32), wl + (lane * 8 + 4 * i))  # fmt: skip
             rocdl.s_wait_dscnt(0)
-            if const_expr(K1_XSN):
+            if const_expr(K1_XSN and bnd2):
+                # (layout.BND2) this CTA's die's copy only (``pre_attn.x_poll_sent``'s die: XCD (block + c) & 7)
+                my_die = cta_die()
+                for r in range_constexpr(2):
+                    v = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
+                    x_put.__self__.put_sent_words(xsn, xs_base + my_die * K1_XSN_WORDS + w0 + r * 128 + lane * 4, [v[q] for q in range(4)])  # fmt: skip
+            elif const_expr(K1_XSN):
                 # (NEXTL_XS) 16 B (4 words) a lane a store, both die copies, before attn_out (as the pairs)
                 for r in range_constexpr(2):
                     v = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
@@ -6675,9 +6756,22 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
                     v = fx.Vector(fx.ptr_load(wl + (r * 64 + lane * 2), result_type=_v(2)))
                     for rep in range_constexpr(K1_XREP):
                         x_put.__self__.put_words(xmb, rep * K1_XMB_PAIRS + w0 + r * 64 + lane * 2, [v[q].bitcast(fx.Int32) for q in range(2)])  # fmt: skip
-            for r in range_constexpr(2):
-                v = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
-                bo.buffer_store(v.bitcast(fx.Int32), rsrc(a["attn_out"]), w0 + r * 128 + lane * 4, cache_modifier=CM_DEV)  # fmt: skip
+            if const_expr(bnd2):
+                b2_put, b2_flag0 = c["put"], c["bnd2f"]  # (hoisted: plain locals in the traced branches)
+                if prim:
+                    for r in range_constexpr(2):
+                        vo = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
+                        bo.buffer_store(vo.bitcast(fx.Int32), rsrc(a["attn_out"]), w0 + r * 128 + lane * 4, cache_modifier=CM_DEV)  # fmt: skip
+                else:
+                    # (layout.BND2, the second copy) every thread's ``res`` loads were consumed by the x words it stored:
+                    # past the barrier, flag the token so its usual CTA may overwrite the stream
+                    lds_barrier()
+                    if tid == 0:
+                        b2_put(b2_flag0, t * FLAG_STRIDE, fx.Int32(1))
+            else:
+                for r in range_constexpr(2):
+                    v = fx.Vector(fx.ptr_load(wl + (r * 128 + lane * 4), result_type=_v(4)))
+                    bo.buffer_store(v.bitcast(fx.Int32), rsrc(a["attn_out"]), w0 + r * 128 + lane * 4, cache_modifier=CM_DEV)  # fmt: skip
         else:
             for i in range_constexpr(2):
                 if const_expr(K1_XSN):
@@ -6704,12 +6798,27 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
         # layer loop, behind this CTA's next release, as BND_DRES's)
         if const_expr(late):
             c["mb"].rearm_sent_words(sp)
-        if const_expr(K3_BNDJ & 2):
-            store_res_co(c, a, t, new)
+        if const_expr(bnd2):
+            # (layout.BND2) the usual CTA alone: the stream and its release (the second copy stored sentinel words only),
+            # once the second copy has read the old stream (its flag). (No method call on ``c`` inside the traced if: the
+            # rewriter would carry ``c`` as branch state.)
+            b2_rel = not (K3_BND_NOREL and c.get("ends_launch", False))
+            b2_flag = c["bnd2f"]
+            if prim:
+                poll_flags(c, [(b2_flag, t * FLAG_STRIDE, 1)])
+                if const_expr(K3_BNDJ & 2):
+                    store_res_co(c, a, t, new)
+                else:
+                    store_res(a, t, e0, new)
+                if const_expr(b2_rel):
+                    release_stores()
         else:
-            store_res(a, t, e0, new)
-        if const_expr(not (K3_BND_NOREL and c.get("ends_launch", False) and not late)):
-            release_stores()
+            if const_expr(K3_BNDJ & 2):
+                store_res_co(c, a, t, new)
+            else:
+                store_res(a, t, e0, new)
+            if const_expr(not (K3_BND_NOREL and c.get("ends_launch", False) and not late)):
+                release_stores()
         stamp(c, 31)  # (trace builds) the stores acknowledged
     elif const_expr(x_flag is not None):
         release_stores()
@@ -6724,7 +6833,10 @@ def stage_bnd(c, t, x_flag=None, x_put=None):
         if const_expr(dres):
             store_res(a, t, e0, new)
             release_stores()
-    if const_expr(c.get("aux_ld", 0)):
+    if const_expr(c.get("aux_ld", 0) and bnd2):
+        if prim & (a["aux"] != 0):  # (layout.BND2) the usual CTA alone
+            store_aux(a["aux"], t, e0, new, c["aux_ld"])
+    elif const_expr(c.get("aux_ld", 0)):
         # (the layer's aux slot; 0: it captures nothing)
         if a["aux"] != 0:
             store_aux(a["aux"], t, e0, new, c["aux_ld"])
@@ -6790,6 +6902,7 @@ def run_k3(
     b = c["bases"]
     AP = c["ar_parts"]
     yd_fin = c.get("yd", False)  # (K3_YD's fin form; read here: no ``c.get`` inside the traced fin branches)
+    bx = c.get("bx", False)  # (layout.BX: set by ``layer.build_layer`` on a merged launch's K3 with a next K1)
     stamp(c, 0)
     if const_expr(c.get("buddy", False)):
         # the buddy copies' addresses: this layer's row of ``k3_budtab`` (plain loads: the host wrote it)
@@ -6840,13 +6953,16 @@ def run_k3(
             if const_expr(mf and K3_MASKF == 2):
                 maskf_prologue(c)
             c["picks_staged"] = True
-            c["pfx_wait"] = [(xin_flag, 0, S, FLAG_STRIDE)] + res_flags
+            if const_expr(c.get("xins") is not None):
+                c["pfx_wait"] = res_flags  # (K2_XINS) the input from its sentinel words (``xins_stage``)
+            else:
+                c["pfx_wait"] = [(xin_flag, xnd_flag0(c), S, FLAG_STRIDE)] + res_flags
             assert S + sum(f[2] for f in res_flags) <= WAVE, "K3_PFX: the input's flags on wave 0"
         elif const_expr(PLAN_IDX and ids_mb is not None):
             # the plan polls the tagged picks itself (``stage_plan``), and the fin tasks the tagged picks and
             # scores (``stage_fin``): nothing here reads the route task's plain stores, which its flag covers
             c["plan_idx"] = ids_mb
-            poll_flags(c, [(xin_flag, 0, S, FLAG_STRIDE)] + res_flags)
+            poll_flags(c, [(xin_flag, xnd_flag0(c), S, FLAG_STRIDE)] + res_flags)
             if const_expr(K3_WAVE == 2 and c["xq_pre"]):
                 # the expert input is staged while the picks are still on their way (the routing comes last)
                 if const_expr(plan_ovl(S)):
@@ -6862,7 +6978,7 @@ def run_k3(
         else:
             poll_flags(
                 c,
-                [(route_flag, 0, S, FLAG_STRIDE), (xin_flag, 0, S, FLAG_STRIDE)]
+                [(route_flag, 0, S, FLAG_STRIDE), (xin_flag, xnd_flag0(c), S, FLAG_STRIDE)]
                 + res_flags,
             )
     stamp(
@@ -6873,7 +6989,7 @@ def run_k3(
     prk = up3j2_probe_loads(c, K3_UP3J2_PROBEK, 1) if K3_UP3J2_PROBEK else None  # (ISA probe: live through K3)
     if const_expr(early):
         stage_ug_pre(c, n_tiles)
-        poll_flags(c, [(xin_flag, 0, S, FLAG_STRIDE)] + res_flags)
+        poll_flags(c, [(xin_flag, xnd_flag0(c), S, FLAG_STRIDE)] + res_flags)
         stamp(c, 18)  # the expert input arrived (PF_EXP)
     if const_expr(c.get("bf16_exp", False)):
         assert S <= XS_LDS_MAX, f"bf16_exp supports S <= {XS_LDS_MAX}, got {S}"
@@ -7080,7 +7196,11 @@ def run_k3(
             stage_unpool(c, unp_w_loads(c, unp_gtask(c, 0, before_fin=True)[1]))
     stamp(c, 6)  # the unpool job(s) done (unpool CTAs)
     bnd0 = b["bnd0"]
-    if const_expr(drf and bnd0 != 0 and l3_on(b)):
+    if const_expr(bx):
+        # (layout.BX) no bnd task: the next K1's CTAs read the unpooled rows themselves (``pre_attn.bx_x`` /
+        # ``bx_store``), and the bnd CTAs reach K1 as its storers; the stream flags are polled there
+        assert x_flag is not None and not drf and not c["defer_k1"] and bnd0 == c["S"], (bnd0, drf)
+    elif const_expr(drf and bnd0 != 0 and l3_on(b)):
         # (K3_L3) bnd task i on today's CTA (the die-1 block of today's fin task i), whatever this layer's window
         is_bnd, bj = l3_bnd_role(c)
         if is_bnd:
@@ -7093,6 +7213,15 @@ def run_k3(
             if const_expr(late_res):
                 poll_flags(c, [(res_flag[0], 0, res_flag[1], FLAG_STRIDE)])
             stage_bnd(c, fj, x_flag, x_put)
+    elif const_expr(BND2 and x_flag is not None):
+        # (layout.BND2) token t on its usual CTA bnd0 + t and on CTA bnd0 + 8 + ((t + 4) & 7) (XCD 4 away: the other die)
+        assert S == 8 and bnd0 == 8 and K1_XDAF == 2 and K1_XSN and K3_BNDJ & 1 and not c["defer_k1"], ("BND2: 8 rows, BND_FIN, NEXTL_XS, BNDJ", S, bnd0)
+        b_prim = (bid >= bnd0) & (bid < bnd0 + 8)
+        b_sec = (bid >= bnd0 + 8) & (bid < bnd0 + 16)
+        if b_prim | b_sec:
+            if const_expr(late_res):
+                poll_flags(c, [(res_flag[0], 0, res_flag[1], FLAG_STRIDE)])
+            stage_bnd(c, b_prim.select(bid - bnd0, (bid - bnd0 - 8 + 4) & 7), x_flag, x_put, prim=b_prim)
     elif (bid < S) if bnd0 == 0 else ((bid >= bnd0) & (bid < bnd0 + S)):
         if const_expr(late_res):
             poll_flags(c, [(res_flag[0], 0, res_flag[1], FLAG_STRIDE)])
