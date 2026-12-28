@@ -481,17 +481,41 @@ def _quantized_experts(experts, i: int, copies: dict) -> tuple:
 
 
 def _fp8_dense(weight: torch.Tensor, i: int, what: str, copies: dict) -> torch.Tensor:
-    """A dense bf16 weight's packed FP8 copy (``pack_fp8_rows``), kept in ``copies``."""
-    from sgl_amd_mono.muse_spark.fp8_quant import pack_fp8_rows, pack_fp8_rows_pooler
+    """A dense bf16 weight's packed FP8 copy (E4M3 codes, then fp32 row scales), kept in ``copies``: gfx950's
+    lane-swizzled pooler layout, or gfx1250's FP8R blocks (``pack_fp8_pool_gfx1250`` / ``pack_fp8_unpool_gfx1250``)."""
+    from sgl_amd_mono.muse_spark import fp8_quant as q
 
     key = ("fp8 dense", i, what)
     if key not in copies:
         with torch.no_grad():
-            pack = (
-                pack_fp8_rows_pooler if what == "pooler" else pack_fp8_rows
-            )  # the pooler's lane-swizzled layout
+            if GFX1250:
+                pack = q.pack_fp8_pool_gfx1250 if what == "pooler" else q.pack_fp8_unpool_gfx1250
+            else:
+                pack = q.pack_fp8_rows_pooler if what == "pooler" else q.pack_fp8_rows  # (the pooler's lane swizzle)
             copies[key] = pack(weight.data)
     return copies[key]
+
+
+def _router_k(weight: torch.Tensor, i: int, copies: dict) -> torch.Tensor:
+    """(gfx1250 FP8R) the fp32 router's packed copy K2's router jobs read (``fp8_quant.pack_router_gfx1250``: a job's
+    k rows of four experts contiguous), kept in ``copies``: the same values."""
+    from sgl_amd_mono.muse_spark import fp8_quant as q
+
+    key = ("router packed", i)
+    if key not in copies:
+        with torch.no_grad():
+            copies[key] = q.pack_router_gfx1250(weight.data.float())
+    return copies[key]
+
+
+def _fp8_copies() -> bool:
+    """Whether the pooler / unpooler get packed FP8 copies: gfx950 SGLANG_AMD_MONO_MUSE_FP8_DENSE, gfx1250
+    SGLANG_AMD_MONO_MUSE_FP8R (its W8A16 replicated form)."""
+    if not GFX1250:
+        return FP8_DENSE
+    from sgl_amd_mono.muse_spark.gfx1250.config import FP8R
+
+    return FP8R
 
 
 def _router_hi_lo(moe, i: int, copies: dict) -> tuple[torch.Tensor, torch.Tensor]:
@@ -544,6 +568,7 @@ class LayerViews(msgspec.Struct, frozen=True):
     w_pool_fp8: object = None  # packed FP8 copy of w_pool (``pack_fp8_rows``), or None
     w_unpool_fp8: object = None  # packed FP8 copy of w_unpool, or None
     w_router: object = None  # gfx1250: fp32 [HIDDEN, EXPERTS], the model's own router weight (no split, no copy)
+    w_router_k: object = None  # gfx1250 FP8R: the router's packed copy (``fp8_quant.pack_router_gfx1250``), or None
 
     @staticmethod
     def build(layer, i: int, next_pre_norm, copies: dict) -> LayerViews:
@@ -614,14 +639,15 @@ class LayerViews(msgspec.Struct, frozen=True):
             beta2=beta2,
             npw=_effective_norm_weight(next_pre_norm, i, "next pre_attn_norm", copies),
             quantized=quantized,
-            # (never on gfx1250: no dense weight copies there)
+            # (gfx1250: only with SGLANG_AMD_MONO_MUSE_FP8R)
             w_pool_fp8=_fp8_dense(moe.pre_expert_proj.weight, i, "pooler", copies)
-            if FP8_DENSE and not GFX1250
+            if _fp8_copies()
             else None,
             w_unpool_fp8=_fp8_dense(moe.post_expert_proj.weight, i, "unpooler", copies)
-            if FP8_DENSE and not GFX1250
+            if _fp8_copies()
             else None,
             w_router=moe.router.weight.data if GFX1250 else None,
+            w_router_k=_router_k(moe.router.weight, i, copies) if (GFX1250 and _fp8_copies()) else None,
         )
 
 

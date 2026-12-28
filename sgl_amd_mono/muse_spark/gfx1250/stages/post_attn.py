@@ -61,6 +61,8 @@ from sgl_amd_mono.common.ops import (
     bf16_pair,
     bf16_round,
     butterfly,
+    fp8_words_to_bf16_pk8,
+    fresh,
     hw_exp2,
     hw_rsq,
     permlane_swap,
@@ -84,6 +86,8 @@ from sgl_amd_mono.common.plan import (
 )
 from sgl_amd_mono.common.sync import preg, shift
 from sgl_amd_mono.muse_spark.gfx1250.config import (
+    FP8R,
+    WIDTHS,
     LAYERS,
     LAYER_SLOTS,
     EXPERTS,
@@ -105,6 +109,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
 )
 from sgl_amd_mono.muse_spark.gfx1250.die import cta_die, og_copy
 from sgl_amd_mono.muse_spark.gfx1250.device import (
+    ROT,
     ATTNX_OROT,
     OROT_T,
     ATTN_COLS,
@@ -506,6 +511,40 @@ RTILE_BYTES = ROWS * SLICE_BYTES  # a wave's share of a tile
 COPIES = RTILE_BYTES // (WAVE * 16)  # async copies a lane a tile
 RING_FLOATS = WAVES * RING * RTILE_BYTES // 4
 assert Q_K % K_PER_PART == 0 and CHUNKS == 8 and COPIES * WAVE * 16 == RTILE_BYTES
+# W8A16 pooler ring: one byte a weight, so the same LDS ring holds twice the tiles (RING8) and a CTA's whole
+# pooler job (8 tiles at TP 8) is in flight before the norm sums' wait.
+SLICE8 = K_PER_PART // WAVES
+CHUNKS8 = SLICE8 // 16
+RTILE8 = ROWS * SLICE8
+COPIES8 = RTILE8 // (WAVE * 16)
+RING8 = RING * RTILE_BYTES // RTILE8
+assert CHUNKS8 == 4 and COPIES8 * WAVE * 16 == RTILE8 and RING8 * RTILE8 == RING * RTILE_BYTES
+# The K part CTAs of a row group run on one die (``fp8_part_j``), so the xn task on each die polls only its own
+# die's partials and takes the other half from its token's xn copy on the other die (``K2_XND``).
+FP8_DIE_ROWS = MOE_HIDDEN // 2  # pooled rows a die's K part CTAs produce
+
+
+# The W8A16 pooler needs the per-die xn copy and a constant role rotation (``fp8_part_j``), at most 16 rows.
+assert not FP8R or (K2_XND and ROT in tuple("01234567") and max(WIDTHS) <= 16), (
+    "SGLANG_AMD_MONO_MUSE_FP8R: SGLANG_AMD_MONO_MUSE_K2_XND=1, a constant SGLANG_AMD_MONO_MUSE_ROT, widths up to 16"
+)
+
+
+def fp8_part_j(bid):
+    """The (K part, row group) of role ``bid``: row groups 16 d .. 16 d + 15 have all their K parts on die d."""
+    x = (bid - fx.Int32(int(ROT))) & 7
+    k = (bid >> 3) * 4 + (x & 3)
+    return k & (P_PARTS - 1), (x >> 2) * (NJ // 2) + (k >> 3)
+
+
+# A CU's poll waits until the CU's earlier requests have issued, so a boundary CTA issues as little as possible
+# before its norm sums' wait: no router prefetch, a packed router copy (``router_pk``), its pooler tiles at K2's
+# entry (``bear_issue``) or prefetched by two other CTAs of its XCD (``bnd_pf8``). Only issue times change.
+
+# x reaches the pooler CTAs as tagged pairs (``xta`` / ``xtv`` in ``k2_xbuf`` / ``k2_xbuf2``), so the boundary part
+# needs no release before its norm sums' put and the pooler CTAs poll x before their norm sums' wait.
+
+
 assert not O_TILE or (
     ATTN_CM and PUSH_ALL and O_TASKS == BLOCKS * O_PER_CTA and BLOCKS % WAVES == 0 and O_PER_CTA * O_KH <= RING
 ), "O_TILE: the CTA-major all-waves push, every CTA an o CTA, a wave's row tiles all in its ring"
@@ -739,7 +778,9 @@ def k2_scratch_layout() -> dict:
         + ([("k2_opart", O_TASKS * MAX_TOKENS * ROWS * WAVES)] if O_TILE else [])
         # (FOLD_FRONT) every (token, part)'s FS_W partial sums, tagged (the token's parts read them all), then a flag
         # a (token, part) once its expert-input columns are out (the token's part 0 reads them)
-        + ([("k2_fss", FS_W * MAX_TOKENS * A_PARTS_MAX), ("k2_xcf", MAX_TOKENS * A_PARTS_MAX * FLAG_STRIDE)] if FOLD_FRONT else []),
+        + ([("k2_fss", FS_W * MAX_TOKENS * A_PARTS_MAX), ("k2_xcf", MAX_TOKENS * A_PARTS_MAX * FLAG_STRIDE)] if FOLD_FRONT else [])
+        # (FP8R) each die's half of the pooled rows for the xn copies, bf16 pairs [token][die][FP8_DIE_ROWS / 2]
+        + ([("k2_xch", MAX_TOKENS * MOE_HIDDEN // 2)] if FP8R else []),
         align=256,
     )
 
@@ -1217,6 +1258,120 @@ def ring_acc(c, descs, it, xbs, acc_in=None, issued=None, refill=True):
         rocdl.s_wait_dscnt(0)  # this tile's reads are done before the slot's next copy
         ring_copy(c, it + rn, descs[it + rn])
     return accs
+
+
+def fp8_tid(c):
+    """(FP8R) The thread index through an opaque move, so LLVM does not hoist this index math to the kernel
+    entry and keep it live across the attention (it spilled)."""
+    return fresh(c["tid"])
+
+
+def ring_slot8(c, it):
+    """(FP8R) This wave's ring slot of FP8 tile ``it``: the wave's bf16 ring bytes in RING8 slots of RTILE8."""
+    return lds_addr(c["ring"]) + c["wave"] * (RING * RTILE_BYTES) + (it % RING8) * RTILE8
+
+
+def ring_copy8(c, it, desc):
+    """(FP8R) FP8 tile ``it`` (``desc``: address and wave-block bytes) into this wave's ring slot, 512 contiguous bytes
+    an instruction; chunks are XOR-swizzled by row so ``ring_frag8``'s 16 rows hit distinct banks."""
+    lane, wave = c["lane"], c["wave"]
+    addr0, wblk = desc
+    slot = ring_slot8(c, it)
+    ch = lane % CHUNKS8
+    for i in range(COPIES8):
+        r = i * (WAVE // CHUNKS8) + lane // CHUNKS8
+        g = fx.Int64(addr0) + fx.Int64(wave * wblk + r * SLICE8 + ch * 16)
+        async_copy16(g, slot + r * SLICE8 + ((ch ^ ((r // 4) % 4)) * 16), CM_NT)
+
+
+def ring_frag8(c, it, s):
+    """(FP8R) Step ``s`` of tile ``it``'s WMMA A operand (``ring_frag``'s layout), codes decoded to bf16 exactly."""
+    lane = c["lane"]
+    m, h = lane % 16, lane // 16
+    v = fx.Vector(lds_load16(ring_slot8(c, it) + m * SLICE8 + (((2 * s + h) ^ ((m // 4) % 4)) * 16)))
+    return fp8_words_to_bf16_pk8([v[j] for j in range(4)])
+
+
+def ring_start8(c, descs):
+    """(FP8R) The first RING8 FP8 tiles' copies."""
+    for it in range(min(RING8, len(descs))):
+        ring_copy8(c, it, descs[it])
+    rocdl.sched_barrier(0)
+
+
+def ring_acc8(c, descs, it, xbs):
+    """(FP8R) ``ring_acc`` on the FP8 ring: the same bf16 WMMAs and K order; the row scale is applied later, to the
+    K parts' fp32 sum (``stage_xn``)."""
+    n = len(descs)
+    issued = min(n, RING8 + it)
+    wait_lds_dma((issued - it - 1) * COPIES8)
+    steps = len(xbs[0])
+    frags = [ring_frag8(c, it, s) for s in range(steps)]
+    accs = []
+    for t in range(len(xbs)):
+        acc = fx.Vector.filled(ACC, 0.0, fx.Float32)
+        for s in range(steps):
+            acc = wmma_bf16(frags[s], fx.Vector(xbs[t][s]).bitcast(fx.BFloat16), acc)
+        accs.append(acc)
+    if it + RING8 < n:
+        rocdl.s_wait_dscnt(0)  # this tile's reads are done before the slot's next copy
+        ring_copy8(c, it + RING8, descs[it + RING8])
+    return accs
+
+
+# A boundary CTA issues its 8 pooler tiles at K2's entry (``bear_issue``), so they land during its og wait: tiles
+# 4 .. 7 into the second half of its ring (its o tasks use the first), tiles 0 .. 3 into ``rdump``.
+def bear_piece(c, k, i):
+    """LDS address of piece ``i`` (8 rows) of this wave's early tile ``k`` < 4 in ``rdump`` (``pass8_fused``'s layout)."""
+    return lds_addr(c["rdump"]) + ((2 * k + i) * (THREADS * R32_Q) + c["wave"] * (WAVE * R32_Q)) * 4
+
+
+def bnd_cta(c, yes=True):
+    """(traced) Whether this CTA has a boundary task (``yes``), or has none."""
+    S, bid = c["S"], c["bid"]
+    b0, b1 = ap0(S), ap0(S) + a_parts(S) * S
+    return (bid >= b0) & (bid < b1) if yes else (bid < b0) | (bid >= b1)
+
+
+@flyc.jit
+def bear_issue(c):
+    """Copy a boundary CTA's 8 pooler tiles now: tiles 0 .. 3 into ``bear_piece`` slots, 4 .. 7 into its ring."""
+    lane, wave = c["lane"], c["wave"]
+    if bnd_cta(c):
+        _, descs = pass_descs(c)
+        ch = lane % CHUNKS8
+        for it in range_constexpr(RING8):
+            addr0, wblk = descs[it]
+            for i in range_constexpr(COPIES8):
+                r = i * (WAVE // CHUNKS8) + lane // CHUNKS8
+                g = fx.Int64(addr0) + fx.Int64(wave * wblk + r * SLICE8 + ch * 16)
+                sw = (ch ^ ((r // 4) % 4)) * 16
+                if const_expr(it < RING8 // 2):
+                    async_copy16(g, bear_piece(c, it, i) + (r % 8) * SLICE8 + sw, CM_NT)
+                else:
+                    async_copy16(g, ring_slot8(c, it) + r * SLICE8 + sw, CM_NT)
+        rocdl.sched_barrier(0)
+
+
+def ring_acc8_b(c, descs, it, xbs, bnd):
+    """``ring_acc8`` for one token tile, reading tiles 0 .. 3 from ``bear_piece`` slots where ``bnd`` is set."""
+    lane = c["lane"]
+    m, h = lane % 16, lane // 16
+    issued = min(len(descs), RING8 + it)
+    wait_lds_dma((issued - it - 1) * COPIES8)
+    steps = len(xbs[0])
+    frags = []
+    for s_ in range(steps):
+        off = ((2 * s_ + h) ^ ((m // 4) % 4)) * 16
+        a = ring_slot8(c, it) + m * SLICE8 + off
+        if it < RING8 // 2:
+            a = bnd.select(bear_piece(c, it, m // 8) + (m % 8) * SLICE8 + off, a)
+        v = fx.Vector(lds_load16(a))
+        frags.append(fp8_words_to_bf16_pk8([v[j] for j in range(4)]))
+    acc = fx.Vector.filled(ACC, 0.0, fx.Float32)
+    for s_ in range(steps):
+        acc = wmma_bf16(frags[s_], fx.Vector(xbs[0][s_]).bitcast(fx.BFloat16), acc)
+    return [acc]
 
 
 # (the CTA-major ``attn`` region: the all-waves tagged push; o task k is on CTA k % BLOCKS, slot k / BLOCKS)
@@ -1868,8 +2023,15 @@ def stage_a_part(c, t, part):
             for p in range_constexpr(W):
                 o_put(c, c["peer_ared"][p], t * HIDDEN + e0, v)  # the all-gather half
     # ``stage_x32``'s inputs: alpha st in fp32, and v as it is (bf16)
-    st_f32(xbuf, t * HIDDEN + e0, [al[k] * st[k] for k in range(NC)], CM_DEV)
-    st_words(xbuf2, (t * HIDDEN + e0) // 2, [bf16_pair(v[2 * k], v[2 * k + 1]).bitcast(fx.Int32) for k in range(PAIRS)], CM_DEV)  # fmt: skip
+    if const_expr(c["fp8_pool"]):
+        # (FP8R) as tagged pairs: this thread's column pair e0 / 2, no release needed before the sums' put
+        assert NC == 2 and not rf and not (rsag(S) and W > 1), (NC, rf)
+        cpi = t * (HIDDEN // 2) + e0 // 2
+        c["put_words"](c["xta"], cpi * 2, [(al[0] * st[0]).bitcast(fx.Int32), (al[1] * st[1]).bitcast(fx.Int32)])
+        c["put_words"](c["xtv"], cpi, [bf16_pair(v[0], v[1]).bitcast(fx.Int32)])
+    else:
+        st_f32(xbuf, t * HIDDEN + e0, [al[k] * st[k] for k in range(NC)], CM_DEV)
+        st_words(xbuf2, (t * HIDDEN + e0) // 2, [bf16_pair(v[2 * k], v[2 * k + 1]).bitcast(fx.Int32) for k in range(PAIRS)], CM_DEV)  # fmt: skip
     if const_expr(rf):
         # (RELFIRST) the x halves out and released first: the all-gather pushes below then never sit in front of
         # the ss put's release (the peers poll the tagged ``ared`` words: no ordering of their own)
@@ -1883,7 +2045,7 @@ def stage_a_part(c, t, part):
         A_ = A_ + (al[k] * st[k]) * (al[k] * st[k])
         B_ = B_ + al[k] * be[k] * st[k] * v[k]
         C_ = C_ + (be[k] * v[k]) * (be[k] * v[k])
-    ssp, A_, B_, C_ = block_sum4(c, ssp, A_, B_, C_, rel=not rf)
+    ssp, A_, B_, C_ = block_sum4(c, ssp, A_, B_, C_, rel=not rf and not c["fp8_pool"])
     if tid < 4:
         put(ss_mb, (t * A_PARTS_MAX + part) * 4 + tid, (tid == 0).select(ssp, (tid == 1).select(A_, (tid == 2).select(B_, C_))))  # fmt: skip
     if const_expr(OSR):
@@ -2197,6 +2359,13 @@ def pool_job(c):
     """This CTA's (K part, its index j among the part's CTAs, first pooler tile, pooler
     tiles) as traced values (``pool_split`` per j)."""
     bid = c["bid"]
+    if const_expr(c["fp8_pool"]):
+        part, j = fp8_part_j(bid)
+        # (every j the same 8 tiles from 8 j: die d's row groups are rows 2048 d ..)
+        assert all(pool_split(jj, pool_tiles(c), c["S"], c["rl"], pool_skip(c), c["pfirst"], *pool_heavy(c))[1:]
+                   == (RING8 * jj, RING8) for jj in range(NJ)), "FP8R: 8 tiles a K part CTA"  # fmt: skip
+        assert NJ * RING8 * ROWS == MOE_HIDDEN and NJ // 2 * RING8 * ROWS == FP8_DIE_ROWS
+        return part, j, j * RING8, fx.Int32(RING8)
     part = bid % P_PARTS
     j = bid // P_PARTS
     p0, cnt = fx.Int32(0), fx.Int32(0)
@@ -2213,9 +2382,15 @@ def pass_descs(c):
     tile past the job or the table: clamped, computed, not published)."""
     a = c["args"]
     part, j, p0, cnt = pool_job(c)
-    k0 = part * (K_PER_PART * 2)
     descs = []
     n = pool_tiles(c)
+    if const_expr(c["fp8_pool"]):
+        # (FP8R) the packed copy's (row tile, K slice) blocks (``fp8_quant.pack_fp8_pool_gfx1250``), RTILE8 bytes a wave
+        for i in range(pool_max(c)):
+            tile = fx.min(p0 + i, n - 1)
+            descs.append((a["w_pool"] + fx.Int64(tile * (ROWS * HIDDEN) + part * (WAVES * RTILE8)), RTILE8))
+        return (part, j, p0, cnt), descs
+    k0 = part * (K_PER_PART * 2)
     for i in range(pool_max(c)):
         tile = fx.min(p0 + i, n - 1)
         descs.append(
@@ -2233,12 +2408,15 @@ def stage_group(c, job, accs, g, ng=G, set0=0):
     S, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     pool = c["pool"]
     part, j, p0, cnt = job
+    fr = c["fp8_pool"]  # (fp8_pool: the index math from an opaque tid, ``fp8_tid``)
+    if const_expr(fr):
+        tid = fp8_tid(c)
     for ps in range_constexpr(token_tiles(S)):
         t0 = ps * TILE
         nt = min(TILE, S - t0)
         for k in range_constexpr(ng):
             fx.ptr_store(
-                accs[k][ps], red + ((set0 + k) * RED_FLOATS + (wave * WAVE + lane) * ACC)
+                accs[k][ps], red + ((set0 + k) * RED_FLOATS + ((tid if fr else (wave * WAVE + lane)) * ACC))
             )
         lds_barrier()
         # thread (tile k, token tk, row pair rp)
@@ -2277,11 +2455,24 @@ def router_w(c, job, vr=0):
         # K2Build.rskip: a CTA without a router job reads an empty buffer (its loads return 0, no memory traffic)
         live = router_slot(c, j) >= 0
         rs = rsrc(a["w_router"], live.select(fx.Int64(HIDDEN * EXPERTS * 4), fx.Int64(0)))
+    if const_expr(c["fp8_pool"]):
+        # (FP8R) the packed router copy (``router_pk``)
+        return (
+            ld_f32(a["w_router"], router_pk(part, tid, e0), R32_Q, rs=rs),
+            ld_f32(a["w_router"], router_pk(part, tid + THREADS, e0), R32_Q, rs=rs),
+            e0,
+        )
     return (
         ld_f32(a["w_router"], k0 * EXPERTS + e0, R32_Q, rs=rs),
         ld_f32(a["w_router"], (k0 + THREADS) * EXPERTS + e0, R32_Q, rs=rs),
         e0,
     )
+
+
+def router_pk(part, kk, e0):
+    """(FP8R) Float index of (K part ``part``, k ``kk``, experts ``e0`` .. + R32_Q) in the packed router copy
+    (``fp8_quant.pack_router_gfx1250``): a wave's 32 k rows are 512 contiguous bytes. The same fp32 values."""
+    return ((part * (EXPERTS // R32_Q) + (e0 >> 2)) * K_PER_PART + kk) * R32_Q
 
 
 def router_slices(c) -> int:
@@ -2312,9 +2503,41 @@ def router_prefetch(c, job):
     part, j, _, _ = job
     for vr in range(router_slices(c)):
         e0 = router_e0(c, j, vr)
-        k0 = part * K_PER_PART + tid
-        for kk in (k0, k0 + THREADS):
-            l2_prefetch(fx.Int64(a["w_router"]) + fx.Int64((kk * EXPERTS + e0) * 4))
+        if const_expr(c["fp8_pool"]):
+            for kk in (tid, tid + THREADS):
+                l2_prefetch(fx.Int64(a["w_router"]) + fx.Int64(router_pk(part, kk, e0) * 4))  # (the packed copy)
+        else:
+            k0 = part * K_PER_PART + tid
+            for kk in (k0, k0 + THREADS):
+                l2_prefetch(fx.Int64(a["w_router"]) + fx.Int64((kk * EXPERTS + e0) * 4))
+
+
+def xtag_poll(c, part):
+    """(FP8R) ``stage_x32``'s operands, polled before the norm sums' wait: beta / pre_w and the tokens' tagged x
+    words. Returns (be, pw, s1, vv) as ``stage_x32`` loads them."""
+    S, a = c["S"], c["args"]
+    tid = fp8_tid(c)
+    QK = K_PER_PART // 4
+    TPR = THREADS // QK
+    k4 = tid % QK
+    k = part * K_PER_PART + 4 * k4
+    be = ld_f32(a["beta"], k, 4)
+    pw = ld_bf(a["pre_w"], k, 4)
+    ts = [fx.min(tid // QK + TPR * r, S - 1) for r in range(cdiv(S, TPR))]
+    cp0 = k // 2
+    specs = []
+    for t in ts:
+        cpi = t * (HIDDEN // 2) + cp0
+        specs += [(c["xta"], cpi * 2, 2), (c["xta"], (cpi + 1) * 2, 2), (c["xtv"], cpi, 2)]
+    got = c["poll"](specs, batch=6)
+    s1, vv = [], []
+    for r in range(len(ts)):
+        g0, g1, gv = got[3 * r], got[3 * r + 1], got[3 * r + 2]
+        s1.append([g0[0].bitcast(fx.Float32), g0[1].bitcast(fx.Float32), g1[0].bitcast(fx.Float32), g1[1].bitcast(fx.Float32)])  # fmt: skip
+        lo0, hi0 = bf2_f32(fx.Int32(gv[0]))
+        lo1, hi1 = bf2_f32(fx.Int32(gv[1]))
+        vv.append([lo0, hi0, lo1, hi1])
+    return be, pw, s1, vv
 
 
 @flyc.jit
@@ -2331,12 +2554,15 @@ def stage_x32(c, part):
     assert THREADS % QK == 0 and S * K_PER_PART <= RED_SETS * RED_FLOATS, S
     k4 = tid % QK
     k = part * K_PER_PART + 4 * k4
-    be = ld_f32(a["beta"], k, 4)
-    pw = ld_bf(a["pre_w"], k, 4)
     rounds = cdiv(S, TPR)
     ts = [fx.min(tid // QK + TPR * r, S - 1) for r in range(rounds)]
-    s1 = [ld_f32(c["xbuf"], t * HIDDEN + k, 4, CM_DEV) for t in ts]
-    vv = [ld_bf(c["xbuf2"], t * HIDDEN + k, 4, CM_DEV) for t in ts]
+    if const_expr(c["fp8_pool"]):
+        be, pw, s1, vv = c["xt_pre"]  # (FP8R) polled before the norm sums' wait (``xtag_poll``)
+    else:
+        be = ld_f32(a["beta"], k, 4)
+        pw = ld_bf(a["pre_w"], k, 4)
+        s1 = [ld_f32(c["xbuf"], t * HIDDEN + k, 4, CM_DEV) for t in ts]
+        vv = [ld_bf(c["xbuf2"], t * HIDDEN + k, 4, CM_DEV) for t in ts]
     for r in range_constexpr(rounds):
         t = ts[r]
         rstd = fx.ptr_load(misc + (SCAL0 + 2 * t))
@@ -2380,6 +2606,9 @@ def stage_router_sh(c, job, w):
     order whatever the rank), and the sums go to every rank's ``lgx`` [part][token][expert] as tagged pairs, a
     wave to one rank (``wave_rank``)."""
     S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    if const_expr(c["fp8_pool"]):
+        tid = fp8_tid(c)
+        lane = tid % WAVE
     red, rdump, sig = c["red"], c["rdump"], c["sig"]
     part = job[0]
     w0, w1, e0 = w
@@ -2431,6 +2660,56 @@ def stage_router_sh(c, job, w):
 
 
 @flyc.jit
+def stage_router8(c, job, ws):
+    """(FP8R) All of ``router_jobs``' slices in one LDS round, with ``stage_router_sh``'s summation order for each."""
+    S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    tid = fp8_tid(c)
+    lane = tid % WAVE
+    red, rdump, sig, ring = c["red"], c["rdump"], c["sig"], c["ring"]
+    part = job[0]
+    nv = len(ws)
+    U = nv * S
+    UF = THREADS * R32_Q  # floats a unit
+    nr = k2_rdump_floats(S) // UF  # units in ``rdump``
+    assert c["rl"] and U <= nr + WAVES * RING * RTILE_BYTES // 4 // UF and U * R32_Q <= EXPERTS, (U, nr)
+
+    def unit_ptr(u):
+        return rdump + u * UF if u < nr else ring + (u - nr) * UF
+
+    xs = [(fx.ptr_load(red + (i * K_PER_PART + tid)), fx.ptr_load(red + (i * K_PER_PART + tid + THREADS))) for i in range(S)]
+    for v in range_constexpr(nv):
+        w0, w1, _ = ws[v]
+        for i in range_constexpr(S):
+            x0, x1 = xs[i]
+            fx.ptr_store(fx.Vector.from_elements([w0[q] * x0 + w1[q] * x1 for q in range(R32_Q)], fx.Float32),
+                         unit_ptr(v * S + i) + tid * R32_Q)  # fmt: skip
+    lds_barrier()
+    for r in range_constexpr(cdiv(U, WAVES)):
+        u = wave + r * WAVES
+        if u < U:
+            base = (u < nr).select(lds_addr(rdump) + u * (UF * 4), lds_addr(ring) + (u - nr) * (UF * 4))
+            sums = [fx.Float32(0.0) for _ in range(R32_Q)]
+            for m in range_constexpr(WAVES):
+                pv = lds_load16(base + (lane + WAVE * m) * (R32_Q * 4))
+                sums = [sums[q] + fx.Int32(pv[q]).bitcast(fx.Float32) for q in range(R32_Q)]
+            tots = [butterfly(sv, WAVE_OFFSETS) for sv in sums]
+            if lane == 0:
+                fx.ptr_store(fx.Vector.from_elements(tots, fx.Float32), sig + u * R32_Q)
+    lds_barrier()
+    # every slice's logits: thread (slice, token, pair)
+    if tid < 2 * U:
+        v, rem = tid // (2 * S), tid % (2 * S)
+        tok, pr = rem // 2, rem % 2
+        u = v * S + tok
+        e0 = ws[0][2]
+        for vv in range_constexpr(1, nv):
+            e0 = (v == vv).select(ws[vv][2], e0)
+        v0 = fx.ptr_load(sig + (u * R32_Q + 2 * pr))
+        v1 = fx.ptr_load(sig + (u * R32_Q + 2 * pr + 1))
+        c["put_words"](c["lgl"], (part * MAX_TOKENS + tok) * EXPERTS + e0 + 2 * pr, [v0.bitcast(fx.Int32), v1.bitcast(fx.Int32)])  # fmt: skip
+
+
+@flyc.jit
 def router_jobs(c, job, ws):
     """The CTA's router job for the rank's slice (and, on a group of fewer ranks, for the slices the absent ranks
     would own: one job a slice; ``ws`` = ``router_ws``, every slice's weights in flight)."""
@@ -2457,6 +2736,18 @@ def stage_passes(c, first):
     pf = c["pfirst"]
     stage_x32(c, part)
     stamp(c, 24)  # x staged into LDS
+    if const_expr(c["fp8_pool"]):
+        # (FP8R) the pooler tiles first, then the router job
+        xbs = [x_ops32(c, part, ps * TILE) for ps in range(token_tiles(S))]
+        if const_expr(fused8(c)):
+            pass8_fused(c, job, descs, xbs, first[2])  # (every CTA a router CTA: rl 32)
+        else:
+            pool_pass8(c, job, descs, xbs)
+            if router_slot(c, job[1]) >= 0:
+                stage_router8(c, job, first[2])
+        stamp(c, 10)  # the router job done (thread 0's wave)
+        stamp(c, 11)  # ... its logits pushed
+        return
     if const_expr(not pf):
         if router_slot(c, job[1]) >= 0:
             router_jobs(c, job, first[2])
@@ -2524,6 +2815,115 @@ def stage_passes(c, first):
 
 
 @flyc.jit
+def pass8_fused(c, job, descs, xbs, ws):
+    """(FP8R, 8 rows) ``pool_pass8`` and ``stage_router8`` in one LDS round: two barriers instead of four, with the
+    same sums. Each wave writes only its own region, after its own reads of it."""
+    S, lane, wave = c["S"], c["lane"], c["wave"]
+    ring, pool, put_words, red, rdump, sig = c["ring"], c["pool"], c["put_words"], c["red"], c["rdump"], c["sig"]
+    part, j, p0, cnt = job
+    UF = THREADS * R32_Q  # floats a unit
+    nv = len(ws)
+    wpitch = RING * RTILE_BYTES // 4  # floats a wave's ring region
+    half = wpitch // 2
+    CL = 2 * S  # a tile's real lanes (lane % 16 < S)
+    assert S == 8 and TILE == 16 and len(descs) == RING8 and len(xbs) == 1 and nv == 2 and c["rl"], (S, nv)
+    assert k2_rdump_floats(S) == S * UF and RING8 * CL * ACC <= half and S * WAVE * R32_Q <= half, (half,)
+    bnd = bnd_cta(c)
+    accs = [ring_acc8_b(c, descs, it, xbs, bnd)[0] for it in range(RING8)]  # (a boundary CTA's tiles 0 .. 3: rdump)
+    stamp(c, 12)  # the pooler's WMMAs done (thread 0's wave)
+    tid = fp8_tid(c)
+    xs = [(fx.ptr_load(red + (i * K_PER_PART + tid)), fx.ptr_load(red + (i * K_PER_PART + tid + THREADS))) for i in range(S)]
+    rocdl.s_wait_dscnt(0)  # this wave's reads of its ring are done before its region takes sums and units
+    for v in range_constexpr(nv):
+        w0, w1, _ = ws[v]
+        for i in range_constexpr(S):
+            x0, x1 = xs[i]
+            pv = fx.Vector.from_elements([w0[q] * x0 + w1[q] * x1 for q in range(R32_Q)], fx.Float32)
+            if const_expr(v == 0):
+                fx.ptr_store(pv, rdump + (i * UF + tid * R32_Q))
+            else:
+                fx.ptr_store(pv, ring + (wave * wpitch + half + (i * WAVE + lane) * R32_Q))
+    cl = (lane // 16) * S + lane % 16
+    if lane % 16 < S:
+        for k in range_constexpr(RING8):
+            fx.ptr_store(accs[k], ring + (wave * wpitch + (k * CL + cl) * ACC))
+    lds_barrier()
+    # the publish: item (tile k, token tk, row pair rp), each row summed in wave order from 0
+    n_items = RING8 * S * (ROWS // 2)
+    V2F = fx.Vector.make_type(2, fx.Float32)
+    for rnd in range_constexpr(cdiv(n_items, THREADS)):
+        i = tid + rnd * THREADS
+        k = i // (S * (ROWS // 2))
+        tk = (i // (ROWS // 2)) % S
+        rp = (i % (ROWS // 2)) * 2
+        if i < n_items:
+            off = (k * CL + (rp // 8) * S + tk) * ACC + rp % 8
+            t0, t1 = fx.Float32(0.0), fx.Float32(0.0)
+            for w in range_constexpr(WAVES):
+                pv = fx.Vector(fx.ptr_load(ring + (w * wpitch + off), result_type=V2F))
+                t0 = t0 + fx.Float32(pv[0])
+                t1 = t1 + fx.Float32(pv[1])
+            put_words(pool, (part * MAX_TOKENS + tk) * MOE_HIDDEN + (p0 + k) * ROWS + rp, [t0.bitcast(fx.Int32), t1.bitcast(fx.Int32)])  # fmt: skip
+    stamp(c, 13)  # ... the publish issued (thread 0)
+    # the units' sums: wave u sums unit u = (slice u / S, token u % S)
+    u = wave
+    sums = [fx.Float32(0.0) for _ in range(R32_Q)]
+    for m in range_constexpr(WAVES):
+        a0 = (u < S).select(lds_addr(rdump) + (u * UF + (lane + WAVE * m) * R32_Q) * 4,
+                            lds_addr(ring) + (m * wpitch + half + ((u - S) * WAVE + lane) * R32_Q) * 4)  # fmt: skip
+        pv = lds_load16(a0)
+        sums = [sums[q] + fx.Int32(pv[q]).bitcast(fx.Float32) for q in range(R32_Q)]
+    tots = [butterfly(sv, WAVE_OFFSETS) for sv in sums]
+    if lane == 0:
+        fx.ptr_store(fx.Vector.from_elements(tots, fx.Float32), sig + u * R32_Q)
+    lds_barrier()
+    U = nv * S
+    if tid < 2 * U:
+        v, rem = tid // (2 * S), tid % (2 * S)
+        tok, pr = rem // 2, rem % 2
+        uu = v * S + tok
+        e0 = (v == 1).select(ws[1][2], ws[0][2])
+        v0 = fx.ptr_load(sig + (uu * R32_Q + 2 * pr))
+        v1 = fx.ptr_load(sig + (uu * R32_Q + 2 * pr + 1))
+        put_words(c["lgl"], (part * MAX_TOKENS + tok) * EXPERTS + e0 + 2 * pr, [v0.bitcast(fx.Int32), v1.bitcast(fx.Int32)])  # fmt: skip
+
+
+def fused8(c) -> bool:
+    """(FP8R) The fused publish + router round (``pass8_fused``) at this build: 8 rows, every expert's logits."""
+    return bool(c["fp8_pool"] and c["S"] == 8 and TILE == 16 and router_slices(c) == 2)
+
+
+@flyc.jit
+def pool_pass8(c, job, descs, xbs):
+    """(FP8R) The CTA's 8 pooler tiles: the WMMAs, the accumulators through the consumed ring slots, and the K
+    part's partial rows summed in wave order (``stage_group``'s order) and published to ``pool``."""
+    S, lane, wave = c["S"], c["lane"], c["wave"]
+    ring, pool, put_words = c["ring"], c["pool"], c["put_words"]
+    part, j, p0, cnt = job
+    assert len(descs) == RING8 and len(xbs) == 1, (len(descs), len(xbs))
+    accs = [ring_acc8(c, descs, it, xbs)[0] for it in range(RING8)]
+    stamp(c, 12)  # the pooler's WMMAs done (thread 0's wave)
+    rocdl.s_wait_dscnt(0)  # this wave's reads of its ring are done before its slots take the sums
+    wpitch = RING * RTILE_BYTES // 4  # floats between two waves' ring regions
+    for k in range_constexpr(RING8):
+        fx.ptr_store(accs[k], ring + (wave * wpitch + k * (RTILE8 // 4) + lane * ACC))
+    lds_barrier()
+    tid = fp8_tid(c)  # (the opaque thread index: ``fp8_tid``)
+    n_items = RING8 * S * (ROWS // 2)
+    for rnd in range_constexpr(cdiv(n_items, THREADS)):
+        i = tid + rnd * THREADS
+        k = i // (S * (ROWS // 2))
+        tk = (i // (ROWS // 2)) % S
+        rp = (i % (ROWS // 2)) * 2
+        if i < n_items:
+            rb = ring + k * (RTILE8 // 4)
+            vals = [wmma_row_sum(rb, rp, tk, stride=wpitch), wmma_row_sum(rb, rp + 1, tk, stride=wpitch)]
+            put_words(pool, (part * MAX_TOKENS + tk) * MOE_HIDDEN + (p0 + k) * ROWS + rp, [vals[0].bitcast(fx.Int32), vals[1].bitcast(fx.Int32)])  # fmt: skip
+    lds_barrier()  # (the ring is reused: the next layer's stages)
+    stamp(c, 13)  # ... reduced and published
+
+
+@flyc.jit
 def _ring_start_fast2(c, descs, cnt):
     ring_copy(c, 0, descs[0])
     ring_copy(c, 1, descs[1])
@@ -2533,15 +2933,48 @@ def _ring_start_fast2(c, descs, cnt):
     rocdl.sched_barrier(0)
 
 
+@flyc.jit
+def bnd_pf8(c):
+    """(FP8R) Prefetch half of a boundary CTA's 8 pooler tiles into GL2 from a non-boundary CTA of the same XCD."""
+    S, bid, tid = c["S"], c["bid"], c["tid"]
+    AP, NB = ap0(S), a_parts(S) * S
+    NQ, NM = NB // 8, AP // 8
+    LPT = WAVES * RTILE8 // PF_LINE  # lines a (tile, K part) block
+    assert AP % 8 == 0 and NB % 8 == 0 and 2 * NQ <= NM and 4 * LPT == THREADS, (AP, NB, LPT)
+    mr = (bid >> 3) - (NM - 2 * NQ)
+    bb = AP + 8 * (mr >> 1) + (bid & 7)
+    part, j = fp8_part_j(bb)
+    tile = j * RING8 + 4 * (mr & 1) + tid // LPT
+    if (bid < AP) & (mr >= 0):
+        l2_prefetch(fx.Int64(c["args"]["w_pool"]) + fx.Int64(tile * (ROWS * HIDDEN) + part * (WAVES * RTILE8) + (tid % LPT) * PF_LINE))  # fmt: skip
+
+
+@flyc.jit
+def ring_start8_if(c, descs, live):
+    """``ring_start8`` where the traced ``live`` is set."""
+    if live:
+        ring_start8(c, descs)
+
+
 def passes_first(c):
     """The router / pooler job's ring tiles, the first RING copies issued now; the router job's weight lines
     prefetched (and, after the norm sums' wait, loaded: ``router_w`` in ``run_k2``)."""
     job, descs = pass_descs(c)
-    if const_expr(_pool_fast2(c)):
+    if const_expr(c["fp8_pool"]):
+        # (FP8R) the replicated pooler: the whole job's tiles into the ring now
+        assert not (c["pshard"] or c["fold"] or K2_PFT), "fp8_pool: the replicated pooler, no fold, no K2_PFT"
+        if const_expr(fused8(c) and c.get("k2_part", "all") == "all"):
+            ring_start8_if(c, descs, bnd_cta(c, False))  # (a boundary CTA's went out at K2's entry: ``bear_issue``)
+        else:
+            ring_start8(c, descs)
+    elif const_expr(_pool_fast2(c)):
         _ring_start_fast2(c, descs, job[3])
     else:
         ring_start(c, descs)
-    router_prefetch(c, job)
+    if const_expr(not (c["fp8_pool"] and c["rw_early"])):
+        router_prefetch(c, job)  # (FP8R with rw_early: the register loads follow right away)
+    if const_expr(c["fp8_pool"] and not (fused8(c) and c.get("k2_part", "all") == "all")):
+        bnd_pf8(c)  # (with ``bear_issue`` the boundary's copies go out long before these would)
     return job, descs
 
 
@@ -3409,24 +3842,31 @@ def stage_route(c, t, route_flag=None):
             a["bias"], 8 * lane, 8
         )  # (every wave issues it, ahead of the polls; wave 0 uses it)
         if wave < R_PARTS:
-            gw = poll(
-                [
-                    (logits, (wave * MAX_TOKENS + t) * EXPERTS + 8 * lane + 2 * q, 2)
-                    for q in range(4)
-                ],
-                batch=4,
-            )
-            for q in range_constexpr(2):
-                fx.ptr_store(
-                    fx.Vector.from_elements(
-                        [
-                            gw[2 * q + e // 2][e % 2].bitcast(fx.Float32)
-                            for e in range(4)
-                        ],
-                        fx.Float32,
-                    ),
-                    rd + ((wave * WAVE + lane) * 8 + 4 * q),
+            if const_expr(c["fp8_pool"]):
+                # (FP8R) each thread polls two adjacent experts' logits, so a wave reads 512 contiguous bytes a request
+                gw = poll([(logits, (wave * MAX_TOKENS + t) * EXPERTS + 64 * q + 2 * lane, 2) for q in range(4)], batch=4)
+                for q in range_constexpr(4):
+                    fx.ptr_store(fx.Vector.from_elements([gw[q][0].bitcast(fx.Float32), gw[q][1].bitcast(fx.Float32)], fx.Float32),
+                                 rd + (wave * EXPERTS + 64 * q + 2 * lane))  # fmt: skip
+            else:
+                gw = poll(
+                    [
+                        (logits, (wave * MAX_TOKENS + t) * EXPERTS + 8 * lane + 2 * q, 2)
+                        for q in range(4)
+                    ],
+                    batch=4,
                 )
+                for q in range_constexpr(2):
+                    fx.ptr_store(
+                        fx.Vector.from_elements(
+                            [
+                                gw[2 * q + e // 2][e % 2].bitcast(fx.Float32)
+                                for e in range(4)
+                            ],
+                            fx.Float32,
+                        ),
+                        rd + ((wave * WAVE + lane) * 8 + 4 * q),
+                    )
         lds_barrier()
     if wave == 0:
         e0 = 8 * lane
@@ -3565,6 +4005,45 @@ def _xn_pool(c, pool, t, e0):
     return v
 
 
+@flyc.jit
+def _xn_pool8(c, t, tid):
+    """(FP8R) Token ``t``'s pooled rows tid 8 .. tid 8 + 7: the K parts' fp32 sums times the row scales, rounded
+    to bf16. This die's half is polled locally and sent to the other die's copy (``k2_xch``); the other half comes
+    from there, so one hand-off crosses dies."""
+    a = c["args"]
+    bid, poll, rd, put_words, xch = c["bid"], c["poll"], c["rdump"], c["put_words"], c["xch"]
+    dd = ((bid - fx.Int32(int(ROT))) & 7) >> 2  # this copy's die (the role's: ``fp8_part_j``)
+    HH = FP8_DIE_ROWS // 2
+    bq = [dd * FP8_DIE_ROWS + q * HH + tid * 2 for q in range(2)]  # the thread's two row pairs
+    scr = a["w_pool"] + fx.Int64(MOE_HIDDEN * HIDDEN)
+    sc = [ld_f32(scr, bq[q], 2) for q in range(2)]  # (before the poll)
+    got = poll([(c["pool"], (p * MAX_TOKENS + t) * MOE_HIDDEN + bq[q], 2) for p in range(P_PARTS) for q in range(2)], batch=2 * P_PARTS)  # fmt: skip
+    words = []
+    for q in range_constexpr(2):
+        v = []
+        for r in range_constexpr(2):
+            sm = got[q][r].bitcast(fx.Float32)
+            for p in range_constexpr(1, P_PARTS):
+                sm = sm + got[p * 2 + q][r].bitcast(fx.Float32)
+            v.append(sm * sc[q][r])
+        words.append(bf16_pair(v[0], v[1]))  # (the pooled rows' one rounding)
+    xb = (t * 2 + dd) * HH
+    for q in range_constexpr(2):
+        fx.ptr_store(words[q], rd + bq[q] // 2)
+        put_words(xch, xb + q * (HH // 2) + tid, [words[q].bitcast(fx.Int32)])
+    ob = (t * 2 + 1 - dd) * HH
+    g2 = poll([(xch, ob + q * (HH // 2) + tid, 1) for q in range(2)], batch=2)
+    for q in range_constexpr(2):
+        fx.ptr_store(g2[q][0].bitcast(fx.Float32), rd + ((1 - dd) * FP8_DIE_ROWS + q * HH + tid * 2) // 2)
+    lds_barrier()
+    w4 = fx.Vector(fx.ptr_load(rd + tid * 4, result_type=fx.Vector.make_type(4, fx.Float32)))
+    out = []
+    for q in range_constexpr(4):
+        lo, hi = bf2_f32(fx.Float32(w4[q]).bitcast(fx.Int32))
+        out += [lo, hi]
+    return out
+
+
 def _bor(x, y):
     return x | y
 
@@ -3686,6 +4165,8 @@ def stage_xn(c, t, xin_flag=None):
     -> the expert input; with ``xq_pre`` also its MX FP8 blocks (``k2_xinq``, the
     blocks K3 would quantize from the bf16 row: ``ffn.stage_xq_cols``)."""
     tid, put = c["tid"], c["put"]
+    if const_expr(c["fp8_pool"]):
+        tid = fp8_tid(c)
     a = c["args"]
     assert not (K2_XND and c["fold"]), "K2_XND: the unfolded xn (the bf16-expert layers: the flag copies only)"
     e0 = tid * 8
@@ -3706,6 +4187,8 @@ def stage_xn(c, t, xin_flag=None):
             batch=4,
         )
         v = [got[j // 2][j % 2].bitcast(fx.Float32) for j in range(8)]
+    elif const_expr(c["fp8_pool"]):
+        v = _xn_pool8(c, t, tid)
     else:
         v = _xn_pool(c, c["pool"], t, e0)
     stamp(
@@ -3796,6 +4279,8 @@ def run_passes(c):
         ws_early = router_ws(c, first[0])
     if const_expr(K2_PFT and not c.get("fold", False) and not _pool_fast2(c)):
         pool_tail_pf(c, first[0], first[1])
+    if const_expr(c["fp8_pool"]):
+        c["xt_pre"] = xtag_poll(c, first[0][0])  # (FP8R) x and beta / pre_w before the sums' wait
     wait_x(c)
     stamp(c, 4)  # every token's x arrived
     if const_expr(c["rw_early"]):
@@ -4151,6 +4636,8 @@ def run_k2(c, route_flag=None, xin_flag=None, o_flag=None, QL=8):
         assert not O_SENT or FOLD_FRONT, "O_SENT with the fold: FOLD_FRONT only (the unfolded boundary's tagged polls)"
         run_k2_fold(c, route_flag, xin_flag, o_flag, QL)
         return
+    if const_expr(fused8(c) and part == "all"):
+        bear_issue(c)  # (a boundary CTA's pooler tiles, ahead of its o tasks)
     if const_expr(part != "post"):
         if const_expr(O_TILE):
             assert not a_split(S)

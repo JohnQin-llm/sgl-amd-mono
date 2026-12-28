@@ -538,6 +538,30 @@ def fp8_words_to_bf16(words):
     return fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16)
 
 
+def fp8_words_to_bf16_pk8(words):
+    """``fp8_words_to_bf16`` with gfx1250's ``v_cvt_scale_pk8_bf16_fp8``, eight codes an instruction (scale 2^0):
+    the same bf16 bits for all 256 codes. Takes an even number of words."""
+    assert GFX1250 and len(words) % 2 == 0, len(words)
+    parts = []
+    for i in range_constexpr(0, len(words), 2):
+        src = fx.Vector.from_elements([fx.Int32(words[i]), fx.Int32(words[i + 1])], fx.Int32)
+        parts.append(
+            fx.Vector(
+                llvm.call_intrinsic(
+                    T.vec(8, T.bf16),
+                    "llvm.amdgcn.cvt.scale.pk8.bf16.fp8",
+                    [as_ir_value(src), as_ir_value(fx.Int32(127)), as_ir_value(fx.Int32(0))],
+                    [],
+                    [],
+                )
+            )
+        )
+    out = parts[0]
+    for i in range_constexpr(1, len(parts)):
+        out = out.shuffle(parts[i], list(range(8 * (i + 1))))
+    return out
+
+
 def mxfp4_to_bf16x8(word, scale):
     """Convert one packed dword of eight scaled E2M1 values to BF16."""
 

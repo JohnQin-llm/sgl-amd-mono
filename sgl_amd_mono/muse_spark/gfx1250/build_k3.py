@@ -17,7 +17,7 @@ from sgl_amd_mono.common.ops import peer_bases
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
-from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS, TP
+from sgl_amd_mono.muse_spark.gfx1250.config import FP8R, MAX_TOKENS, TP
 from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, PEER_GAP, role_bid, step_tag
 from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
 
@@ -40,9 +40,8 @@ class K3Build(msgspec.Struct, frozen=True):
     fault_site: int = 0
     fault_after: int = 0
     trace: bool = False
-    fp8_unpool: bool = (
-        False  # w_unpool is a packed FP8 copy (codes, then fp32 row scales)
-    )
+    # (FP8R) w_unpool is the packed W8A16 copy (codes, then fp32 row scales), whole rows on every rank; in the key
+    fp8_unpool: bool = FP8R
     tpx: bool = False  # TP experts: w13 / s13 / w2 / s2 are the rank's slices of every expert (ffn module notes)
     defer_k1: bool = False  # the boundary publishes a token's two norm scalars (``k3_nscal``) for the next K1
     xq_pre: bool = False  # the expert input's MXFP4 blocks come from K2 (``xinq`` arg), staged once for every token
@@ -101,6 +100,8 @@ def k3_context(
     assert not (ffn.UNP_FULL and key.defer_k1), (
         "UNP_FULL: the deferred K1 polls the peers' unp region"
     )
+    assert not key.fp8_unpool or (ffn.UNP_FULL and not ffn.K3_UP3 and not key.tpx), (
+        "fp8_unpool: UNP_FULL's register-load unpool (not K3_UP3), EP experts", key)
     assert not (ffn.K3_SENT & 2 and key.defer_k1), (
         "K3_SENT unp: a sentinel word has one reader (the bnd), the deferred K1 reads the rows too"
     )
@@ -198,9 +199,10 @@ def build_k3(key: K3Build):
     S, npes = key.tokens, key.npes
     assert 1 <= S <= MAX_TOKENS and 1 <= npes <= WAVES, (S, npes)
     # gfx1250: the experts as SGLang holds them there (aiter's A8W4 layout); the
-    # gfx950 TP-expert slices, FP8 unpooler copies and ug queue are not built
-    if key.tpx or key.fp8_unpool or key.ug_dyn:
-        raise NotImplementedError(f"gfx1250 K3: {key} (tpx / fp8_unpool / ug_dyn)")
+    # gfx950 TP-expert slices and ug queue are not built (FP8R: the packed unpooler copy)
+    if key.tpx or key.ug_dyn:
+        raise NotImplementedError(f"gfx1250 K3: {key} (tpx / ug_dyn)")
+    assert key.fp8_unpool == FP8R, ("fp8_unpool: SGLANG_AMD_MONO_MUSE_FP8R's W8A16 unpooler", key)
     assert key.tp == TP, (key.tp, TP)  # shapes from config.TP
     assert key.k3_wave == ffn.K3_WAVE and key.peer_gap == PEER_GAP and key.dev_gap == DEV_GAP, (
         key, ffn.K3_WAVE, PEER_GAP, DEV_GAP)  # fmt: skip

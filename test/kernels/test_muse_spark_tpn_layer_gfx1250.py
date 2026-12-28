@@ -43,7 +43,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from sgl_amd_mono.muse_spark.gfx1250.config import TP  # noqa: E402
+from sgl_amd_mono.muse_spark.gfx1250.config import FP8R, K1W, TP  # noqa: E402
 
 NP = int(os.environ.get("MUSE_NPES", TP))  # ranks (MUSE_NPES=1: one GPU, the TP shapes; no peers, the pooler whole)
 
@@ -216,6 +216,7 @@ PICKS_HOT = os.environ.get("MUSE_PICKS_HOT", "")
 # MUSE_PICKS_ROW0=1 (with MUSE_PICKS_HOT): the bias lifts (+2) only the logged step's row 0 picks of each layer, so every
 # row routes to exactly those 8 experts whatever the logits: forced, work-matched routing for A/Bs of numerics forms
 PICKS_ROW0 = os.environ.get("MUSE_PICKS_ROW0", "0") == "1"
+KEEP_CKPT = [False]  # (``judgem``: set before the chain is built) LayerW keeps its checkpoint-layout experts
 
 
 def _hot_experts(li):
@@ -280,6 +281,14 @@ class LayerW:
             return torch.rand(*shape, device=dev, generator=gen)
 
         self.w_qkvg = (rn(QKVG_ROWS, HIDDEN, gen=gr) * 0.02).to(bf)
+        if K1W:  # (FP8QKV) the packed copy K1 reads, as the runner makes it
+            from sgl_amd_mono.muse_spark import fp8_quant as fq
+            from sgl_amd_mono.muse_spark.gfx1250.layout import K_PER_WAVE
+
+            pack = fq.pack_fp8_qkv_gfx1250
+            self.w_qkvg_k = pack(self.w_qkvg, slice_k=K_PER_WAVE)
+        else:
+            self.w_qkvg_k = self.w_qkvg
         self.k_cache = (rn(pages * 16, LOCAL_KV_HEADS, HEAD_DIM, gen=gr) * 2).to(torch.float8_e4m3fn)
         self.v_cache = rn(pages * 16, LOCAL_KV_HEADS, HEAD_DIM, gen=gr).to(torch.float8_e4m3fn)
         if HM_ROWS and KIND == "full":  # (MUSE_HM) the same values head-major: [head][row][dim]
@@ -314,6 +323,8 @@ class LayerW:
             w13, s13, _ = T3._fp4_weight(LOCAL_EXPERTS, 2 * INTER, MOE_HIDDEN, dev, gr)
             w2, s2, _ = T3._fp4_weight(LOCAL_EXPERTS, MOE_HIDDEN, INTER, dev, gr)
             self.w13, self.w2, self.s13, self.s2 = T3.gfx1250_experts(w13, s13, w2, s2, self.local_start)
+            if KEEP_CKPT[0]:  # (``judgem``) the checkpoint-layout experts for the fp64 MoE reference
+                self.ckpt = (w13, s13, w2, s2)
             del w13, s13, w2, s2
         self.pen_w = (1.0 + 0.1 * rn(MOE_HIDDEN)).to(bf)
         self.pfw = (1.0 + 0.1 * rn(HIDDEN)).to(bf)
@@ -321,6 +332,14 @@ class LayerW:
         self.beta2 = ru(HIDDEN) * 0.5
         self.npw = (1.0 + 0.1 * rn(HIDDEN)).to(bf)
         self.w_unpool = (rn(HIDDEN, MOE_HIDDEN) * 0.02).to(bf)
+        if FP8R:  # (SGLANG_AMD_MONO_MUSE_FP8R) the packed W8A16 copies the kernels read, as weights.py makes them
+            from sgl_amd_mono.muse_spark import fp8_quant as fq
+
+            self.w_pool_k = fq.pack_fp8_pool_gfx1250(self.w_pool)
+            self.w_unpool_k = fq.pack_fp8_unpool_gfx1250(self.w_unpool)
+            self.router_k = fq.pack_router_gfx1250(self.router)  # (the router's packed copy, as weights.py makes it)
+        else:
+            self.w_pool_k, self.w_unpool_k, self.router_k = self.w_pool, self.w_unpool, self.router
 
 
 class Chain:
@@ -554,7 +573,7 @@ def _l0t(K, C, epoch, stream):
 
     S, Lw = C.S, C.layers[0]
     K["k1"](
-        C.x0.data_ptr(), Lw.w_qkvg.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.l0t_noslot.data_ptr(),
+        C.x0.data_ptr(), Lw.w_qkvg_k.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.l0t_noslot.data_ptr(),
         C.swa_map.data_ptr(), Lw.k_cache.data_ptr(), Lw.v_cache.data_ptr(), C.l0t_q.data_ptr(), C.l0t_k.data_ptr(),
         C.l0t_v.data_ptr(), C.l0t_g.data_ptr(), C.l0t_scratch.data_ptr(), C.l0t_epoch.data_ptr(), LAYER0, 0, 0, 1, 1,
         stream=stream,
@@ -579,7 +598,7 @@ def _l0t(K, C, epoch, stream):
 
 def _k1(K, C, x, Lw, epoch, layer, stream):
     K["k1"](
-        x.data_ptr(), Lw.w_qkvg.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
+        x.data_ptr(), Lw.w_qkvg_k.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
         C.swa_map.data_ptr(), Lw.k_cache.data_ptr(), Lw.v_cache.data_ptr(), C.q.data_ptr(), C.k.data_ptr(),
         C.v.data_ptr(), C.g.data_ptr(), C.scratch_k1.data_ptr(), epoch.data_ptr(), layer, *lrope(layer - LAYER0), 1, 1,
         stream=stream,
@@ -597,8 +616,8 @@ def _attn_args(C, Lw, li=None):
 def _k2_args(C, Lw, pshard, g=None):
     return (
         (C.g if g is None else g).data_ptr(), C.res.data_ptr(), Lw.w_o.data_ptr(), Lw.alpha.data_ptr(), Lw.beta.data_ptr(),
-        Lw.pre_w.data_ptr(), Lw.router.data_ptr(), Lw.fold_w.data_ptr() if FOLD else 0, Lw.bias.data_ptr(),
-        (Lw.pool_rows if pshard else Lw.w_pool).data_ptr(), Lw.xn_w.data_ptr(), C.ids.data_ptr(),
+        Lw.pre_w.data_ptr(), (Lw.router if FOLD else Lw.router_k).data_ptr(), Lw.fold_w.data_ptr() if FOLD else 0, Lw.bias.data_ptr(),
+        (Lw.pool_rows if pshard else Lw.w_pool_k).data_ptr(), Lw.xn_w.data_ptr(), C.ids.data_ptr(),
         C.scores.data_ptr(), C.xin.data_ptr(), C.scratch_k2.data_ptr(),
     )  # fmt: skip
 
@@ -607,13 +626,13 @@ def _k3_args(C, Lw):
     return (
         Lw.local_start, Lw.w13.data_ptr(), Lw.s13.data_ptr(), Lw.w2.data_ptr(), Lw.s2.data_ptr(),
         Lw.pen_w.data_ptr(), Lw.pfw.data_ptr(), Lw.alpha2.data_ptr(), Lw.beta2.data_ptr(), Lw.npw.data_ptr(),
-        Lw.w_unpool.data_ptr(), C.attn_in.data_ptr(), C.scratch_k3.data_ptr(),
+        Lw.w_unpool_k.data_ptr(), C.attn_in.data_ptr(), C.scratch_k3.data_ptr(),
     )  # fmt: skip
 
 
 def _k1_next_args(C, Ln, ln=None):
     return (
-        Ln.w_qkvg.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
+        Ln.w_qkvg_k.data_ptr(), C.cos_sin.data_ptr(), C.positions.data_ptr(), C.slots.data_ptr(),
         C.swa_map.data_ptr(), Ln.k_cache.data_ptr(), Ln.v_cache.data_ptr(), C.k.data_ptr(), C.v.data_ptr(),
         C.scratch_k1.data_ptr(), *((ROPE, USE_SWA) if ln is None else lrope(ln)), 1, 1,
     )  # fmt: skip
@@ -684,12 +703,12 @@ def _desc(C, pshard):
             rows.append({
                 "k_cache": Lw.k_cache.data_ptr(), "v_cache": Lw.v_cache.data_ptr(), "page_table": 0,
                 "w_o": Lw.w_o.data_ptr(), "alpha": Lw.alpha.data_ptr(), "beta": Lw.beta.data_ptr(),
-                "pre_w": Lw.pre_w.data_ptr(), "w_router": Lw.router.data_ptr(), "bias": Lw.bias.data_ptr(),
-                "w_pool": (Lw.pool_rows if pshard else Lw.w_pool).data_ptr(), "xn_w": Lw.xn_w.data_ptr(),
+                "pre_w": Lw.pre_w.data_ptr(), "w_router": Lw.router_k.data_ptr(), "bias": Lw.bias.data_ptr(),
+                "w_pool": (Lw.pool_rows if pshard else Lw.w_pool_k).data_ptr(), "xn_w": Lw.xn_w.data_ptr(),
                 "w13": Lw.w13.data_ptr(), "s13": Lw.s13.data_ptr(), "w2": Lw.w2.data_ptr(), "s2": Lw.s2.data_ptr(),
                 "pen_w": Lw.pen_w.data_ptr(), "pfw": Lw.pfw.data_ptr(), "alpha2": Lw.alpha2.data_ptr(),
-                "beta2": Lw.beta2.data_ptr(), "npw": Lw.npw.data_ptr(), "w_unpool": Lw.w_unpool.data_ptr(),
-                "w1": Ln.w_qkvg.data_ptr(), "cos_sin1": C.cos_sin.data_ptr(), "k_cache1": Ln.k_cache.data_ptr(),
+                "beta2": Lw.beta2.data_ptr(), "npw": Lw.npw.data_ptr(), "w_unpool": Lw.w_unpool_k.data_ptr(),
+                "w1": Ln.w_qkvg_k.data_ptr(), "cos_sin1": C.cos_sin.data_ptr(), "k_cache1": Ln.k_cache.data_ptr(),
                 "v_cache1": Ln.v_cache.data_ptr(), "window": lwin(li), "is_swa": lrope(li)[1],
                 "scale_bits": C.scale_bits, "last_in": 0, "use_rope1": lrope(li + 1)[0], "use_swa1": lrope(li + 1)[1],
                 **({"fold_w": Lw.fold_w.data_ptr()} if FOLD else {}),
@@ -883,6 +902,202 @@ def _judge(K, C, epoch, stream, pshard):
     return {"errs": _errs(epoch), "routing_equal": True, "checks": {}, "same_on_ranks": {}, "finite": all(
         c["finite"] for c in cells), "judge": og_err_sum(cells), "judge_cells": per, "in_digest": dig.hexdigest()[:16],
         **({"judge_vr": og_err_sum(vcells), "judge_vr1": og_err_sum(v1cells)} if vcells else {})}  # fmt: skip
+
+
+def _judge_qkv(K, C, epoch, stream, pshard):
+    """(``judgeq``: K1's q / k / v / gate numerics, e.g. SGLANG_AMD_MONO_MUSE_FP8QKV's W8A16 form against the bf16 one)
+    Each seed: new inputs and caches as ``_judge``, one merged chain; for every chain layer, its K1's outputs against
+    fp64 on the x that K1 read (``muse_fqkv_judge.qkv_cells``: q / k / v / g relative L2; pc_* the per-channel FP8
+    fp8_per_channel form and bf_* the bf16 weights' form on the same cells; under FP8QKV *_q against the arm's own
+    dequantized weights; K1's share of routing flips, route_mism / pc_route_mism / bf_route_mism). Run the base arm and
+    the candidate the same way (``in_digest``: their inputs agree)."""
+    import torch.distributed as dist
+
+    from muse_fqkv_judge import NAMES, qkv_cells, summarize
+
+    assert not HM_ROWS and not L0T, "judgeq: NHD caches (og_ref64), the standalone first K1"
+    S, cells = C.S, []
+    dig = hashlib.sha256()
+    w_arm = {}
+    if K1W == 2:
+        from sgl_amd_mono.muse_spark.fp8_quant import dequantize_fp8_rows, quantize_fp8_rows
+
+        w_arm = {li: dequantize_fp8_rows(*quantize_fp8_rows(C.layers[li].w_qkvg)) for li in range(LAYERS)}
+    for seed in JUDGE_SEEDS:
+        _new_inputs(C, seed)
+        for li, Lw in enumerate(C.layers):
+            gk = torch.Generator(device=C.dev).manual_seed(seed * 7919 + 31 * li + C.rank)
+            ks = 2.0 if seed % 2 else 4.0
+            Lw.k_cache.copy_((torch.randn(Lw.k_cache.shape, device=C.dev, generator=gk) * ks).to(Lw.k_cache.dtype))
+            Lw.v_cache.copy_(torch.randn(Lw.v_cache.shape, device=C.dev, generator=gk).to(Lw.v_cache.dtype))
+        torch.cuda.synchronize()
+        for t in (C.x0, C.res0, C.layers[0].k_cache, C.layers[0].v_cache, C.positions):
+            dig.update(t.contiguous().view(torch.uint8).cpu().numpy().tobytes())
+        dist.barrier()
+        C.res.copy_(C.res0)
+        _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+        snaps = []
+        for li in range(LAYERS):
+            x = C.x0 if li == 0 else C.attn_in[:S]
+            snaps.append((x.clone(), C.q[:S].clone(), C.k[:S].clone(), C.v[:S].clone(), C.g[:S].clone(), C.res.clone()))
+            _merged(K, C, li, epoch, stream, pshard)
+        epoch[0] += 1
+        torch.cuda.synchronize()
+        for li in range(LAYERS):
+            x, q, k, v, g, res = snaps[li]
+            e = qkv_cells(x, (q, k, v, g), C.layers[li], C, li, bool(lrope(li)[0]), lwin(li), res, w_arm.get(li))
+            cells.append({"seed": seed, "layer": li, **e})
+    names = tuple(f"{p}{n}" for p in ("", "pc_", "bf_") for n in NAMES) + (tuple(f"{n}_q" for n in NAMES) if K1W == 2 else ())
+    summ = {**summarize(cells, names), "k1w": K1W}
+    return {"errs": _errs(epoch), "routing_equal": True, "checks": {}, "same_on_ranks": {}, "finite": summ["finite"],
+            "judgeq": summ, "judgeq_cells": cells, "in_digest": dig.hexdigest()[:16]}  # fmt: skip
+
+
+def _pair_words(t, off, n):
+    """The data words of ``n`` tagged pairs (a data word, then its tag word) from byte ``off`` of uint8 buffer ``t``."""
+    return t[off : off + 8 * n].view(torch.int32).view(n, 2)[:, 0]
+
+
+def _judge_moe(K, C, epoch, stream, pshard):
+    """(``judgem``: the pooler / unpooler numerics, e.g. SGLANG_AMD_MONO_MUSE_FP8R's W8A16 form against the bf16 one)
+    each seed: new inputs and KV caches (as ``_judge``), one merged chain, and after every layer's launch its
+    outputs against an fp64 reference of that layer from its own inputs (the stream it read, its og rows ``C.o``)
+    with the ORIGINAL bf16 weights (``ref64.k2_64`` / ``moe64``; the experts dequantized from the checkpoint layout).
+    Cells (relL2, ``ref64.stats``):
+      pooled  the pooled row before the pre-expert norm: the kernel's K-part fp32 partials (``k2_pool``) summed in part
+              order, times the row scales under FP8R, rounded to bf16 (``stage_xn``'s own steps) vs x W_pool^T;
+      xin     the expert input (bf16) vs the reference's pre-expert-normed pooled row;
+      unp_loc the unpooled rows vs fp64(the kernel's own MoE result ``k3_fbuf`` W_unpool^T): the unpooler GEMV alone;
+      unp     the unpooled rows vs the reference chain's (its routing), unp_own: the kernel's picks, the reference's
+              scores of them;
+      out     the layer's output stream (fp32) vs the reference FFN boundary (alpha2 stream' + beta2 nb), out_own: as
+              unp_own, out_loc: the boundary on fp64(``k3_fbuf`` W_unpool^T) (the unpooler and boundary alone);
+      (FP8R) pooled_q / xin_q / unp_loc_q: pooled / xin / unp_loc against fp64 with the arm's own dequantized FP8
+              weights (the W8A16 GEMVs' implementation error, apart from the weights' quantization).
+      pc_pooled / pc_xin / pc_unp_loc / pc_out_loc: the per-channel FP8 fp8_per_channel form (``muse_fp8r_pc``) on the same
+              cells, pc_route_mism its routing flips: FP8R's numerics bar.
+    route_mism: the kernel's picks against the reference's (``muse_fp64_judge.route_cmp``), with the flips' margins.
+    Run the base arm and the candidate the same way (``in_digest``: their inputs agree)."""
+    import torch.distributed as dist
+
+    from muse_fp64_judge import TIE_TOL, route_cmp
+    from muse_fp8r_pc import PC_NAMES, pc_cells
+    from sgl_amd_mono.muse_spark import ref64
+    from sgl_amd_mono.muse_spark.gfx1250.config import (
+        HIDDEN,
+        MAX_TOKENS,
+        MOE_HIDDEN,
+        POST_EPS,
+        RMS_EPS,
+        ROUTE_EPS,
+        ROUTE_SCALE,
+        ROUTER_MULT,
+    )
+    from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
+    from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import P_PARTS, sym_layout
+
+    S, D = C.S, torch.float64
+    k3l = ffn.k3_scratch_layout()
+    p_off = C.k2_lay["k2_pool"][0]
+    f_off = k3l["k3_fbuf"][0]
+    if ffn.UNP_FULL:
+        u_buf, u_off = C.scratch_k3, k3l["k3_unpl"][0]
+    else:
+        assert not ffn.K3_SENT & 2, "judgem: the unpooled rows as tagged pairs (K3_SENT bit 2 off)"
+        u_buf, u_off = C.peers.bytes, sym_layout(NP)["unp"][0]
+    cells, dig = [], hashlib.sha256()
+    for seed in JUDGE_SEEDS:
+        _new_inputs(C, seed)
+        for li, Lw in enumerate(C.layers):
+            gk = torch.Generator(device=C.dev).manual_seed(seed * 7919 + 31 * li + C.rank)
+            ks = 2.0 if seed % 2 else 4.0
+            Lw.k_cache.copy_((torch.randn(Lw.k_cache.shape, device=C.dev, generator=gk) * ks).to(Lw.k_cache.dtype))
+            Lw.v_cache.copy_(torch.randn(Lw.v_cache.shape, device=C.dev, generator=gk).to(Lw.v_cache.dtype))
+        torch.cuda.synchronize()
+        dist.barrier()
+        C.res.copy_(C.res0)
+        _k1(K, C, C.x0, C.layers[0], epoch, LAYER0, stream)
+        torch.cuda.synchronize()
+        for t in (C.x0, C.res0, C.layers[0].k_cache, C.layers[0].v_cache):
+            dig.update(t.contiguous().view(torch.uint8).cpu().numpy().tobytes())
+        for li in range(LAYERS):
+            Lw = C.layers[li]
+            res_in = C.res.clone()
+            _merged(K, C, li, epoch, stream, pshard)
+            torch.cuda.synchronize()
+            og, ids_k, xin_k, out_k = C.o[:S].clone(), C.ids[:S].clone(), C.xin[:S].clone(), C.res.clone()
+            scores_k = C.scores[:S].clone()
+            part = _pair_words(C.scratch_k2, p_off, P_PARTS * MAX_TOKENS * MOE_HIDDEN).view(P_PARTS, MAX_TOKENS, MOE_HIDDEN)
+            part = part[:, :S].contiguous().view(torch.float32)
+            pk = part[0].clone()
+            for p in range(1, P_PARTS):  # (stage_xn's order: part 0 + part 1 + .., fp32)
+                pk = pk + part[p]
+            if FP8R:
+                pk = pk * Lw.w_pool_k[MOE_HIDDEN * HIDDEN :].view(torch.float32)[None, :]
+            pooled_k = pk.to(torch.bfloat16)
+            fbuf_k = C.scratch_k3[f_off : f_off + S * MOE_HIDDEN * 2].view(torch.bfloat16).view(S, MOE_HIDDEN).clone()
+            unp_k = _pair_words(u_buf, u_off, S * HIDDEN // 2).contiguous().view(torch.bfloat16).view(S, HIDDEN)
+            # the fp64 reference from the layer's own inputs, the original bf16 weights
+            r = ref64.k2_64(og, None, res_in, Lw.w_o, Lw.alpha, Lw.beta, Lw.pre_w, Lw.router, Lw.bias, Lw.w_pool,
+                            Lw.xn_w, og=True)  # fmt: skip
+            pooled_r = r.x @ Lw.w_pool.to(D).T
+            sig = torch.sigmoid((r.x @ Lw.router.to(D)) * ROUTER_MULT)
+            ex = ref64.CheckpointExperts(*Lw.ckpt)
+
+            def chain(ids, scores):
+                moe = ref64.moe64(r.xin, ids, scores, ex, Lw.local_start, Lw.pen_w, POST_EPS)
+                unp = moe @ Lw.w_unpool.to(D).T
+                pi = unp * Lw.pfw.to(D)
+                nb = pi * torch.rsqrt(pi.pow(2).mean(-1, keepdim=True) + POST_EPS)
+                return unp, Lw.alpha2.to(D) * r.stream + Lw.beta2.to(D) * nb
+
+            unp_r, out_r = chain(r.ids, r.scores)
+            sp = torch.gather(sig, 1, ids_k.long())
+            unp_o, out_o = chain(ids_k.long(), sp / (sp.sum(-1, keepdim=True) + ROUTE_EPS) * ROUTE_SCALE)
+            unp_l = fbuf_k.to(D) @ Lw.w_unpool.to(D).T
+            pi_l = unp_l * Lw.pfw.to(D)
+            out_l = Lw.alpha2.to(D) * r.stream + Lw.beta2.to(D) * pi_l * torch.rsqrt(pi_l.pow(2).mean(-1, keepdim=True) + POST_EPS)
+            nm, mg = route_cmp(ids_k, r.ids, sig + Lw.bias.to(D))
+            e = {"seed": seed, "layer": li}
+            cmp = [("pooled", pooled_k, pooled_r), ("xin", xin_k, r.xin), ("unp_loc", unp_k, unp_l), ("unp", unp_k, unp_r),
+                   ("unp_own", unp_k, unp_o), ("out", out_k, out_r), ("out_own", out_k, out_o), ("out_loc", out_k, out_l)]  # fmt: skip
+            # the per-channel FP8 fp8_per_channel form on the same cells (FP8R's numerics bar: no worse than it)
+            vcmp, (vnm, vmg) = pc_cells(r, Lw, fbuf_k, pooled_r, unp_l, out_l, sig, ids_k, scores_k)
+            cmp += vcmp
+            if FP8R:
+                # (the arm's own weights) fp64 with the dequantized FP8 copies: the W8A16 GEMVs' implementation error alone
+                from sgl_amd_mono.muse_spark.fp8_quant import dequantize_fp8_rows, quantize_fp8_rows
+
+                wq_p = dequantize_fp8_rows(*quantize_fp8_rows(Lw.w_pool)).to(D)
+                wq_u = dequantize_fp8_rows(*quantize_fp8_rows(Lw.w_unpool)).to(D)
+                pq = r.x @ wq_p.T
+                xq = pq * torch.rsqrt(pq.pow(2).mean(-1, keepdim=True) + RMS_EPS) * Lw.xn_w.to(D)
+                cmp += [("pooled_q", pooled_k, pq), ("xin_q", xin_k, xq), ("unp_loc_q", unp_k, fbuf_k.to(D) @ wq_u.T)]
+                del wq_p, wq_u, pq, xq
+            for name, got, ref in cmp:
+                st = ref64.stats(got, ref)
+                e[name] = st["rel"]
+                e[name + "_cos"] = st["cos"]
+                if not st["finite"]:
+                    e["finite"] = False
+            e["pooled_bf16_floor"] = ref64.bf16_floor(pooled_r)
+            e.update(route_mism=nm, route_margin_max=max(mg) if mg else None,
+                     route_flips_tie=sum(m < TIE_TOL for m in mg), finite=e.get("finite", True))  # fmt: skip
+            e.update(pc_route_mism=vnm, pc_route_flips_tie=sum(m < TIE_TOL for m in vmg))
+            cells.append(e)
+        epoch[0] += 1
+    names = ("pooled", "xin", "unp_loc", "unp", "unp_own", "out", "out_own", "out_loc") + PC_NAMES + (
+        ("pooled_q", "xin_q", "unp_loc_q") if FP8R else ())
+    summ = {"n": len(cells), "finite": all(c["finite"] for c in cells),
+            **{f"{k}_mean": sum(c[k] for c in cells) / len(cells) for k in names},
+            **{f"{k}_max": max(c[k] for c in cells) for k in names},
+            "route_mism": sum(c["route_mism"] for c in cells),
+            "route_flips_tie": sum(c["route_flips_tie"] for c in cells),
+            "pc_route_mism": sum(c["pc_route_mism"] for c in cells),
+            "pc_route_flips_tie": sum(c["pc_route_flips_tie"] for c in cells),
+            "fp8r": int(FP8R), "unp_full": int(ffn.UNP_FULL)}  # fmt: skip
+    return {"errs": _errs(epoch), "routing_equal": True, "checks": {}, "same_on_ranks": {}, "finite": summ["finite"],
+            "judgem": summ, "judgem_cells": cells, "in_digest": dig.hexdigest()[:16]}  # fmt: skip
 
 
 def _leaf_check(C, rank):
@@ -1359,7 +1574,9 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
     _knob_echo(rank)
     ql = 8
     pshard = os.environ.get("MUSE_PSHARD", "1") == "1" and not FOLD  # the pooler row-sharded (npes 4 and 8)
+    assert not (FP8R and pshard), "SGLANG_AMD_MONO_MUSE_FP8R: the replicated pooler (MUSE_PSHARD=0)"
     deadline = float(os.environ.get("MUSE_DEADLINE_S", "5"))
+    KEEP_CKPT[0] = which == "judgem"
     t0 = time.time()
     C = Chain(rank, dev, S, ql, ctx, clone_experts=which == "bench")
     if BUDDY:
@@ -1441,6 +1658,10 @@ def _worker_body(rank, which, S, ctx, q, form="layer"):
                 res["checks"].update({f"b1_{n}": _diff(b[n], c[n], 0.0) for n in b if n != "ids"})
         elif which == "judge":
             res.update(_judge(K, C, epoch, stream, pshard))
+        elif which == "judgem":
+            res.update(_judge_moe(K, C, epoch, stream, pshard))
+        elif which == "judgeq":
+            res.update(_judge_qkv(K, C, epoch, stream, pshard))
         elif which == "bench":
             res.update(_bench(K, C, epoch, form, pshard))
             # the chain's last layer's picks (each row's sorted ids): arms on the same seeds route alike unless their logits
@@ -1671,7 +1892,8 @@ def report(res):
         cells = " ".join(
             f"{n}:{'ok' if ok else 'BAD'}({ex:.0%},{err:.2g})" for n, (err, ex, ok) in d.get("checks", {}).items()
         )
-        extra = {k: v for k, v in d.items() if k not in ("checks", "rank", "error", "trace", "judge_cells", "judge_vr", "judge_vr1")}
+        extra = {k: v for k, v in d.items() if k not in ("checks", "rank", "error", "trace", "judge_cells", "judge_vr", "judge_vr1",
+                                                         "judgem", "judgem_cells", "judgeq", "judgeq_cells")}  # fmt: skip
         print(f"rank {d['rank']}: {extra} | {cells}")
         if "judge" in d:  # one line a rank for the arms' comparison, then every (seed, layer) cell
             import json
@@ -1682,6 +1904,18 @@ def report(res):
                     print(f"{k.upper()} rank {d['rank']} {d['in_digest']} {json.dumps(d[k])}")
             for c in d["judge_cells"]:
                 print(f"   JCELL {json.dumps(c)}")
+        if "judgem" in d:  # (``judgem``) one summary line a rank, then every (seed, layer) cell
+            import json
+
+            print(f"JUDGEM rank {d['rank']} {d['in_digest']} {json.dumps(d['judgem'])}")
+            for c in d["judgem_cells"]:
+                print(f"   JMCELL {json.dumps(c)}")
+        if "judgeq" in d:  # (``judgeq``) one summary line a rank, then every (seed, layer) cell
+            import json
+
+            print(f"JUDGEQ rank {d['rank']} {d['in_digest']} {json.dumps(d['judgeq'])}")
+            for c in d["judgeq_cells"]:
+                print(f"   JQCELL {json.dumps(c)}")
         for name, st in d.get("trace", {}).items():
             print(f"   {name}: " + " ".join(f"s{i}={p}/{m}({n})" for i, (p, m, n) in st.items()))
 

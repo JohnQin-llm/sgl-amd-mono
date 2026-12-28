@@ -133,9 +133,11 @@ def _one_ulp_fp8(got, ref, what):
     ],
 )
 def test_k1_matches_the_fused_kernel_math(rows, rope, swa, slot64):
+    from sgl_amd_mono.muse_spark import fp8_quant as fq
     from sgl_amd_mono.muse_spark.gfx1250.config import (
         HEAD_DIM,
         HIDDEN,
+        K1W,
         KV_K,
         LOCAL_KV_HEADS,
         MAX_TOKENS,
@@ -143,13 +145,18 @@ def test_k1_matches_the_fused_kernel_math(rows, rope, swa, slot64):
         QKVG_ROWS,
     )
     from sgl_amd_mono.muse_spark.gfx1250.layer import K1Build, build_k1
-    from sgl_amd_mono.muse_spark.gfx1250.layout import k1_scratch_layout, scratch_bytes
+    from sgl_amd_mono.muse_spark.gfx1250.layout import K_PER_WAVE, k1_scratch_layout, scratch_bytes
 
     torch.manual_seed(rows)
     dev = torch.device("cuda")
     bf = torch.bfloat16
     x = torch.randn(rows, HIDDEN, device=dev).to(bf)
     w = (torch.randn(QKVG_ROWS, HIDDEN, device=dev) * 0.02).to(bf)
+    w_k = w  # the weight K1 reads: the runner's copy under SGLANG_AMD_MONO_MUSE_FP8QKV
+    if K1W:
+        w_k = fq.pack_fp8_qkv_gfx1250(w, slice_k=K_PER_WAVE)
+    if K1W == 2:  # FP8QKV: the reference on the codes' values, the GEMV's error apart from the weights' quantization
+        w = fq.dequantize_fp8_rows(*fq.quantize_fp8_rows(w))
     cos_sin = _cos_sin(dev)
     positions = torch.randint(0, POSITIONS, (rows,), device=dev, dtype=torch.int64)
     full = torch.randperm(SLOTS, device=dev)[:rows]
@@ -171,7 +178,7 @@ def test_k1_matches_the_fused_kernel_math(rows, rope, swa, slot64):
     launch = build_k1(K1Build(tokens=rows))
     for step in range(2):  # the second step's tags differ from the first's
         launch(
-            x.data_ptr(), w.data_ptr(), cos_sin.data_ptr(), positions.data_ptr(),
+            x.data_ptr(), w_k.data_ptr(), cos_sin.data_ptr(), positions.data_ptr(),
             slots.data_ptr(), swa_map.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
             q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(), scratch.data_ptr(),
             epoch.data_ptr(), 3, int(rope), int(swa), int(slot64), 1,

@@ -37,9 +37,11 @@ from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.muse_spark import TP
 from sgl_amd_mono.muse_spark.gfx1250.config import (
+    FP8R,
     HEAD_DIM,
     HIDDEN,
     INTER,
+    K1W,
     KV_K,
     LAYER_SLOTS,
     LOCAL_KV_HEADS,
@@ -52,6 +54,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     WINDOW,
 )
 from sgl_amd_mono.muse_spark.gfx1250.layout import (
+    K_PER_WAVE,
     TRACE_LAYERS,
     TRACE_SLOTS,
     k1_scratch_layout,
@@ -189,7 +192,8 @@ BUDDY_CHECK = os.environ.get("SGLANG_AMD_MONO_MUSE_K3_BUDDY_CHECK", "0") == "1"
 #     router weight loads;
 #   SGLANG_AMD_MONO_MUSE_K2_RW_EARLY (default 1 at every TP size; bit-identical to 0): the router weights' loads
 #     issued before the x wait.
-K2_RLOCAL = int(os.environ.get("SGLANG_AMD_MONO_MUSE_K2_RLOCAL", "0"))
+#   (config.FP8R sets 32: the replicated W8A16 pooler leaves no K2 round)
+K2_RLOCAL = 32 if FP8R else int(os.environ.get("SGLANG_AMD_MONO_MUSE_K2_RLOCAL", "0"))
 K2_RSKIP = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_RSKIP", "1") == "1"
 K2_RW_EARLY = os.environ.get("SGLANG_AMD_MONO_MUSE_K2_RW_EARLY", "1") == "1"
 assert K2_RLOCAL in (0, 16, 32), K2_RLOCAL
@@ -372,6 +376,51 @@ def kv_head_major_rows(t) -> int:
     return int(t.shape[0])
 
 
+class RouterKSync:
+    """(FP8R) Keeps K2's packed router copy in step with the live router. SGLang's expert placement permutes the
+    router's columns in place, so this callback (``register_post_placement``) re-packs the changed layers in place,
+    keeping the addresses that captured graphs use, and checks each against a fresh pack. ``sync()`` does the same for tests."""
+
+    refreshes = ("muse_fp8r_router",)  # (SGLang's stale-copy guard: the copy this callback refreshes)
+
+    def __init__(self, rank: int, log: bool = True):
+        self.rank = rank
+        self.log = log
+        self.layers = {}  # i -> [router Parameter, packed copy, version]
+        self.checks = []  # (layer, was stale, fresh-equal) a re-pack
+
+    def track(self, i: int, router_param, out) -> None:
+        self.layers[i] = [router_param, out, router_param._version]
+
+    def on_placement(self, *_args, **_kw) -> list:
+        return self.sync()
+
+    __call__ = on_placement
+
+    def sync(self) -> list:
+        from sgl_amd_mono.muse_spark.fp8_quant import pack_router_gfx1250
+
+        done = []
+        for i, e in self.layers.items():
+            p, out, ver = e
+            if p._version == ver:
+                continue
+            with torch.no_grad():
+                fresh = pack_router_gfx1250(p.detach().float())
+                stale = not torch.equal(out, fresh)
+                out.copy_(fresh)
+                ok = torch.equal(out, fresh)
+            self.checks.append((i, stale, ok))
+            if self.log:
+                print(f"[muse mono] FP8R rank {self.rank} layer {i}: packed router re-packed after placement "
+                      f"(was stale {stale}, fresh-equal {ok})", flush=True)  # fmt: skip
+            if not ok:
+                raise RuntimeError(f"Muse Spark FP8R layer {i}: the packed router differs from a fresh pack after re-pack")
+            e[2] = p._version
+            done.append(i)
+        return done
+
+
 class BuddySync:
     """Host: keeps K3's ring-buddy copies (rank r - 1's MXFP4 experts on rank r, ``MuseMonoRunner._load_buddy``) in
     step with SGLang's expert placement, which moves a layer's experts between slots and ranks in place
@@ -464,6 +513,10 @@ class MuseMonoRunner:
             if v.kind == "mxfp4"
         )
         self.pshard = self.use_kernels and PSHARD and npes in PSHARD_NPES and not self.fp8_dense
+        if FP8R and self.use_kernels:
+            self._fp8r_check_and_log()
+        # (FP8QKV) the packed qkv_proj copy of each covered layer, by layer id
+        self.k1_w = self._build_k1_weights() if K1W and self.use_kernels else {}
         self._k1_done = -1  # the layer whose K1 the previous merged launch ran
         self._plan: dict = {}
         self._compiled: dict = {}  # id(launch) -> (launch, its CompiledFunction): ``_go``
@@ -533,6 +586,59 @@ class MuseMonoRunner:
         if self.fold_kinds:
             self._build_fold()
 
+
+    def _fp8r_check_and_log(self) -> None:
+        """(FP8R) Check that every kernel layer has its packed W8A16 copies and the replicated form; rank 0 logs it."""
+        from sgl_amd_mono.muse_spark.gfx1250.stages import ffn
+
+        if not self.fp8_dense:
+            raise RuntimeError("Muse Spark SGLANG_AMD_MONO_MUSE_FP8R=1: a kernel layer without its FP8 pooler / unpooler copy")
+        assert not self.pshard and ffn.UNP_FULL and not ffn.K3_UP3 and K2_RLOCAL in (16, 32), (
+            self.pshard, ffn.UNP_FULL, ffn.K3_UP3, K2_RLOCAL)  # fmt: skip
+        # K2 reads the router's packed copy (``_router_w``): keep it current across SGLang's expert placement
+        try:
+            from sglang.srt.rocm_muse_spark.expert_placement import register_post_placement
+        except ImportError as exc:
+            raise RuntimeError(
+                "Muse Spark SGLANG_AMD_MONO_MUSE_FP8R=1: SGLang has no expert_placement.register_post_placement "
+                "(the packed router's post-placement re-pack)"
+            ) from exc
+        self.router_k_sync = RouterKSync(self.rank)
+        for i, L in enumerate(self.views):
+            if L.w_router_k is None:
+                continue
+            router = self.modules[i].mlp.router.weight
+            if router.data_ptr() != L.w_router.data_ptr():
+                raise RuntimeError(f"Muse Spark layer {i}: the kernels' router is not the module's router Parameter")
+            self.router_k_sync.track(i, router, L.w_router_k)
+        register_post_placement(self.router_k_sync)  # (callable; ``refreshes`` names the copy for SGLang's guard)
+        if self.rank == 0:
+            nbytes = sum(
+                v.w_pool_fp8.numel() * v.w_pool_fp8.element_size() + v.w_unpool_fp8.numel() * v.w_unpool_fp8.element_size()
+                for v in self.views
+                if v.w_pool_fp8 is not None
+            )  # fmt: skip
+            print(
+                f"[muse mono] FP8R: pooler + unpooler W8A16 replicated (PSHARD off, RLOCAL {K2_RLOCAL}, UNP_FULL), "
+                f"+{nbytes / 2**30:.2f} GiB of FP8 copies; packed router post-placement sync registered "
+                f"({len(self.router_k_sync.layers)} layers)",
+                flush=True,
+            )
+
+    def _build_k1_weights(self) -> dict:
+        """(config.FP8QKV) Every covered layer's qkv_proj as E4M3 blocks and fp32 row scales, made once at load."""
+        from sgl_amd_mono.muse_spark import fp8_quant as fq
+
+        with torch.no_grad():
+            out = {L.layer_id: fq.pack_fp8_qkv_gfx1250(L.w_qkvg, slice_k=K_PER_WAVE) for i, L in enumerate(self.views) if i in self.covered}
+        if self.rank == 0:
+            nbytes = sum(t.numel() * t.element_size() for t in out.values())
+            print(f"[muse mono] FP8QKV: K1's qkv_proj W8A16 (E4M3, a scale a row), {len(out)} layers, +{nbytes / 2**30:.2f} GiB of copies", flush=True)
+        return out
+
+    def _k1_w(self, L):
+        """The qkv_proj weight K1 reads for layer view ``L``: its K1W copy (``_build_k1_weights``), else the model's."""
+        return self.k1_w[L.layer_id] if K1W else L.w_qkvg
 
     def _build_fold(self) -> None:
         """(FOLD_KINDS) At load: the fold weights of every covered MXFP4 layer of a fold kind (a copy each, composed
@@ -736,7 +842,7 @@ class MuseMonoRunner:
             none = torch.full((rows,), -1, dtype=torch.int64, device=dev)
             self._go(
                 self.k1_kernel(rows),
-                _ptr(x), _ptr(L.w_qkvg), _ptr(cos_sin), _ptr(pos), _ptr(none), _ptr(m),
+                _ptr(x), _ptr(self._k1_w(L)), _ptr(cos_sin), _ptr(pos), _ptr(none), _ptr(m),
                 k_cache, v_cache, _ptr(q), _ptr(k), _ptr(v), _ptr(g),
                 _ptr(scratch), _ptr(epoch), i0, 0, int(is_swa), 1, int(m.dtype == torch.int64), stream=cur,
             )  # fmt: skip
@@ -1116,6 +1222,12 @@ class MuseMonoRunner:
         launch's waits never complete at TP 8 -- under investigation; 32 / 64 rows keep the
         replicated pooler)."""
         return self.pshard and rows <= 16
+
+    def _router_w(self, i: int):
+        """Layer i's router for K2: under FP8R its packed copy (``fp8_quant.pack_router_gfx1250``: every FP8R K2 build
+        reads that layout), else the model's weight."""
+        L = self.views[i]
+        return L.w_router_k if self.fp8_dense else L.w_router
 
     def _pool_w(self, i: int, rows: int):
         """Layer i's pooler for K2: the rank's row slice (sharded: a view of the model's weight), or the weight."""
@@ -1729,7 +1841,7 @@ class MuseMonoRunner:
         if self._k1_done != i:  # else the previous merged launch ran this layer's K1
             self._go(
                 self.k1_kernel(rows),
-                _ptr(attn_input), _ptr(L.w_qkvg), _ptr(cos_sin), _ptr(positions), _ptr(slots), _ptr(m),
+                _ptr(attn_input), _ptr(self._k1_w(L)), _ptr(cos_sin), _ptr(positions), _ptr(slots), _ptr(m),
                 k_cache, v_cache, _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
                 _ptr(self.scratch_k1), _ptr(self.epoch), i, int(L.use_rope), int(is_swa),
                 int(slots.dtype == torch.int64), int(m.dtype == torch.int64), stream=cur,
@@ -1767,12 +1879,12 @@ class MuseMonoRunner:
                 kern,
                 _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
                 _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta), _ptr(L.pre_w),
-                _ptr(L.w_router), _ptr(self.fold_w[i]) if fold else aux_at, _ptr(L.bias),
+                _ptr(L.w_router) if fold else _ptr(self._router_w(i)), _ptr(self.fold_w[i]) if fold else aux_at, _ptr(L.bias),
                 _ptr(L.w_pool) if fold else _ptr(self._pool_w(i, rows)), _ptr(L.xn_w),
                 _ptr(self.ids), _ptr(self.scores), _ptr(self.xin), _ptr(self.scratch_k2),
                 int(self.modules[i].mlp.local_expert_start), *self._experts(i), _ptr(L.pen_w), _ptr(L.pfw), _ptr(L.alpha2), _ptr(L.beta2), _ptr(L.npw),
                 _ptr(L.w_unpool_fp8 if self.fp8_dense else L.w_unpool), _ptr(self.attn_in), _ptr(self.scratch_k3),
-                _ptr(L1.w_qkvg), _ptr(cos_sin1), _ptr(positions), _ptr(slots), _ptr(m), k_cache1,
+                _ptr(self._k1_w(L1)), _ptr(cos_sin1), _ptr(positions), _ptr(slots), _ptr(m), k_cache1,
                 v_cache1, _ptr(self.k), _ptr(self.v), _ptr(self.scratch_k1), int(L1.use_rope),
                 int(is_swa1), int(slots.dtype == torch.int64), int(m.dtype == torch.int64),
                 self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i,
@@ -1831,7 +1943,7 @@ class MuseMonoRunner:
         self._go(
             self.k2_kernel(rows),
             _ptr(self.o), _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta),
-            _ptr(L.pre_w), _ptr(L.w_router), 0, _ptr(L.bias), _ptr(self._pool_w(i, rows)),
+            _ptr(L.pre_w), _ptr(self._router_w(i)), 0, _ptr(L.bias), _ptr(self._pool_w(i, rows)),
             _ptr(L.xn_w), _ptr(self.ids), _ptr(self.scores), _ptr(self.xin), _ptr(self.scratch_k2),
             self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i, stream=cur,
         )  # fmt: skip
@@ -1959,7 +2071,7 @@ class MuseMonoRunner:
                         "alpha": _ptr(L.alpha),
                         "beta": _ptr(L.beta),
                         "pre_w": _ptr(L.pre_w),
-                        "w_router": _ptr(L.w_router),
+                        "w_router": _ptr(self._router_w(i)),
                         "bias": _ptr(L.bias),
                         "w_pool": _ptr(w_pool),
                         "xn_w": _ptr(L.xn_w),
@@ -1975,7 +2087,7 @@ class MuseMonoRunner:
                         "w_unpool": _ptr(
                             L.w_unpool_fp8 if self.fp8_dense else L.w_unpool
                         ),
-                        "w1": _ptr(L1.w_qkvg),
+                        "w1": _ptr(self._k1_w(L1)),
                         "cos_sin1": _ptr(cos_sin1),
                         "k_cache1": k_cache1,
                         "v_cache1": v_cache1,
@@ -2054,7 +2166,7 @@ class MuseMonoRunner:
             cos_sin0 = L0.cos_sin if L0.cos_sin is not None else self.any_cos_sin
             self._go(
                 self.k1_kernel(rows),
-                _ptr(attn_input), _ptr(L0.w_qkvg), _ptr(cos_sin0), _ptr(positions), _ptr(slots), _ptr(m),
+                _ptr(attn_input), _ptr(self._k1_w(L0)), _ptr(cos_sin0), _ptr(positions), _ptr(slots), _ptr(m),
                 k_cache0, v_cache0, _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
                 _ptr(self.scratch_k1), _ptr(self.epoch), start, int(L0.use_rope), int(is_swa0),
                 int(slots.dtype == torch.int64), int(m.dtype == torch.int64), stream=cur,

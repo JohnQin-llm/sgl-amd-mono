@@ -69,6 +69,7 @@ from sgl_amd_mono.common.ops import (
     bf16_pair,
     bf16_round,
     butterfly,
+    fp8_words_to_bf16_pk8,
     fresh,
     hw_rsq,
     lane_gather,
@@ -83,8 +84,9 @@ from sgl_amd_mono.common.ops import (
     wmma_bf16,
 )
 from sgl_amd_mono.common.plan import BLOCKS, PAIR_BYTES, THREADS, WAVES, cdiv, pair_layout
-from sgl_amd_mono.common.sync import POLL_MAX, Addr, Mailbox, _spin, preg, shift
+from sgl_amd_mono.common.sync import MASK_OOB, POLL_MAX, Addr, Mailbox, _spin, preg, shift
 from sgl_amd_mono.muse_spark.gfx1250.config import (
+    FP8R,
     LAYERS,
     TP,
     EXPERTS,
@@ -155,7 +157,8 @@ RSAG = os.environ.get("SGLANG_AMD_MONO_RSAG3", "0") == "1"
 # task prefetch the unpooler into GL2 while the fin tasks wait for the ranks' partials, once every fin task saw
 # its token's y rows (``k3_pflag``: the rank's dn reads are over).
 # (lane VXKT V1 tree: replicated unpool on by default at TP4; SGLANG_AMD_MONO_UNP_FULL=0 is the AG form)
-UNP_FULL = os.environ.get("SGLANG_AMD_MONO_UNP_FULL", "1" if TP == 4 else "0") == "1"
+# (config.FP8R sets it: the W8A16 unpooler is replicated)
+UNP_FULL = FP8R or os.environ.get("SGLANG_AMD_MONO_UNP_FULL", "1" if TP == 4 else "0") == "1"
 # SGLANG_AMD_MONO_K3_FINV (TP4; default 0): the unpool CTAs read the experts' all-reduce result (``k3_fbuf``: every
 # unpool CTA all of it, 64 KB at 8 rows) as plain loads after wave 0 drops the CTA's cached lines below device scope
 # (``inv_dev``), instead of device-scope loads.
@@ -471,6 +474,32 @@ K3_SPAD = int(os.environ.get("SGLANG_AMD_MONO_K3_SPAD", "0")) if TP == 4 else 0
 assert K3_WPAD % 256 == 0 and K3_SPAD % 256 == 0, (K3_WPAD, K3_SPAD)
 assert not (K3_SENT & 1 and RSAG), "RSAG3's owner pushes and polls tagged pairs"
 assert not (K3_SENT & 2 and UNP_FULL), "UNP_FULL pushes no unpooled rows"
+# (FP8R) the W8A16 unpooler uses UNP_FULL's register-load form on every CTA
+assert not FP8R or (UNP_FULL and not K3_UP3 and not PF_UNP), (
+    "SGLANG_AMD_MONO_MUSE_FP8R: SGLANG_AMD_MONO_UNP_FULL=1 without K3_UP3 / PF_UNP", UNP_FULL, K3_UP3, PF_UNP,
+)
+# W8A16 unpooler forms, each bitwise against the plain form (same weights, rows, sums and order):
+#   BPRE: a boundary CTA issues its own loads with the unpooler's first weights, before the fin flags' wait.
+#   STE: a boundary CTA stages its fp32 stream in ``xcol`` (``STE_OFF``) after its WMMAs.
+#   FUSE: a CTA's two jobs share one pass over the staged rows (``unp_fused``), one push round.
+#   PIPE (8 tokens): row copies in WMMA step order; each step pair waits for its own copies only.
+#   PFB: the fin CTAs also store the fin result in PIPE's copy order (``k3_fbufp``), 512 contiguous bytes a copy.
+STE_OFF = 8 * (MOE_HIDDEN // 2 + 4)  # (STE) the stream's first float in xcol: past 8 staged rows (UNP_PITCH each)
+
+
+def pipe_on(tokens: int) -> bool:
+    """(PIPE) the rows' copies in WMMA step order (8 tokens a pass)."""
+    return all((unp_tokens(tokens) == 8, WAVE == 32, not (K3_FCHUNK and not UNP_FULL), MOE_HIDDEN // WAVES == 32 * UNP_STEPS, UNP_STEPS % 2 == 0))  # fmt: skip
+
+
+def pfb_on(tokens: int, b: dict, fp8: bool) -> bool:
+    """(PFB) Whether the fin CTAs also store the fin result in PIPE's copy order (``k3_fbufp``)."""
+    return all((FP8R, K3_FREP == 1, not K3_FSYM, not b.get("drf", False), pipe_on(tokens), unp_fuse_on(b, fp8)))  # fmt: skip
+
+
+def unp_fuse_on(b: dict, fp8: bool) -> bool:
+    """(FUSE) the CTA's two jobs in one pass: two one-pass fp8 jobs, job 1's wave tiles in xcol."""
+    return all((fp8, b["ku"] == 2, b["unp_passes"] == 1, K3_PUBXP == 1, not K3_UROT, k3_lds_floats()["xcol"] >= RED_SLOT_FLOATS))  # fmt: skip
 
 # ---------------------------------------------------------------- the plan
 COLS = MAX_TOKENS  # picking columns an expert can have: a token picks it at most once
@@ -700,7 +729,9 @@ def k3_scratch_layout() -> dict:
         # (K3_LEAF = 3, trace builds) the combiners' cycle stamps, [layer % TRACE_LAYERS][w][LEAF_TS] int64
         + ([("k3_leaft", TRACE_LAYERS * LEAF_GROUPS * LEAF_TS)] if K3_LEAF == 3 else [])
         # (layout.BND2) a token's flag (FLAG_STRIDE pairs apart): its second bnd copy has read the old stream (``res``)
-        + ([("k3_bnd2f", MAX_TOKENS * FLAG_STRIDE)] if BND2 else []),
+        + ([("k3_bnd2f", MAX_TOKENS * FLAG_STRIDE)] if BND2 else [])
+        # (PFB) the fin result for 8 tokens in PIPE's copy order (last: no other region moves)
+        + ([("k3_fbufp", 8 * MOE_HIDDEN // 4)] if FP8R else []),
         align=256,
     )  # fmt: skip
 
@@ -1211,13 +1242,14 @@ def unp_gtask(c, k, before_fin=False):
     """CTA ``bid``'s k-th unpool job: (its index among the rank's jobs, its row tile of
     the unpooler, its token pass; outside the rank's jobs: the tile past the buffer, no
     traffic). ``UNP_FULL``: job bid + BLOCKS k of every row tile; ``before_fin``: a fin
-    CTA has none yet (its first job's weights go out after its fin task). (``K3_FDIE``: ``bid`` = the post-dn id.)"""
+    CTA has none yet (its first job's weights go out after its fin task; FP8R: FINE, it has its jobs). (``K3_FDIE``:
+    ``bid`` = the post-dn id.)"""
     b = c["bases"]
     bid = c.get("fbid", c["bid"])
     fin = (bid >= b["fin0"]) & (bid < b["unp0"])
     if UNP_FULL and not K3_UP3:
         job = bid + BLOCKS * k
-        if before_fin:
+        if before_fin and not FP8R:  # (FP8R: FINE, a fin CTA's weights go out before its fin task too)
             job = fin.select(fx.Int32(-1), job)
         live = (job >= 0) & (job < b["unp_jobs"])
         return (
@@ -1248,6 +1280,8 @@ def unp_w_loads(c, gtask):
     K 16 h .. of a 32-K step); in flight."""
     lane, wave = c["lane"], c["wave"]
     l16, h = lane % 16, lane // 16
+    if c.get("fp8_unpool", False):
+        return unp_w_loads8(c, gtask)
     r_u = rsrc(
         c["args"]["w_unpool"], HIDDEN * MOE_HIDDEN * 2
     )  # a tile past the last: zeros
@@ -1258,6 +1292,30 @@ def unp_w_loads(c, gtask):
         at = (row * MOE_HIDDEN + k0) // 2
         out.append(cat([ld4(r_u, at, CM_NT), ld4(r_u, at + 4, CM_NT)]))
     return out
+
+
+def unp_w_loads8(c, gtask):
+    """(FP8R) ``unp_w_loads`` on the packed W8A16 unpooler (``fp8_quant.pack_fp8_unpool_gfx1250``): a step's 16
+    codes in one 16 B load (512 contiguous bytes a wave), then this thread's two row scales. Tiles past the last read zeros."""
+    lane, wave, tid = c["lane"], c["wave"], c["tid"]
+    w_u = c["args"]["w_unpool"]
+    r_u = rsrc(w_u, HIDDEN * MOE_HIDDEN)
+    out = []
+    for kc in range(UNP_STEPS):
+        blk = (gtask * WAVES + wave) * UNP_STEPS + kc
+        out.append(ld4(r_u, blk * (WAVE * 4) + lane * 4, CM_NT))
+    r_s = rsrc(fx.Int64(w_u) + fx.Int64(HIDDEN * MOE_HIDDEN), HIDDEN * 4)
+    srow = gtask * UNP_ROWS + (tid % (UNP_ROWS // 2)) * 2
+    out.append(fx.Vector(bo.buffer_load(r_s, srow, vec_width=2, dtype=T.i32)))
+    return out
+
+
+def unp_wmma_a(c, w):
+    """An unpool step's WMMA A operand: the bf16 weights, or (FP8R) the 16 codes decoded to bf16 exactly."""
+    if c.get("fp8_unpool", False):
+        v = fx.Vector(w)
+        return fp8_words_to_bf16_pk8([v[j] for j in range(4)])  # (PK8: ``fp8_words_to_bf16``'s bits)
+    return fx.Vector(w).bitcast(fx.BFloat16)
 
 
 def unp_w_loads_steps(c, gtask, k0: int, k1: int):
@@ -5371,6 +5429,8 @@ def stage_fin(c, t, part):
     W, tid, lane, wave, red = c["W"], c["tid"], c["lane"], c["wave"], c["red"]
     put, put_bf, poll = c["put"], c["put_bf"], c["poll"]
     y_mb, ss_mb, fbuf, own_ffn = c["y"], c["ss"], c["fbuf"], c["own_ffn"]
+    pfb = pfb_on(c["S"], c["bases"], c.get("fp8_unpool", False))  # (read before the dynamic ifs)
+    fbufp = c["fbufp"] if pfb else None
     a = c["args"]
     rank = c["rank"]
     AP = c["ar_parts"]
@@ -5831,6 +5891,15 @@ def stage_fin(c, t, part):
                 )
             else:
                 bo.buffer_store(fx.Vector.from_elements(words, fx.Int32), r_f, rep * FBUF_REP_W + (t * MOE_HIDDEN + col) // 2, cache_modifier=cm_f)  # fmt: skip
+        if const_expr(pfb):
+            # (PFB) the same words in PIPE's copy order, [K slice][quarter][token][64]
+            kw, kk = col // (MOE_HIDDEN // WAVES), col % (MOE_HIDDEN // WAVES)
+            pix = ((kw * 4 + kk // 64) * 8 + t) * 64 + kk % 64
+            r_p = rsrc(fbufp.value)
+            if const_expr(PPT == 1):
+                bo.buffer_store(words[0], r_p, pix // 2, cache_modifier=cm_f)
+            else:
+                bo.buffer_store(fx.Vector.from_elements(words, fx.Int32), r_p, pix // 2, cache_modifier=cm_f)  # fmt: skip
     stamp(c, 17)  # every rank's partials arrived and summed (fin CTAs)
     if const_expr(idle):
         # only the active waves stored the result; a pushing wave does not wait for its cross-GPU stores here
@@ -5999,14 +6068,27 @@ def stage_fin_rearm(c, t, part):
 
 # ---------------------------------------------------------------- 4. unpool
 @flyc.jit
-def unp_push_first(c, live_k, t0, gtask, nt: int):
+def unp_push_first(c, live_k, t0, gtask, nt: int, sc=None, red=None, toff: int = 0):
     """An unpool job's rows (``red`` slot 0), the first push form: thread (token, row pair) stores its pair to
-    the ranks in turn (``UNP_FULL``: to this rank's own ``unpl``)."""
-    W, tid, red, put_bf = c["W"], c["tid"], c["red"], c["put_bf"]
-    if live_k & (tid < (UNP_ROWS // 2) * nt):
+    the ranks in turn (``UNP_FULL``: to this rank's own ``unpl``). ``sc`` (fp8_unpool): the pair's fp32 row scales
+    (i32 words, ``unp_w_loads8``), each row's fp32 sum over the waves times its scale before the bf16 rounding.
+    (FUSE) ``red``: the tiles' LDS (default ``c["red"]``); ``toff``: the first pushing thread."""
+    W, put_bf = c["W"], c["put_bf"]
+    tid = c["tid"] - toff if toff else c["tid"]
+    if const_expr(red is None):
+        red = c["red"]
+    if const_expr(toff):
+        go = live_k & (tid >= 0) & (tid < (UNP_ROWS // 2) * nt)
+    else:
+        go = live_k & (tid < (UNP_ROWS // 2) * nt)
+    if go:
         tk = tid // (UNP_ROWS // 2)
         rr = (tid % (UNP_ROWS // 2)) * 2
         v0, v1 = acc_pair(red, 0, rr, tk)
+        if const_expr(sc is not None):
+            scv = fx.Vector(sc)
+            v0 = v0 * fx.Int32(scv[0]).bitcast(fx.Float32)
+            v1 = v1 * fx.Int32(scv[1]).bitcast(fx.Float32)
         if const_expr(K3_UP3G):
             ix = (t0 + tk) * HIDDEN + gtask * UNP_ROWS + rr
             if (ix >= 0) & (ix + 2 <= MAX_TOKENS * HIDDEN):
@@ -6217,7 +6299,93 @@ def fchunk_stage(c, fbuf):
 
 
 @flyc.jit
-def stage_unpool(c, first_w):
+def unp_fused(c, first_w, second_w, fin, fbuf, pol_f, fch, finw=False, ste=None):
+    """(FUSE) ``stage_unpool``'s two one-pass jobs in one pass, with the same rows, weights, WMMAs and sums."""
+    S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    xcol = c["xcol"]
+    b = c["bases"]
+    h = lane // 16
+    nt = unp_tokens(S)
+    t0 = 0
+    tl = fx.min(lane % 16, nt - 1)
+    task0, gtask0, _ = unp_gtask(c, 0)
+    task1, gtask1, _ = unp_gtask(c, 1)
+    live0 = (task0 >= 0) & (task0 < b["unp_jobs"])
+    live1 = (task1 >= 0) & (task1 < b["unp_jobs"])
+    if const_expr(finw):
+        w0 = first_w  # (FINE: in registers before the fin flags)
+    else:
+        late = unp_w_loads(c, fin.select(gtask0, fx.Int32(UNP_TASKS)))
+        w0 = [bor(fx.Vector(x), fx.Vector(y)) for x, y in zip(first_w, late)]
+    pipe = all((nt == 8, WAVE == 32, not fch, MOE_HIDDEN // WAVES == 32 * UNP_STEPS, UNP_STEPS % 2 == 0))
+    pfb = pfb_on(S, b, True)
+    if const_expr(pipe):
+        # (PIPE) copy 2 q + g holds tokens 4 g .. 4 g + 3 of the wave's K quarter q (WMMA steps 2 q and 2 q + 1)
+        xa = lds_addr(xcol)
+        for r in range_constexpr(UNP_STEPS):
+            tq = (r % 2) * 4 + lane // 8
+            kk = wave * (MOE_HIDDEN // WAVES) + (r // 2) * 64 + (lane % 8) * 8
+            if const_expr(pfb):
+                # (PFB) [K slice][quarter][token][64]: 512 contiguous bytes a copy
+                src = c["fbufp"].value + fx.Int64(((wave * 4 + r // 2) * 8 + (r % 2) * 4) * 128 + lane * 16)
+            else:
+                src = fbuf + fx.Int64(tq * (MOE_HIDDEN * 2) + kk * 2)
+            async_copy16(src, xa + (tq * (UNP_PITCH * 4) + kk * 2), pol_f)
+    elif const_expr(not fch):
+        NRD = nt * (MOE_HIDDEN // 8) // THREADS  # rounds: a row each
+        for i in range_constexpr(NRD):
+            lds_dma_16(
+                fbuf + fx.Int64((t0 + i) * (MOE_HIDDEN * 2)),
+                xcol + (i * UNP_PITCH + wave * WAVE * 4),
+                tid * 16,
+                pol_f,
+            )
+    stamp(c, 20)  # (trace builds) the first job's row copies issued
+    if const_expr(second_w is not None and finw):
+        w1 = second_w
+    elif const_expr(second_w is not None):
+        late2 = unp_w_loads(c, fin.select(gtask1, fx.Int32(UNP_TASKS)))
+        w1 = [bor(fx.Vector(x), fx.Vector(y)) for x, y in zip(second_w, late2)]
+    else:
+        w1 = unp_w_loads(c, gtask1)
+    stamp(c, 21)  # (trace builds) the next job's weight loads issued
+    if const_expr(not pipe):
+        wait_lds_dma(0)
+        lds_barrier()
+    stamp(c, 9)  # the first job's rows landed in LDS (PIPE: copies only issued)
+    acc0 = fx.Vector.filled(ACC, 0.0, fx.Float32)
+    acc1 = fx.Vector.filled(ACC, 0.0, fx.Float32)
+    for kc in range_constexpr(UNP_STEPS):
+        if const_expr(pipe and kc % 2 == 0):
+            wait_lds_dma(UNP_STEPS - 2 - kc)  # this step pair's two copies landed (they complete in issue order)
+        k0 = wave * (MOE_HIDDEN // WAVES) + kc * 32 + 16 * h
+        at = xcol + (tl * UNP_PITCH + k0 // 2)
+        bv = cat([fx.ptr_load(at, result_type=_v(4)), fx.ptr_load(at + 4, result_type=_v(4))]).bitcast(fx.BFloat16)
+        acc0 = wmma_bf16(unp_wmma_a(c, w0[kc]), bv, acc0)
+        acc1 = wmma_bf16(unp_wmma_a(c, w1[kc]), bv, acc1)
+    tile_store(c, 0, acc0)
+    lds_barrier()  # every wave's WMMAs have read the rows: xcol takes job 1's tiles
+    fx.ptr_store(acc1, xcol + red_at(0, wave, lane))
+    lds_barrier()
+    if const_expr(ste is not None):
+        # (STE) a boundary CTA: token t's fp32 stream into xcol from STE_OFF, in the row's layout
+        is_b, tb = ste
+        if is_b:
+            sa = lds_addr(xcol) + STE_OFF * 4
+            for i in range_constexpr(BND_ELEMS // 4):
+                off = wave * (WAVE * BND_ELEMS) + i * (4 * WAVE) + lane * 4
+                async_copy16(fx.Int64(c["args"]["res"]) + fx.Int64((tb * HIDDEN + off) * 4), sa + off * 4, CM_DEV)
+    stamp(c, 10)  # the first job's WMMAs done
+    unp_push_first(c, live0, t0, gtask0, nt, w0[UNP_STEPS])
+    unp_push_first(c, live1, t0, gtask1, nt, w1[UNP_STEPS], red=xcol, toff=(UNP_ROWS // 2) * nt)
+    lds_barrier()
+    stamp(c, 11)  # the first job's rows pushed
+    trace_release(c)  # (trace builds) thread 0's pushes performed (rank 0's rows)
+    stamp(c, 26)
+
+
+@flyc.jit
+def stage_unpool(c, first_w, second_w=None, resp_bnd=None, resp_flags=None, ste_t=None):
     """This CTA's unpool jobs (``first_w``: the first's weights, issued before the
     fin flags' wait, which streams them): the summed rows are staged in LDS by async
     copies in passes of XS_LDS_MAX tokens, each pass's 16 x tokens bf16 sums pushed
@@ -6228,6 +6396,8 @@ def stage_unpool(c, first_w):
     b = c["bases"]
     AP, KU = c["ar_parts"], b["ku"]
     h = lane // 16
+    fp8 = c.get("fp8_unpool", False)  # (read before the dynamic ifs: a method call on c in one makes c branch state)
+    assert not fp8 or UNP_FULL, "fp8_unpool: UNP_FULL's own-row publish (unp_push_first)"
     fbuf = (c["fbs"] if K3_FSYM else c["fbuf"]).value
     if const_expr(K3_FREP > 1):
         fbuf = fbuf + fx.Int64(((c["bid"] // 8) % K3_FREP) * (FBUF_REP_W * 4))
@@ -6255,9 +6425,16 @@ def stage_unpool(c, first_w):
     fch = K3_FCHUNK and not UNP_FULL
     if const_expr(fch):
         assert b["unp_passes"] == 1 and K3_FREP == 1 and not (K3_FSYM or K3_FINV or K3_UROT), "K3_FCHUNK: one plain pass"
+    finw = all((fp8, UNP_FULL, not K3_UP3))  # (FINE) every CTA's weights went out before its fin stage: no late loads
     if live:
         if const_expr(fch):
             fchunk_stage(c, fbuf)
+        elif const_expr(resp_flags is not None):
+            # (BPRE, K2's stream flagged late) a bnd CTA polls the stream's flags with the fin flags
+            if resp_bnd:
+                poll_flags(site_c(c, K3_FFL_GAP), [(fflag, S * AP)] + resp_flags)
+            else:
+                poll_flags(site_c(c, K3_FFL_GAP), [(fflag, S * AP)])
         else:
             poll_flags(site_c(c, K3_FFL_GAP), [(fflag, S * AP)])
         stamp(c, 22)  # (trace builds) the fin flags' poll returned (before the invalidate)
@@ -6266,76 +6443,88 @@ def stage_unpool(c, first_w):
                 inv_dev()
             lds_barrier()
     stamp(c, 8)  # the fin flags arrived (unpool CTAs)
-    if live:
-        cur = first_w
-        if const_expr(UNP_FULL):
-            # a fin CTA's first job: its weights go out now (``first_w`` holds the dead tile's zeros there, and
-            # these loads read the dead tile on the other CTAs)
-            late = unp_w_loads(c, fin.select(unp_gtask(c, 0)[1], fx.Int32(UNP_TASKS)))
-            cur = [bor(fx.Vector(x), fx.Vector(y)) for x, y in zip(first_w, late)]
-        for k in range_constexpr(KU):
-            task, gtask, job_ps = unp_gtask(c, k)
-            live_k = (task >= 0) & (
-                task < b["unp_jobs"]
-            )  # a dead job computes on a clamped pass, publishes nothing
-            nt = unp_tokens(S)  # every served width is whole passes
-            t0 = fx.min(job_ps, b["unp_passes"] - 1) * nt
-            tl = fx.min(lane % 16, nt - 1)
-            # the pass's rows by async copies: round i is token t0 + i, 16 B a thread (one pass: staged once)
-            restage = k == 0 or b["unp_passes"] > 1
-            if const_expr(restage and not fch):
-                NRD = nt * (MOE_HIDDEN // 8) // THREADS  # rounds: a row each
-                for i in range_constexpr(NRD):
-                    ii = (fx.Int32(i) + (c["bid"] // 8)) % NRD if K3_UROT else i
-                    lds_dma_16(
-                        fbuf + fx.Int64((t0 + ii) * (MOE_HIDDEN * 2)),
-                        xcol + (ii * UNP_PITCH + wave * WAVE * 4),
-                        tid * 16,
-                        pol_f,
+    fuse = unp_fuse_on(b, fp8)
+    if const_expr(fuse):
+        if live:
+            unp_fused(c, first_w, second_w, fin, fbuf, pol_f, fch, finw, None if ste_t is None else (resp_bnd, ste_t))
+    else:
+        if live:
+            cur = first_w
+            if const_expr(UNP_FULL and not finw):
+                # a fin CTA issues its first job's weights now (other CTAs read the dead tile here)
+                late = unp_w_loads(c, fin.select(unp_gtask(c, 0)[1], fx.Int32(UNP_TASKS)))
+                cur = [bor(fx.Vector(x), fx.Vector(y)) for x, y in zip(first_w, late)]
+            for k in range_constexpr(KU):
+                task, gtask, job_ps = unp_gtask(c, k)
+                live_k = (task >= 0) & (
+                    task < b["unp_jobs"]
+                )  # a dead job computes on a clamped pass, publishes nothing
+                nt = unp_tokens(S)  # every served width is whole passes
+                t0 = fx.min(job_ps, b["unp_passes"] - 1) * nt
+                tl = fx.min(lane % 16, nt - 1)
+                # the pass's rows by async copies: round i is token t0 + i, 16 B a thread (one pass: staged once)
+                restage = k == 0 or b["unp_passes"] > 1
+                if const_expr(restage and not fch):
+                    NRD = nt * (MOE_HIDDEN // 8) // THREADS  # rounds: a row each
+                    for i in range_constexpr(NRD):
+                        ii = (fx.Int32(i) + (c["bid"] // 8)) % NRD if K3_UROT else i
+                        lds_dma_16(
+                            fbuf + fx.Int64((t0 + ii) * (MOE_HIDDEN * 2)),
+                            xcol + (ii * UNP_PITCH + wave * WAVE * 4),
+                            tid * 16,
+                            pol_f,
+                        )
+                if const_expr(k == 0):
+                    stamp(c, 20)  # (trace builds) the first job's row copies issued
+                if const_expr(k + 1 < KU and second_w is not None and k == 0 and finw):
+                    nxt = second_w  # (FINE: in registers before the fin flags)
+                elif const_expr(k + 1 < KU and second_w is not None and k == 0):
+                    # (WRES) a fin CTA issues the second job's weights now; the others issued them before the flags
+                    late2 = unp_w_loads(c, fin.select(unp_gtask(c, 1)[1], fx.Int32(UNP_TASKS)))
+                    nxt = [bor(fx.Vector(x), fx.Vector(y)) for x, y in zip(second_w, late2)]
+                elif const_expr(k + 1 < KU):
+                    nxt = unp_w_loads(c, unp_gtask(c, k + 1)[1])
+                if const_expr(k == 0):
+                    stamp(c, 21)  # (trace builds) the next job's weight loads issued
+                if const_expr(restage):
+                    wait_lds_dma(0)
+                    lds_barrier()
+                if const_expr(k == 0):
+                    stamp(c, 9)  # the first job's rows landed in LDS
+                acc = fx.Vector.filled(ACC, 0.0, fx.Float32)
+                for kc in range_constexpr(UNP_STEPS):
+                    k0 = wave * (MOE_HIDDEN // WAVES) + kc * 32 + 16 * h
+                    at = xcol + (tl * UNP_PITCH + k0 // 2)
+                    bv = cat(
+                        [
+                            fx.ptr_load(at, result_type=_v(4)),
+                            fx.ptr_load(at + 4, result_type=_v(4)),
+                        ]
                     )
-            if const_expr(k == 0):
-                stamp(c, 20)  # (trace builds) the first job's row copies issued
-            if const_expr(k + 1 < KU):
-                nxt = unp_w_loads(c, unp_gtask(c, k + 1)[1])
-            if const_expr(k == 0):
-                stamp(c, 21)  # (trace builds) the next job's weight loads issued
-            if const_expr(restage):
-                wait_lds_dma(0)
+                    acc = wmma_bf16(
+                        unp_wmma_a(c, cur[kc]),
+                        bv.bitcast(fx.BFloat16),
+                        acc,
+                    )
+                tile_store(c, 0, acc)
                 lds_barrier()
-            if const_expr(k == 0):
-                stamp(c, 9)  # the first job's rows landed in LDS
-            acc = fx.Vector.filled(ACC, 0.0, fx.Float32)
-            for kc in range_constexpr(UNP_STEPS):
-                k0 = wave * (MOE_HIDDEN // WAVES) + kc * 32 + 16 * h
-                at = xcol + (tl * UNP_PITCH + k0 // 2)
-                bv = cat(
-                    [
-                        fx.ptr_load(at, result_type=_v(4)),
-                        fx.ptr_load(at + 4, result_type=_v(4)),
-                    ]
-                )
-                acc = wmma_bf16(
-                    fx.Vector(cur[kc]).bitcast(fx.BFloat16),
-                    bv.bitcast(fx.BFloat16),
-                    acc,
-                )
-            tile_store(c, 0, acc)
-            lds_barrier()
-            if const_expr(k == 0):
-                stamp(c, 10)  # the first job's WMMAs done
-            # branch = bf16(the fp32 sum over the waves, in wave order): thread (token, row pair)
-            for r in range_constexpr(K3_PUBXP):  # (a repeat: the same words as tokens past the step's, unread)
-                if const_expr("unp" in PUSH_SET and W > 1 and not UNP_FULL):
-                    unp_push_all(c, live_k, t0 + r * S, gtask, nt)
-                else:
-                    unp_push_first(c, live_k, t0 + r * S, gtask, nt)
-            lds_barrier()
-            if const_expr(k == 0):
-                stamp(c, 11)  # the first job's rows pushed
-                trace_release(c)  # (trace builds) thread 0's pushes performed (rank 0's rows)
-                stamp(c, 26)
-            if const_expr(k + 1 < KU):
-                cur = nxt
+                if const_expr(k == 0):
+                    stamp(c, 10)  # the first job's WMMAs done
+                # branch = bf16(the fp32 sum over the waves, in wave order): thread (token, row pair)
+                for r in range_constexpr(K3_PUBXP):  # (a repeat: the same words as tokens past the step's, unread)
+                    if const_expr("unp" in PUSH_SET and W > 1 and not UNP_FULL):
+                        unp_push_all(c, live_k, t0 + r * S, gtask, nt)
+                    elif const_expr(fp8):
+                        unp_push_first(c, live_k, t0 + r * S, gtask, nt, cur[UNP_STEPS])  # (the row pair's scales)
+                    else:
+                        unp_push_first(c, live_k, t0 + r * S, gtask, nt)
+                lds_barrier()
+                if const_expr(k == 0):
+                    stamp(c, 11)  # the first job's rows pushed
+                    trace_release(c)  # (trace builds) thread 0's pushes performed (rank 0's rows)
+                    stamp(c, 26)
+                if const_expr(k + 1 < KU):
+                    cur = nxt
 
 
 NT_MOD = " th:TH_LOAD_NT"  # ``copy16_raw``'s modifier for ``CM_NT``
@@ -6644,7 +6833,53 @@ def stage_unpool3(c, w0, issued=False):
 
 # ---------------------------------------------------------------- 5. the boundary
 @flyc.jit
-def stage_bnd(c, t, x_flag=None, x_put=None, prim=None):
+def bnd_pre(c, t, live=None):
+    """Boundary task t's own loads (this thread's columns of pfw, alpha, beta, the fp32 stream and npw). Where ``live``
+    is not set, the offsets fall past the buffers: no traffic, zeros."""
+    a = c["args"]
+    e0 = c["tid"] * BND_ELEMS
+
+    def at(i):
+        return i if live is None else live.select(fx.Int32(i), fx.Int32(MASK_OOB // 4))
+
+    def rs(x):
+        return rsrc(x) if live is None else rsrc(x, MASK_OOB)
+
+    fw_w = [ld4(rs(a["pfw"]), at(e0 // 2 + 4 * i)) for i in range(2)]
+    al = [fx.Vector(bo.buffer_load(rs(a["alpha"]), at(e0 + 4 * i), vec_width=4, dtype=T.f32)) for i in range(4)]  # fmt: skip
+    be = [fx.Vector(bo.buffer_load(rs(a["beta"]), at(e0 + 4 * i), vec_width=4, dtype=T.f32)) for i in range(4)]  # fmt: skip
+    st = [fx.Vector(bo.buffer_load(rs(a["res"]), at(t * HIDDEN + e0 + 4 * i), vec_width=4, dtype=T.f32, cache_modifier=CM_DEV)) for i in range(4)]  # fmt: skip
+    nw_w = [ld4(rs(a["npw"]), at(e0 // 2 + 4 * i)) for i in range(2)]
+    return fw_w, al, be, st, nw_w
+
+
+def bnd_pre_nost(c, live):
+    """``bnd_pre`` without the fp32 stream, which ``stage_bnd`` loads after its flags (``bnd_st``)."""
+    a = c["args"]
+    e0 = c["tid"] * BND_ELEMS
+
+    def at(i):
+        return live.select(fx.Int32(i), fx.Int32(MASK_OOB // 4))
+
+    def rs(x):
+        return rsrc(x, MASK_OOB)
+
+    fw_w = [ld4(rs(a["pfw"]), at(e0 // 2 + 4 * i)) for i in range(2)]
+    al = [fx.Vector(bo.buffer_load(rs(a["alpha"]), at(e0 + 4 * i), vec_width=4, dtype=T.f32)) for i in range(4)]  # fmt: skip
+    be = [fx.Vector(bo.buffer_load(rs(a["beta"]), at(e0 + 4 * i), vec_width=4, dtype=T.f32)) for i in range(4)]  # fmt: skip
+    nw_w = [ld4(rs(a["npw"]), at(e0 // 2 + 4 * i)) for i in range(2)]
+    return fw_w, al, be, None, nw_w
+
+
+def bnd_st(c, t):
+    """bnd task t's fp32 stream columns (``bnd_pre``'s ``st``: device scope)."""
+    a = c["args"]
+    e0 = c["tid"] * BND_ELEMS
+    return [fx.Vector(bo.buffer_load(rsrc(a["res"]), t * HIDDEN + e0 + 4 * i, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV)) for i in range(4)]  # fmt: skip
+
+
+@flyc.jit
+def stage_bnd(c, t, x_flag=None, x_put=None, prim=None, pre=None, st_lds=False):
     """(``prim``, layout.BND2: the task's usual CTA, else its second copy on the other die; both store only their own
     die's sentinel x copy, the usual one alone attn_out / res / aux.)
     bnd task t: the token's whole unpooled row (16 elements a thread, from every
@@ -6662,11 +6897,19 @@ def stage_bnd(c, t, x_flag=None, x_put=None, prim=None):
     )  # UNP_FULL: this rank's own whole rows (device scope)
     a = c["args"]
     e0 = tid * BND_ELEMS
-    fw_w = [ld4(rsrc(a["pfw"]), e0 // 2 + 4 * i) for i in range(2)]
-    al = [fx.Vector(bo.buffer_load(rsrc(a["alpha"]), e0 + 4 * i, vec_width=4, dtype=T.f32)) for i in range(4)]  # fmt: skip
-    be = [fx.Vector(bo.buffer_load(rsrc(a["beta"]), e0 + 4 * i, vec_width=4, dtype=T.f32)) for i in range(4)]  # fmt: skip
-    st = [fx.Vector(bo.buffer_load(rsrc(a["res"]), t * HIDDEN + e0 + 4 * i, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV)) for i in range(4)]  # fmt: skip
-    nw_w = [ld4(rsrc(a["npw"]), e0 // 2 + 4 * i) for i in range(2)]
+    stamp(c, 40)  # (trace builds) the bnd task starts
+    if const_expr(pre is None):
+        fw_w, al, be, st, nw_w = bnd_pre(c, t)
+    else:
+        fw_w, al, be, st, nw_w = pre  # (BPRE: issued ahead of the fin flags' wait)
+        if const_expr(st is None and st_lds):
+            # (STE) the stream, copied into xcol by the fused unpool
+            wait_lds_dma(0)
+            sl = c["xcol"] + (STE_OFF + e0)
+            st = [fx.Vector(fx.ptr_load(sl + 4 * i, result_type=_v(4))) for i in range(4)]
+        elif const_expr(st is None):
+            st = bnd_st(c, t)  # (the stream's flags were polled with the fin flags)
+    stamp(c, 41)  # (trace builds) the bnd's own loads issued (its poll next)
     # (K3_BND_LATE: the re-arms after x's stores, before the task's last release; the K1_XDAF form only)
     late = K3_BND_LATE and K1_XDAF > 0 and x_flag is not None
     if const_expr(K3_SENT & 2 and late):
@@ -6903,6 +7146,7 @@ def run_k3(
     AP = c["ar_parts"]
     yd_fin = c.get("yd", False)  # (K3_YD's fin form; read here: no ``c.get`` inside the traced fin branches)
     bx = c.get("bx", False)  # (layout.BX: set by ``layer.build_layer`` on a merged launch's K3 with a next K1)
+    fp8u = c.get("fp8_unpool", False)  # (K3Build.fp8_unpool)
     stamp(c, 0)
     if const_expr(c.get("buddy", False)):
         # the buddy copies' addresses: this layer's row of ``k3_budtab`` (plain loads: the host wrote it)
@@ -7034,6 +7278,12 @@ def run_k3(
         (stage_dn2 if K3_SLOTS == 2 else stage_dn)(c, n_tiles, dn_first)
     stamp(c, 4)  # this CTA's dn items done
     drf = b.get("drf", False)
+    # (BPRE) a boundary CTA's own loads go out with the unpooler's first weights
+    bnd_plain = not any((bx, drf, BND2 and x_flag is not None))
+    bpre_on = all((fp8u, UNP_FULL, not K3_UP3J2, not K3_UP3, bnd_plain))
+    resp_on = bpre_on and late_res
+    # (STE) the bnd CTAs' stream staged in xcol by the fused unpool
+    ste_on = all((resp_on, unp_fuse_on(b, fp8u), k3_lds_floats()["xcol"] >= STE_OFF + BND_ELEMS * THREADS))
     if const_expr(K3_FDIE):
         # (K3_FDIE) the fin / unpool / bnd roles by die: every role test below takes the post-dn id
         assert not (drf or UNP_FULL or K3_UP3 or yd_fin), "K3_FDIE: the UNP_FULL=0 stage_fin / stage_unpool form"
@@ -7170,14 +7420,35 @@ def run_k3(
             lds_barrier()  # every wave's dn items streamed before any of the unpooler's loads (``K3_UNPW_BAR``)
             stamp(c, 25)  # (trace builds) every wave's dn items done
         first_w = unp_w_loads(c, unp_gtask(c, 0, before_fin=True)[1])
+        second_w = None
+        if const_expr(fp8u and b["ku"] == 2):
+            second_w = unp_w_loads(c, unp_gtask(c, 1, before_fin=True)[1])  # (WRES)
         stamp(c, 28)  # (trace builds) the unpooler's first loads issued
+        bpre = None
+        resp_bnd, resp_flags, t_bnd_ = None, None, None
+        if const_expr(bpre_on):
+            # (BPRE) the plain bnd placement's task of this CTA: its own loads now (elsewhere masked)
+            bnd0_ = b["bnd0"]
+            is_bnd_ = (bid < S) if bnd0_ == 0 else ((bid >= bnd0_) & (bid < bnd0_ + S))
+            t_bnd_ = fx.min(fx.max(bid - bnd0_, fx.Int32(0)), fx.Int32(S - 1))
+            if const_expr(resp_on):
+                # K2's stream is flagged late: its loads wait for its flags (polled with the fin flags on bnd CTAs)
+                assert BLOCKS <= b["unp_jobs"], ("BPRE: every CTA polls the fin flags", b["unp_jobs"])
+                bpre = bnd_pre_nost(c, is_bnd_)
+                resp_bnd, resp_flags = is_bnd_, [(res_flag[0], 0, res_flag[1], FLAG_STRIDE)]
+            else:
+                bpre = bnd_pre(c, t_bnd_, live=is_bnd_)
+            stamp(c, 42)  # (trace builds) BPRE: the bnd's own loads issued (every CTA: masked)
         if is_fin:
             if const_expr(yd_fin):
                 stage_fin_yd(c, *fin_task())
             if const_expr(not yd_fin):
                 stage_fin(c, *fin_task())
         stamp(c, 5)  # the fin task done (fin CTAs)
-        stage_unpool(c, first_w)
+        if const_expr(resp_on):
+            stage_unpool(c, first_w, second_w, resp_bnd, resp_flags, t_bnd_ if ste_on else None)
+        else:
+            stage_unpool(c, first_w, second_w)
         if const_expr(drf):
             if is_fin & (fdd == 0):
                 stage_fin_rearm(c, fj // AP, fj % AP)  # (after the CTA's unpool: off its rows' path)
@@ -7223,7 +7494,10 @@ def run_k3(
                 poll_flags(c, [(res_flag[0], 0, res_flag[1], FLAG_STRIDE)])
             stage_bnd(c, b_prim.select(bid - bnd0, (bid - bnd0 - 8 + 4) & 7), x_flag, x_put, prim=b_prim)
     elif (bid < S) if bnd0 == 0 else ((bid >= bnd0) & (bid < bnd0 + S)):
-        if const_expr(late_res):
+        if const_expr(late_res and not resp_on):
             poll_flags(c, [(res_flag[0], 0, res_flag[1], FLAG_STRIDE)])
-        stage_bnd(c, bid if bnd0 == 0 else bid - bnd0, x_flag, x_put)
+        if const_expr(bpre_on):
+            stage_bnd(c, bid if bnd0 == 0 else bid - bnd0, x_flag, x_put, pre=bpre, st_lds=ste_on)
+        else:
+            stage_bnd(c, bid if bnd0 == 0 else bid - bnd0, x_flag, x_put)
     stamp(c, 7)  # the boundary done (end)
