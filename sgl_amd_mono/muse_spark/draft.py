@@ -255,7 +255,7 @@ class DraftRunner:
     """One rank's D-MLP launches: the layers' weights, the scratch, the peer
     buffer, the step epoch, one launch a (layer, rows)."""
 
-    def __init__(self, layers, rank: int, npes: int, cpu_group, device, w_final=None):
+    def __init__(self, layers, rank: int, npes: int, cpu_group, device, w_final=None, vocab: int = 0):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
 
@@ -350,6 +350,22 @@ class DraftRunner:
                 for i in range(len(layers))
                 for nm in DL.WEIGHTS
             ]
+            self.dl0t_ids = None
+            if GFX1250 and _k("draft_mlp").DL0T and vocab > 0:
+                # (DL0T) the per-token tables the draft kernel fills (``draft_attn_half.DL0T_WORDS``); ``launch_draft``
+                # writes the step's ids pointer
+                DH = _k("draft_attn_half")
+                D = _k("draft_mlp")
+                self.dl0t_q = torch.empty(2 * vocab + 1, DH.qkv_rows(TP), dtype=torch.bfloat16, device=dev)
+                self.dl0t_c = torch.empty(vocab + 1, D.S1_ROWS, dtype=torch.float32, device=dev)
+                self.dl0t_valid = torch.zeros(vocab, dtype=torch.int32, device=dev)
+                ptrs += [0, self.dl0t_q.data_ptr(), self.dl0t_c.data_ptr(), self.dl0t_valid.data_ptr(), vocab]
+                assert len(ptrs) == DL.DL0T_BASE + DH.DL0T_WORDS
+                logger.info(
+                    "monokernel: muse_spark DFlash2 draft: layer 0's front from a per-token table (DL0T), %d ids, %.2f GB",
+                    vocab,
+                    (self.dl0t_q.numel() * 2 + self.dl0t_c.numel() * 4 + vocab * 4) / 1e9,
+                )
             self.wtab = torch.tensor(ptrs, dtype=torch.int64).to(dev)
 
     def set_deadline(self, seconds: float) -> None:
@@ -548,9 +564,21 @@ class DraftRunner:
         mark("D-post")
         return attn_out, res_pre
 
-    def launch_draft(self, rows: int, hidden, positions, forward_batch, stream):
-        """Every layer on ``rows`` rows as one D-draft launch: (out, the residual), bf16."""
+    def launch_draft(self, rows: int, hidden, positions, forward_batch, stream, ids=None):
+        """Every layer on ``rows`` rows as one D-draft launch: (out, the residual), bf16. ``ids``: the block's
+        token ids (int64; ``DL0T`` reads the bonus id, ids[0])."""
         _f32_bits, _ptr = _k("runner")._f32_bits, _k("runner")._ptr
+
+        if hasattr(self, "dl0t_q") and rows == DRAFT_TOKENS:
+            if ids is None or ids.dtype != torch.int64 or ids.numel() < rows:
+                raise RuntimeError(f"Muse Spark draft DL0T: the block's int64 ids, got {None if ids is None else (ids.dtype, tuple(ids.shape))}")  # fmt: skip
+            if ids.data_ptr() != self.dl0t_ids:
+                if torch.cuda.is_current_stream_capturing():
+                    # (a captured launch reads the graph's input slot through this word, so it is set eagerly)
+                    raise RuntimeError("Muse Spark draft DL0T: the block's ids moved during graph capture")
+                base = _k("draft_layer").DL0T_BASE
+                self.wtab[base : base + 1].copy_(torch.tensor([ids.data_ptr()], dtype=torch.int64), non_blocking=False)
+                self.dl0t_ids = ids.data_ptr()
 
         backend = self._backend()
         if not self._cache_checked:
@@ -733,7 +761,7 @@ class _Draft:
         check = self.check and not torch.cuda.is_current_stream_capturing()
         if STAGE >= 2 and not check:
             hidden, residual = self.runner.launch_draft(
-                rows, hidden.contiguous(), positions, forward_batch, stream
+                rows, hidden.contiguous(), positions, forward_batch, stream, ids=input_ids
             )
             if self.runner.w_final is None:
                 self.runner.end_step()
@@ -936,6 +964,7 @@ def _build(model, hf_config, ctx) -> _Draft:
         p.tp_group.cpu_group,
         model.norm.weight.device,
         w_final=model.norm.weight,
+        vocab=int(getattr(hf_config, "vocab_size", 0) or 0),
     )
     runner.set_deadline(ctx.deadline_s)
     widths = list(ctx.widths)

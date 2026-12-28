@@ -41,6 +41,7 @@ from sgl_amd_mono.common.ops import (
     lane_gather,
     peer_bases,
     rsrc,
+    sload64,
     uniform,
 )
 from sgl_amd_mono.common.plan import (
@@ -51,7 +52,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import POLL_MAX, Mailbox, preg, sreg
+from sgl_amd_mono.common.sync import MASK_OOB, POLL_MAX, Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
@@ -66,6 +67,13 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
 )
 from sgl_amd_mono.muse_spark.gfx1250.draft_attn import O_COPIES, o_flag_stride
 from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import (
+    COEF_SHARD_NPES,
+    DL0T,
+    S1_ROW0,
+    S1_ROWS,
+    TPP,
+    chan_lanes,
+    s1_mode,
     DEV_GAP,
     PEER_GAP,
     BLOCK,
@@ -332,6 +340,10 @@ def stage_heads_w(c, bid):
     QH, KVH, NH, QR = c["QH"], c["KVH"], c["QKV_HEADS"], c["QKV_ROWS"]
     apart, red = c["apart"], c["red"]
     a = c["args"]
+    # (DL0T) read off ``c`` here, outside the traced branch below
+    dump = c.get("dl0t_dump")
+    if const_expr(dump is not None):
+        dq = (c["dl0t_d"]["q"], c["dl0t_d"]["tok"], c["dl0t_d"]["vocab"])
     r_cs = rsrc(a["cos_sin"])
     r_q = rsrc(a["q"])
     xcm = c.get("xcm", 0)
@@ -368,6 +380,8 @@ def stage_heads_w(c, bid):
                 for kp in range_constexpr(1, K_PARTS):
                     v = v + fx.ptr_load(red + ((jl * K_PARTS + kp) * HEAD_DIM + ds[m]))
                 vs.append(bf16_round(v))
+            if const_expr(dump is not None):
+                dl0t_dump_q(dump, dq, QR, lane, t, row0, ds, vs)
             if const_expr(KVH == 1):
                 is_v = hd == NH - 1
                 is_k = hd == NH - 2
@@ -436,12 +450,88 @@ def ctsp_kpart(c, kp, ctsp):
     cts_kpart(cc, kp, ctsp["own"], ctsp["W"], ctsp["base"], lambda t, tap, g: cp_sum(cc, cpm, t, (1 * TAPS + tap) * GROUPS + g))  # fmt: skip
 
 
+# DL0T: the draft's layer-0 front from a per-token table. ``wtab`` words past the layers: the step's ids, the qkv
+# table (bf16 [2 vocab + 1][QKV_ROWS]), the side-1 coefficient table (fp32 [vocab + 1][S1_ROWS]), the entries'
+# valid words (int32 [vocab], the first epoch an entry may be read), vocab
+DL0T_WORDS = 5
+_NEG0 = -0x80000000  # -0.0's bits: x + -0.0 is x for every x (+0.0 too)
+
+
+def dl0t_on(S: int, tp: int, npes: int) -> bool:
+    """(DL0T) Whether a draft build reads layer 0's front from the table: 8 rows at TP 8, unsharded coefficients."""
+    return DL0T and S == 8 and tp == 8 and dfr_n_on(S, tp) and npes < COEF_SHARD_NPES and s1_mode(npes) == 0
+
+
+def dl0t_desc(wtab, base_words: int, ep) -> dict:
+    """(DL0T) This step's table entry (wave-uniform scalars): ``tok`` the bonus id, ``ok`` inside the table, ``hit``
+    readable (stored by an earlier launch), ``fill`` stored by this step."""
+    b = fx.Int64(wtab) + fx.Int64(base_words * 8)
+    ids, qt, ct, vt, nv = (sload64(b + fx.Int64(8 * k)) for k in range(DL0T_WORDS))
+    tok64 = sload64(ids)  # (the draft prep wrote the block's ids before this launch)
+    ok = (tok64 >= fx.Int64(0)) & (tok64 < nv)
+    tok = ok.select(fx.Int32(tok64 & fx.Int64(0x7FFFFFFF)), fx.Int32(0))
+    v = uniform(bo.buffer_load(rsrc(vt), tok, vec_width=1, dtype=T.i32))
+    hit = ok & (v != 0) & (v <= ep)
+    fill = ok & ((v == 0) | (v > ep))  # (an id inside the table without a readable entry: this step stores it)
+    return {"tok": tok, "ok": ok, "hit": hit, "fill": fill, "q": qt, "c": ct, "valid": vt, "vocab": fx.Int32(nv & fx.Int64(0x7FFFFFFF))}  # fmt: skip
+
+
+def dl0t_dump_q(dump, dq, QR: int, lane, t, row0, ds, vs):
+    """(DL0T) A step without an entry stores its head row's qkv values (bf16) into the table."""
+    q, tok, vocab = dq
+    e = (t < 2).select(tok * 2 + t, vocab * 2)
+    live = dump & (t < 3) & (lane % 2 == 0)
+    r = rsrc(q, MASK_OOB)
+    for m in range_constexpr(DIMS):
+        nbv = lane_gather(vs[m].bitcast(fx.Int32), fx.min(lane + 1, fx.Int32(WAVE - 1))).bitcast(fx.Float32)
+        w = fx.Vector.from_elements([vs[m], nbv], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0]
+        bo.buffer_store(w, r, live.select((e * QR + row0 + ds[m]) // 2, fx.Int32(MASK_OOB // 4)), cache_modifier=CM_DEV)  # fmt: skip
+
+
 @flyc.jit
-def run_dpre(c):
-    bid = c["bid"]
-    kp = bid % K_PARTS
+def dl0t_seed(c, bid, kp, tok, vocab, qt, ct):
+    """(DL0T) A step with an entry seeds the partials the readers poll from the table: part 0 holds the value and
+    the other parts -0.0, so every reader's arithmetic and bits are unchanged."""
+    S, tid, put = c["S"], c["tid"], c["put"]
+    QR, NH = c["QKV_ROWS"], c["QKV_HEADS"]
+    apart, cpart, nf = c["apart"], c["cpart"], c["nf"]
+    _, a_x, _, a_out = c["norm"]
+    xcm, ocm = c.get("in_cm", 0), c.get("xcm", 0)  # (read here: no method call on ``c`` inside a traced branch)
+    neg0 = fx.Int32(_NEG0)
+    assert THREADS == 8 * (HEAD_DIM // 2) and THREADS == 4 * S * K_PARTS and BLOCKS * 4 == S1_ROWS
+    if bid < S * NH:
+        t, hd = bid // NH, bid % NH
+        e = (t < 2).select(tok * 2 + t, vocab * 2)
+        d2, kq = tid % (HEAD_DIM // 2), tid // (HEAD_DIM // 2)
+        w = fx.Int32(bo.buffer_load(rsrc(qt), (e * QR + hd * HEAD_DIM) // 2 + d2, vec_width=1, dtype=T.i32))
+        lohi = (w << 16, w & fx.Int32(-65536))  # (the bf16 pair widened: exact)
+        for h in range_constexpr(2):
+            kpi = kq + 8 * h
+            for j in range_constexpr(2):
+                put(apart, (kpi * MAX_TOKENS + t) * QR + hd * HEAD_DIM + 2 * d2 + j, (kpi == 0).select(lohi[j], neg0))  # fmt: skip
+    r = bid * 4 + tid % 4
+    t = (tid // 4) % S
+    kpi = tid // (4 * S)
+    e = (t == 0).select(tok, vocab)
+    cv = fx.Int32(bo.buffer_load(rsrc(ct), e * S1_ROWS + r, vec_width=1, dtype=T.i32))
+    put(cpart, (kpi * MAX_TOKENS + t) * COEF_ROWS + S1_ROW0 + r, (kpi == 0).select(cv, neg0))
+    cl, t0 = chan_lanes(c)
+    if bid < K_PARTS:
+        ch = kp * K_PART + 8 * cl
+        for j in range_constexpr(-(-S // TPP)):
+            tj = fx.min(t0 + TPP * j, S - 1)
+            xv = fx.Vector(bo.buffer_load(rsrc(a_x), (tj * H + ch) // 2, vec_width=4, dtype=T.i32, cache_modifier=xcm))  # fmt: skip
+            if t0 + TPP * j < S:
+                bo.buffer_store(xv, rsrc(a_out), (tj * H + ch) // 2, cache_modifier=ocm)
+    if tid < S:
+        fx.ptr_store(fx.Float32(1.0), nf + tid)
+
+
+@flyc.jit
+def _dpre_front(c, bid, kp):
+    """D-pre from its first stage through the qkv GEMV (``run_dpre``'s front). Returns the tokens' 1 / rms
+    (``DFR`` N) or None."""
     a = c["args"]
-    stamp(c, 0)
     xflag = c.get("xflag")
     pf1 = DRH_PF1 and xflag is not None  # (``DRH_PF1``: the head after the x-in poll)
     # (``DFR`` EH) layers past the first: the previous layer's D-MLP sum issued this front's head (waves < EH_WAVES)
@@ -499,6 +589,34 @@ def run_dpre(c):
     stamp(c, 4)
     stage_qkv(c, bid, True)
     stamp(c, 5)
+    return nfr
+
+
+@flyc.jit
+def run_dpre(c):
+    bid = c["bid"]
+    kp = bid % K_PARTS
+    stamp(c, 0)
+    dl = c.get("dl0t")
+    if const_expr(dl is None):
+        nfr = _dpre_front(c, bid, kp)
+    else:
+        # (DL0T) with the bonus id's entry stored, the table seeds the partials; otherwise layer 0 runs the regular
+        # front and stores this step's values into the entry
+        d = dl()
+        first = c["args"]["first"] != 0
+        hit = d["hit"] & first
+        c["dl0t_d"] = d
+        c["dl0t_dump"] = d["fill"] & first
+        tok, vocab, qt, ct = d["tok"], d["vocab"], d["q"], d["c"]
+        c["in_cm"] = c.get("xcm", 0)
+        if hit:
+            dl0t_seed(c, bid, kp, tok, vocab, qt, ct)
+        else:
+            _dpre_front(c, bid, kp)
+        hand_barrier()
+        nf = c["nf"]
+        nfr = [fx.Int32(uniform(fx.ptr_load(nf + k).bitcast(fx.Int32))).bitcast(fx.Float32) for k in range(c["S"])]
     stage_heads_w(c, bid)
     hflag, put = c.get("hflag"), c["put"]
     if const_expr(hflag is not None):
@@ -573,12 +691,23 @@ def stage_post(c, bid):
     box = c.get("coef_box")
     emu = c.get("s1_emu_coef")  # (``S1SHARD`` EMU, perf-only: D-pre's coefficient scratch as it is; WRONG OUTPUTS)
     cpp = c.get("cp_part")  # (``FDR_CP``: D-pre's K parts' partials)
+    dl = c.get("dl0t")
+    if const_expr(dl is not None):
+        # (DL0T) a step that fills its entry stores the side-1 coefficient rows 0 / 1 read here into the table
+        dd = dl()
+        fill = dd["fill"] & (c["layer"] == 0)
+        rct, ctok, cvoc = rsrc(dd["c"], MASK_OOB), dd["tok"], dd["vocab"]
 
     def coef_cf1(idx, g_lo):
         t, tap, g = cf1_item(idx)
         at = t * COEF_ROWS + (1 * TAPS + tap) * GROUPS + g_lo + g
         if const_expr(cpp is not None):
-            return cp_sum(c, cpp, t, (1 * TAPS + tap) * GROUPS + g_lo + g, nf=c.get("dfr_nf_pre"))
+            v = cp_sum(c, cpp, t, (1 * TAPS + tap) * GROUPS + g_lo + g, nf=c.get("dfr_nf_pre"))
+            if const_expr(dl is not None):
+                e = (t == 0).select(ctok, cvoc)
+                at1 = (fill & (t < 2)).select(e * S1_ROWS + tap * GROUPS + g_lo + g, fx.Int32(MASK_OOB // 4))
+                bo.buffer_store(v.bitcast(fx.Int32), rct, at1, cache_modifier=CM_DEV)
+            return v
         if const_expr(box is not None):
             return c["poll"]([(box, at, 1)])[0][0].bitcast(fx.Float32)
         if const_expr(emu is not None):
