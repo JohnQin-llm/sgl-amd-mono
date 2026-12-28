@@ -39,10 +39,6 @@ set -a
 set +a
 SCHED=(--max-running-requests "$MRR" --cuda-graph-max-bs-decode 1 --chunked-prefill-size 8192
   --prefill-decode-interval 64 --min-free-slots-delay 1 --disable-cuda-graph-padding --stream-interval 20)
-if [ "${SIM:-1}" = 1 ]; then
-  export SGLANG_SIMULATE_ACC_LEN=4.05 SGLANG_SIMULATE_ACC_METHOD=match-expected SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
-fi
-
 CMD=(python3 -m sglang.launch_server --model-path "$MODEL"
   --tp-size 8 --ep-size 8 --nnodes "$NNODES" --node-rank "$NODE_RANK" --dist-init-addr "$DIST_INIT" --attention-backend aiter --page-size 16 --kv-cache-dtype fp8_e4m3
   --mem-fraction-static 0.95 "${SCHED[@]}" --schedule-policy shortest-prefill-first
@@ -53,6 +49,11 @@ CMD=(python3 -m sglang.launch_server --model-path "$MODEL"
   --mm-attention-backend triton_attn --reasoning-parser muse --tool-call-parser muse --watchdog-timeout 1800
   --served-model-name "$SERVED_NAME" --enable-metrics --random-seed 42 --enable-amd-monokernel ${EXTRA_ARGS:-}
   --host 0.0.0.0 --port "$PORT")
+# SIM=1: the benchmark's golden acceptance length for these server flags (golden_sim_al.py)
+if [ "${SIM:-1}" = 1 ]; then
+  SIM_AL=$(python3 "$HERE/golden_sim_al.py" --explain --server-args "${CMD[*]}") || { echo "launch_tep8: no golden AL for these flags" >&2; exit 5; }
+  export SGLANG_SIMULATE_ACC_LEN=$SIM_AL SGLANG_SIMULATE_ACC_METHOD=match-expected SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+fi
 
 if [ "${DRY_RUN:-0}" = 1 ]; then
   env | grep -E '^(SGLANG|AITER_CONFIG|HSA_|HIP_VISIBLE_DEVICES|HF_HUB|PYTHONNOUSERSITE|PYTHONPATH)' | sort

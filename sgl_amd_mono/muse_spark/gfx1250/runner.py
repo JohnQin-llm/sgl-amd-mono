@@ -2222,8 +2222,9 @@ class MuseMonoRunner:
         self._k1_done = end
         return stream, self.attn_in[:rows]
 
-    def end_step(self) -> None:
-        """The next step's epoch, enqueued after this step's last launch."""
+    def end_step(self, defer_epoch: bool = False) -> None:
+        """The next step's epoch, enqueued after this step's last launch. With ``defer_epoch`` (SGLang's VFOLD bit 4)
+        the forward hands the add to SGLang's lm_head launch or does it itself after the logits."""
         if TRACE_DIR:
             self._trace_copy_out()  # captured into the graph with the step
         if CREC and getattr(self, "_crec_host", None) is not None:
@@ -2231,5 +2232,8 @@ class MuseMonoRunner:
             w = self._crec_word
             self._crec_host.copy_(self.epoch[w : w + 1], non_blocking=True)
             self.epoch[w : w + 1].zero_()
-        self.epoch[0].add_(1)
+        if defer_epoch:
+            self._epoch_owed = True
+        else:
+            self.epoch[0].add_(1)
         self._k1_done = -1
