@@ -69,6 +69,9 @@ logger = logging.getLogger(__name__)
 # (SGLANG_AMD_MONO_CHECK_ATTN="<min context>,<checks>", default "50000,96")
 # SGLANG_AMD_MONO_L0_TABLE (default 0; bit-identical): layer 0's prologue and K1 as the runner's table front
 L0_TABLE = os.environ.get("SGLANG_AMD_MONO_L0_TABLE", "0") == "1"
+# SGLang's SGLANG_MUSE_VFOLD bit 4: SGLang's lm_head argmax launch advances the step epoch (``muse_glue.EPOCH_HANDOFF``);
+# if no launch took it, the forward adds it after the logits (bitwise)
+VFOLD_EPOCH = bool(int(os.environ.get("SGLANG_MUSE_VFOLD", "0")) & 4)
 ATTN_CHECK_MIN_CTX, ATTN_CHECKS = (int(x) for x in os.environ.get("SGLANG_AMD_MONO_CHECK_ATTN", "50000,96").split(","))
 
 # The TP sizes the kernels build for (attention TP = expert EP: SGLang's Muse MoE takes expert TP 1). A process
@@ -129,6 +132,7 @@ SGLANG_READS = {
         '"moe_ep_size"',
     ),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
+    "srt/utils/muse_glue.py": ("EPOCH_HANDOFF",),
     "srt/model_executor/forward_batch_info.py": (
         "aux_hidden_states_buffer",
         "contains_mm_inputs",
@@ -514,7 +518,10 @@ class _Built:
             else:
                 input_embeds = embed(lm.get_input_embeddings(), input_ids)
         hidden, aux = self._backbone(plan, positions, forward_batch, input_embeds, ids)
-        out = lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, aux)
+        if VFOLD_EPOCH and self.runner.__dict__.pop("_epoch_owed", False):
+            out = self._logits_epoch(lm, input_ids, hidden, forward_batch, aux)
+        else:
+            out = lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, aux)
         if ref is not None:
             _log_logits_check(plan.key.rows, forward_batch, ref, out)
         return out
@@ -733,8 +740,24 @@ class _Built:
             self._k2_ref.end_step(True)
         if picks is not None:
             picks.step(forward_batch, rows)
-        r.end_step()
+        if VFOLD_EPOCH:
+            r.end_step(defer_epoch=True)
+        else:
+            r.end_step()
         return attn_input, aux
+
+    def _logits_epoch(self, lm, input_ids, hidden, forward_batch, aux):
+        """The logits processor with the step's epoch handed to SGLang's lm_head argmax launch; if no launch took it,
+        the add follows the logits in the same stream."""
+        from sglang.srt.utils.muse_glue import EPOCH_HANDOFF
+
+        EPOCH_HANDOFF[0] = self.runner.epoch[:1]
+        try:
+            return lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, aux)
+        finally:
+            if EPOCH_HANDOFF[0] is not None:
+                EPOCH_HANDOFF[0] = None
+                self.runner.epoch[0].add_(1)
 
     def _pick_log(self):
         """The routing log (``SGLANG_AMD_MONO_MUSE_PICKS``), else None."""

@@ -61,7 +61,7 @@ from sgl_amd_mono.common.plan import (
     pair_layout,
 )
 from sgl_amd_mono.common import sync as csync
-from sgl_amd_mono.common.sync import Mailbox, preg, sreg
+from sgl_amd_mono.common.sync import MASK_OOB, Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250 import draft_attn as DA
 from sgl_amd_mono.muse_spark.gfx1250 import draft_attn_half as DH
@@ -98,6 +98,8 @@ WEIGHTS = (
     "w_gu",
     "w_down",
 )
+# (DL0T) the table words (``draft_attn_half.DL0T_WORDS``) follow the layers' rows in ``wtab``
+DL0T_BASE = LAYERS * len(WEIGHTS)
 
 
 def dl_flags_layout(tp: int = D.TP) -> dict:
@@ -239,6 +241,11 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         "hflag": hflag,
         "xflag": xflag,
     }  # xflag: the previous layer's out (from the second layer)
+    dl0t = None
+    if DH.dl0t_on(S, tp, npes):
+        # (DL0T) the step's table entry, as scalar loads
+        dl0t = lambda: DH.dl0t_desc(a["wtab"], DL0T_BASE, a["dl0t_ep"])  # noqa: E731
+        extra["dl0t"] = dl0t
     shard = npes >= D.COEF_SHARD_NPES
     s1 = D.s1_mode(npes)  # (``S1SHARD``: 1 side 1 sharded, D-post polls it; 2 EMU, perf-only: no coef_out)
     cpd = D.FDR_CP and not shard and not s1  # (``FDR_CP``: D-post polls D-pre's K parts' partials)
@@ -293,6 +300,8 @@ def run_layer(key: DDraftBuild, lds, a: dict, tag, layer):
         extra["cp_part"] = cp["cpart"]
         if nf_pre is not None:
             extra["dfr_nf_pre"] = nf_pre
+    if dl0t is not None:
+        extra["dl0t"] = dl0t
     if shard or s1 == 1:
         extra["coef_box"] = preg(a["sym_post"], dpc, "dpc")
     elif s1 == 2:
@@ -419,6 +428,7 @@ def run_table_layer(key: DDraftBuild, lds, a: dict, ep, layer):
         la["first"] = first.select(fx.Int32(1), fx.Int32(0))
         la["x"] = first.select(a["x"], a["out"])
         la["res"] = first.select(a["x"], a["res_out"])
+        la["dl0t_ep"] = ep
         run_layer(key, lds, la, ep * LAYER_SLOTS + layer + 1, layer)
         return
     la = a.child()
@@ -443,6 +453,7 @@ def run_table_layer(key: DDraftBuild, lds, a: dict, ep, layer):
     la["first"] = _Lazy(lambda: (layer == 0).select(fx.Int32(1), fx.Int32(0)))
     la["x"] = _Lazy(lambda: (layer == 0).select(la.kargs("x").x, la.kargs("out").out))
     la["res"] = _Lazy(lambda: (layer == 0).select(la.kargs("x").x, la.kargs("res_out").res_out))
+    la["dl0t_ep"] = ep
     run_layer(key, lds, la, ep * LAYER_SLOTS + layer + 1, layer)
 
 
@@ -473,6 +484,12 @@ def stage_final_norm(key: DDraftBuild, lds, a: dict, epoch, ep, w_final):
         ssl, ssw, nf = mlp.ssl.ptr, mlp.ssw.ptr, mlp.nf.ptr
         c = _own_lanes({"S": S, "bid": bid, "poll": mb.poll})
         tid, lane = c["tid"], c["lane"]
+        dlv = None
+        if const_expr(DH.dl0t_on(S, key.tp, key.npes)):
+            # (DL0T) CTA 0 marks this step's new entry readable from the next launch: it has seen every CTA pass the
+            # last layer, so no read of the valid word is still pending
+            dd = DH.dl0t_desc(a["wtab"], DL0T_BASE, ep)
+            dlv = (rsrc(dd["valid"], MASK_OOB), dd["fill"].select(dd["tok"], fx.Int32(MASK_OOB // 4)))
         poll_flags(c, [(xflag, kp * D.RGS, D.RGS)])
         cl, t0 = D.chan_lanes(c)
         ch = kp * D.K_PART + 8 * cl
@@ -506,6 +523,8 @@ def stage_final_norm(key: DDraftBuild, lds, a: dict, epoch, ep, w_final):
         gpu.barrier()
         if (bid == 0) & (tid == 0):
             bo.buffer_store(ep + 1, rsrc(epoch), 0, cache_modifier=CM_DEV)
+            if const_expr(dlv is not None):
+                bo.buffer_store(ep + 1, dlv[0], dlv[1], cache_modifier=CM_DEV)
         if tid < S:
             tot = fx.ptr_load(ssl + tid * D.K_PARTS)
             for p in range_constexpr(1, D.K_PARTS):

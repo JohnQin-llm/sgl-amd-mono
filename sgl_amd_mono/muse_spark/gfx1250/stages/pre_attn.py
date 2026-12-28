@@ -51,6 +51,7 @@ from sgl_amd_mono.common.ops import (
     bf16_round,
     butterfly,
     fp8_pack4,
+    fp8_words_to_bf16_pk8,
     hw_rsq,
     rsrc,
     uniform,
@@ -67,6 +68,7 @@ from sgl_amd_mono.muse_spark.gfx1250.config import (
     HEAD_DIM,
     HIDDEN,
     K_OFF,
+    K1W,
     PAGE,
     WINDOW,
     KV_K,
@@ -696,6 +698,11 @@ RES_RING = max(RES_TILES, -(-(RES_TILES * RES_ACC_BYTES + PF_ALIAS_BYTES) // TIL
 RES_INFLIGHT = 32  # async copies a wave keeps in flight at most (the ring's own bound above)
 assert not K1_RES or (RING_OK and WAVES * RES_RING * TILE_BYTES <= 327680 and COPIES <= RES_INFLIGHT)
 assert K_STEP * 2 == 64
+# (FP8QKV) each (row tile, wave K range) block of the packed copy is contiguous, so a copy reads 512 bytes; the codes
+# keep the block's order in the first TILE8_BYTES of the tile's slot (``ring_frag``'s FP8 read)
+TILE8_BYTES = ROWS * K_PER_WAVE
+TILE_COPIES = TILE8_BYTES // (WAVE * 16) if K1W == 2 else COPIES  # copy instructions a tile
+assert not K1W or (RING_OK and RPI * CHUNKS == WAVE and TILE_COPIES * WAVE * 16 == (TILE8_BYTES if K1W == 2 else TILE_BYTES))
 
 
 def ring_copy(c, buf, row0, k0):
@@ -704,9 +711,20 @@ def ring_copy(c, buf, row0, k0):
     stored at chunk l ^ (row % 16) of the row (``ring_frag`` then reads the 16 rows of
     a chunk from 16 bank groups). A narrower K range (CHUNKS < WAVE): RPI rows an
     instruction, lane l chunk l % CHUNKS of row l / CHUNKS, stored at chunk
-    (l % CHUNKS) ^ (row % CHUNKS)."""
+    (l % CHUNKS) ^ (row % CHUNKS). (FP8QKV) Copy i of the packed block: lane l copies its bytes 512 i + 16 l."""
     lane = c["lane"]
     w = fx.Int64(c["args"]["w"])
+    if const_expr(K1W):
+        blk = w + fx.Int64((row0 * HIDDEN + k0 * ROWS) * (1 if K1W == 2 else 2))
+        for i in range_constexpr(TILE_COPIES):
+            at = i * WAVE * 16 + lane * 16
+            if const_expr(K1W == 2):
+                dst = buf + at
+            else:
+                j = i * RPI + lane // CHUNKS
+                dst = buf + j * ROW_BYTES + ((lane % CHUNKS) ^ (j % CHUNKS)) * 16
+            async_copy16(blk + fx.Int64(at), dst, CM_NT)
+        return
     if const_expr(CHUNKS == WAVE):
         for j in range_constexpr(ROWS):
             g = w + fx.Int64(((row0 + j) * HIDDEN + k0) * 2) + fx.Int64(lane * 16)
@@ -721,10 +739,14 @@ def ring_copy(c, buf, row0, k0):
 
 def ring_frag(c, buf, kc):
     """The WMMA A operand of step ``kc`` from LDS tile ``buf``: row l % 16, k 8 h .. + 8
-    and 16 + 8 h .. + 8 of the step (h = l / 16), the native operand layout."""
+    and 16 + 8 h .. + 8 of the step (h = l / 16), the native operand layout. (FP8QKV) The 16 codes come from the
+    packed block, decoded to bf16 exactly."""
     lane = c["lane"]
     rr = lane % 16
     h = lane // 16
+    if const_expr(K1W == 2):
+        v = lds_load16(buf + rr * K_PER_WAVE + kc * K_STEP + h * 16)
+        return fp8_words_to_bf16_pk8([v[i] for i in range(4)]).bitcast(fx.Int32)
     sw = rr if CHUNKS >= ROWS else rr % CHUNKS  # ``ring_copy``'s swizzle of row rr
     a = lds_load16(buf + rr * ROW_BYTES + (((kc * 4 + h) ^ sw) * 16))
     b = lds_load16(buf + rr * ROW_BYTES + (((kc * 4 + 2 + h) ^ sw) * 16))
@@ -1113,6 +1135,7 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
     # them is in slot it - len(frs_in) of the wave's region (landed). ``xb_in``: the B operands, built by the caller
     # (no x poll). ``wave_bytes``: a wave's region (the accumulators and the K1_WL staging past them).
     frs_in, xb_in = c.get("frs_in"), c.get("xb_in")
+    assert not K1W or (frs_in is None and xb_in is None and c.get("xv") is None and c.get("gp", 0) == 0), "K1W: the ring form"
     nv = len(frs_in) if frs_in is not None else 0
     if const_expr(frs_in is not None):
         WAVE_BYTES_ = c["wave_bytes"]
@@ -1205,7 +1228,7 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
     ]
     for it in range_constexpr(n):
         if const_expr(not res and not k1f):
-            wait_lds_dma((min(n, RING_ + it) - it - 1) * COPIES)
+            wait_lds_dma((min(n, RING_ + it) - it - 1) * TILE_COPIES)
         buf = mine + (it % RING_) * TILE_BYTES
         for kc in range_constexpr(K_STEPS):
             if const_expr(fpl):
@@ -1426,6 +1449,7 @@ def stage_gemv(c, rg, kpart, first=None):
     per-wave LDS ring (``stage_gemv_ring``); with ``first`` (weights already in
     registers) or deferred norms, ``stage_gemv_regs``."""
     if const_expr(first is not None or c.get("defer", False) or not RING_OK):
+        assert not K1W, "SGLANG_AMD_MONO_MUSE_FP8QKV: the ring form"
         stage_gemv_regs(c, rg, kpart, first)
         return
     stage_gemv_rings(
@@ -2031,7 +2055,19 @@ def head_math(e, cs, sn, is_q, normed, use_rope):
     return [normed.select(roped.select(bf16_round(rot[j]), n[j]), e[j]) for j in range(ELEMS)]
 
 
-def half_sum_psn(c, pb, ps):
+def qkv_scales(c, pb):
+    """(FP8QKV) The fp32 scales of rows ``pb`` .. ``pb + ELEMS`` (the packed copy's tail); None otherwise."""
+    if const_expr(K1W != 2):
+        return None
+    return fx.Vector(bo.buffer_load(rsrc(fx.Int64(c["args"]["w"]) + fx.Int64(QKVG_ROWS * HIDDEN)), pb, vec_width=4, dtype=T.f32))
+
+
+def qkv_scaled(v, sc, j: int):
+    """A row's fp32 sum over the K parts times its FP8 scale ``sc[j]`` (FP8QKV), or the sum itself (``sc`` None)."""
+    return v if sc is None else v * fx.Float32(sc[j])
+
+
+def half_sum_psn(c, pb, ps, sc=None):
     """(CRFIX_PSN) ``half_sum``'s result from the sentinel words (``psn_specs``: 4 words a part, every part of the
     thread's token), polled by ``ps`` (``poll_sent_words[_pipe]``, not re-armed: ``psn_clear``), summed in slot order."""
     got = ps(psn_specs(c, pb), rearm=False)
@@ -2040,7 +2076,7 @@ def half_sum_psn(c, pb, ps):
         v = got[0][j].bitcast(fx.Float32)
         for hf in range_constexpr(1, PARTS):
             v = v + got[hf][j].bitcast(fx.Float32)
-        out.append(bf16_round(v))
+        out.append(bf16_round(qkv_scaled(v, sc, j)))
     return out[0], out[1], out[2], out[3]
 
 
@@ -2066,10 +2102,11 @@ def psn_clear(c, pb, mb):
     wait_stores()
 
 
-def half_sum(poll, part, tk, pb, pm=None):
+def half_sum(poll, part, tk, pb, pm=None, sc=None):
     """Token ``tk``'s elements ``pb`` .. ``pb + ELEMS`` of the projection: the K
     parts' fp32 partials (``PARTS`` slots a row) from the mailbox, summed in slot
-    order, bf16. ``pm``: a ``Mailbox.poll_masked`` (K1_HGAP) that re-polls only the stale pairs."""
+    order, bf16. ``pm``: a ``Mailbox.poll_masked`` (K1_HGAP) that re-polls only the stale pairs. ``sc``
+    (``qkv_scales``): the rows' FP8 scales, each sum multiplied by its row's before the rounding."""
     specs = [
         (part, (hf * MAX_TOKENS + tk) * QKVG_ROWS + pb + 2 * p, 2)
         for hf in range(PARTS)
@@ -2084,11 +2121,11 @@ def half_sum(poll, part, tk, pb, pm=None):
         v = gq[j // 2][j % 2].bitcast(fx.Float32)
         for hf in range_constexpr(1, PARTS):
             v = v + gq[hf * 2 + j // 2][j % 2].bitcast(fx.Float32)
-        out.append(bf16_round(v))
+        out.append(bf16_round(qkv_scaled(v, sc, j)))
     return out[0], out[1], out[2], out[3]
 
 
-def half_sum_fast(poll, part, tk, pb):
+def half_sum_fast(poll, part, tk, pb, sc=None):
     """(K1_FK12) ``half_sum``'s first round from the cache: a plain 4-word load a spec (its two value words at even
     offsets, its tags at odd), summed in slot order, and a running ``bad`` of any stale pair. Returns the four sums
     (valid where ``bad`` is false) and ``bad``; the caller re-polls at the space's scope where ``bad``."""
@@ -2106,7 +2143,7 @@ def half_sum_fast(poll, part, tk, pb):
             sums[d + 1] = v1 if hf == 0 else sums[d + 1] + v1
             tb = (w[1] != tag) | (w[3] != tag)
             bad = tb if bad is None else (bad | tb)
-    out = [bf16_round(sums[j]) for j in range_constexpr(ELEMS)]
+    out = [bf16_round(qkv_scaled(sums[j], sc, j)) for j in range_constexpr(ELEMS)]
     return (out[0], out[1], out[2], out[3]), bad
 
 
@@ -2146,7 +2183,7 @@ def hsplit_poll(c, pb):
         fx.ptr_store(fx.Vector.from_elements(v, fx.Float32), c["red"] + ((g * PPG + lh) * NR + r) * ELEMS)
 
 
-def hsplit_sum(c):
+def hsplit_sum(c, sc=None):
     """(K1_HSPLIT, group 0) ``half_sum``'s result from the groups' LDS values: the K parts summed in slot order, bf16."""
     NR = c["S"] * TOKEN_LANES
     r = c["tid"] % NR
@@ -2157,7 +2194,7 @@ def hsplit_sum(c):
         v = q4[0][j]
         for hf in range_constexpr(1, PARTS):
             v = v + q4[hf][j]
-        out.append(bf16_round(v))
+        out.append(bf16_round(qkv_scaled(v, sc, j)))
     return out[0], out[1], out[2], out[3]
 
 
@@ -2250,6 +2287,7 @@ def stage_head(c, h, dev_store: bool = False, qp: bool = False):
     psn, ps = c.get("psn", False), c.get("hpoll_sent")  # (CRFIX_PSN: the sentinel partials and their poll)
     assert not psn or (token_passes(S) == 1 and not K1_FK12), "CRFIX_PSN: one token pass, no K1_FK12"
     hs = hsplit_on(S)
+    sc = qkv_scales(c, col0 + d0)  # (FP8QKV) the rows' scales, loaded under the partials' poll
     if const_expr(hs):
         lds_barrier()  # (K1_HSPLIT) every wave's GEMV LDS reads over before the groups' values land in ``red``
         hsplit_poll(c, col0 + d0)
@@ -2295,15 +2333,15 @@ def stage_head(c, h, dev_store: bool = False, qp: bool = False):
                 )
             stamp(c, 9)  # (trace builds) the head task's gathers in (K1_HPF: its entry)
             if const_expr(hs):
-                e0, e1, e2, e3 = hsplit_sum(c)
+                e0, e1, e2, e3 = hsplit_sum(c, sc)
             elif const_expr(psn):
-                e0, e1, e2, e3 = half_sum_psn(c, col0 + d0, ps)
+                e0, e1, e2, e3 = half_sum_psn(c, col0 + d0, ps, sc)
             elif const_expr(K1_FK12 and pm is None):
-                (e0, e1, e2, e3), bad = half_sum_fast(poll, part, tk, col0 + d0)
+                (e0, e1, e2, e3), bad = half_sum_fast(poll, part, tk, col0 + d0, sc)
                 if bad:  # a stale pair: the device poll's slot-order sum
-                    e0, e1, e2, e3 = half_sum(poll, part, tk, col0 + d0)
+                    e0, e1, e2, e3 = half_sum(poll, part, tk, col0 + d0, sc=sc)
             else:
-                e0, e1, e2, e3 = half_sum(poll, part, tk, col0 + d0, pm)
+                e0, e1, e2, e3 = half_sum(poll, part, tk, col0 + d0, pm, sc)
             stamp(c, 10)  # (trace builds) thread 0's partials polled
             out = head_math([e0, e1, e2, e3], cs, sn, is_q, normed, use_rope)
             vec = fx.Vector.from_elements(out, fx.Float32).to(fx.BFloat16)
@@ -2443,6 +2481,7 @@ def stage_gate(c, g, dev_store: bool = False):
     psn, ps = c.get("psn", False), c.get("hpoll_sent")  # (CRFIX_PSN)
     assert not psn or token_passes(S) == 1, "CRFIX_PSN: one token pass"
     hs = hsplit_on(S)
+    sc = qkv_scales(c, G_OFF + g * HEAD_DIM + d0)  # (FP8QKV) as ``stage_head``'s
     if const_expr(hs):
         lds_barrier()  # (K1_HSPLIT) as ``stage_head``'s
         hsplit_poll(c, G_OFF + g * HEAD_DIM + d0)
@@ -2451,11 +2490,11 @@ def stage_gate(c, g, dev_store: bool = False):
         tk = tid // TOKEN_LANES + p * TOKENS_PER_PASS
         if tk < S:
             if const_expr(hs):
-                e = hsplit_sum(c)
+                e = hsplit_sum(c, sc)
             elif const_expr(psn):
-                e = half_sum_psn(c, G_OFF + g * HEAD_DIM + d0, ps)
+                e = half_sum_psn(c, G_OFF + g * HEAD_DIM + d0, ps, sc)
             else:
-                e = half_sum(poll, part, tk, G_OFF + g * HEAD_DIM + d0, pm)
+                e = half_sum(poll, part, tk, G_OFF + g * HEAD_DIM + d0, pm, sc)
             stamp(c, 10)  # (trace builds) thread 0's partials polled
             vec = fx.Vector.from_elements(list(e), fx.Float32).to(fx.BFloat16)
             bo.buffer_store(
@@ -2521,6 +2560,9 @@ def run_k1(c, bid, x_flag=None, done_flag=None):
     # (merge) DOMH_LATE (the C1 base's die split by arrival) and layout.K1PR / layout.BND2 each reshape the late
     # CTAs' K1 shares: DOMH_LATE's plan has no K1PR pacing and gives BND2's second bnd copies (m = 2) GEMV tiles
     assert not (domhl and (pr_t or BND2)), ("DOMH_LATE: not with K1PR / BND2", domhl, pr_t, BND2)
+    # (FP8QKV) only the ring reads the packed copy, and only the head / gate tasks apply its row scales
+    assert not K1W or not (defer or K1_RES or PF_K1 or pr_t or bxc is not None or c.get("no_heads", False)
+                           or c.get("kv_heads_only", False)), "SGLANG_AMD_MONO_MUSE_FP8QKV: the ring form"  # fmt: skip
     if const_expr(K1_HGAP > 0):
         # (K1_HGAP) the head / gate tasks' partial polls: masked re-polls at this gap (a pair has one reader)
         mb = c["put"].__self__

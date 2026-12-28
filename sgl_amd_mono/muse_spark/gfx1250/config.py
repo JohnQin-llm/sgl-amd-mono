@@ -39,6 +39,16 @@ GATE_TEMPERATURE = 0.3
 LAYERS = 62
 LAYER_SLOTS = 128  # mailbox tags: step * LAYER_SLOTS + layer + 1
 MAX_TOKENS = 64  # C8 x 8 draft tokens
+# SGLANG_AMD_MONO_MUSE_FP8R=1: the pooler and the unpooler as W8A16 (E4M3 codes, an fp32 scale a row), replicated on
+# every rank: K2 streams the whole pooler on every CTA with every expert's router logits local (runner.K2_RLOCAL 32),
+# and K3 unpools whole rows on every CTA (ffn.UNP_FULL). The codes decode to bf16 exactly; each output row is scaled
+# once, after its whole K sum, before the bf16 rounding.
+FP8R = os.environ.get("SGLANG_AMD_MONO_MUSE_FP8R", "0") == "1"
+# SGLANG_AMD_MONO_MUSE_FP8QKV=1: K1's q | k | v | o_gate projection as W8A16 in the same form, in contiguous blocks
+# (fp8_quant.pack_fp8_qkv_gfx1250).
+FP8QKV = os.environ.get("SGLANG_AMD_MONO_MUSE_FP8QKV", "0") == "1"
+assert not FP8QKV or TP == 8, "SGLANG_AMD_MONO_MUSE_FP8QKV: TP 8 (one WMMA step a wave)"
+K1W = 2 if FP8QKV else 0  # K1's weight form in the kernel keys: 0 the model's bf16 rows, 2 E4M3 blocks
 # The widths the monokernels serve: rows = rows a request (1 for plain decode, the draft tokens for a
 # speculative verify) x running requests. Default: every plain decode step of one to sixteen requests, a row a
 # request and a kernel set a batch size. SGLang captures a decode graph a width and drops its own sizes below the
@@ -53,3 +63,4 @@ WIDTHS = tuple(
     ).split(",")
 )
 assert all(w in (*range(1, 17), 32, 64) for w in WIDTHS) and WIDTHS, WIDTHS
+assert not FP8R or TP == 8, "SGLANG_AMD_MONO_MUSE_FP8R: TP 8 (TP 4's replicated unpool is K3_UP3's ring form)"

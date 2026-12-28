@@ -861,11 +861,17 @@ def run_kattn(c, o_flag=None):
     # fp8 PV WMMA (a wave's 32 keys zero-padded to the instruction's 64); the row sums on the fp32 P; the 2^8 rides in
     # l and O and cancels in the merge. Not in sliding builds (sliding layers stay bf16) nor plan_in builds (the
     # loop's general build runs sliding layers too), the 5D cache, RG2; needs SFMA
+    # lv 1 << 35 (not bitwise): full layers run F8's fp8 loop with Q as two E4M3 terms (Q = Q_hi + Q_lo, a Veltkamp
+    # split once a task, no row scale; S = K Q_hi + K Q_lo in one accumulator) and a lazy rescale at TAU 4
+    # (P = exp2(S c + 4 - m) <= 2^8 < 448). Sliding layers stay bf16.
+    F8_QSPLIT = all(
+        (bool(LV & (1 << 35)), SFMA, KMAJ, QDMA, KEARLY, FL, NT == 2, KEY_TILES == 2, c.get("k1_wait") is None)
+    ) and not any((SL_KIND, bool(c.get("plan_in", False)), bool(c.get("kv5d", False)), RG2))
     F8 = (
         bool(LV & (1 << 21)) and SFMA and not SL_KIND and not c.get("plan_in", False) and not c.get("kv5d", False)
         and not RG2
-    )
-    TAU_ = 0.0 if F8 else TAU  # (F8: the exact running max, P <= 2^8 < 448)
+    ) or F8_QSPLIT
+    TAU_ = (4.0 if F8_QSPLIT else 0.0) if F8 else TAU  # (F8: the exact running max, P <= 2^8 < 448)
     # 4194304 (lv 1 << 22, PRE; a sizing diagnostic of the next attention's prologue prefetch): the prologue comes
     # staged. A CTA's first task writes its header (launch tag, request, head, first row tile, partition, first and
     # last chunk, register ids on) and its waves' page-id registers to the CTA's ``attn_pre`` block once its head
@@ -1988,9 +1994,56 @@ def run_kattn(c, o_flag=None):
             hi = fx.Vector(fx.ptr_load(p0 + 8, result_type=V8B))
             return lo.shuffle(hi, list(range(16)))
 
-        qa = [[q_op(rg * NT + it if RG2 else it, step) for step in range(2)] for it in range(NT)]
+        qa = [[q_op(rg * NT + it if RG2 else it, step) for step in range(2)] for it in range(0 if F8_QSPLIT else NT)]
         qa8, c_row = [], []
-        if const_expr(F8):
+        qhk, qlk = [], []
+        if const_expr(F8_QSPLIT):
+            # Q as two E4M3 terms, split once on the CTA: thread t takes row t / 16, dims 4 (t % 16) .. + 3, and writes
+            # them in place in qs (row r: its 64 hi bytes at byte 2 r Q_PITCH, its 64 lo bytes after them)
+            assert THREADS == NT * 16 * 16, (THREADS, NT)
+
+            def k_op(asm_, *xs):
+                return fx.Float32(
+                    llvm.inline_asm(
+                        T.f32, [as_ir_value(fx.Float32(x_)) for x_ in xs], asm_, "=v" + ",v" * len(xs),
+                        has_side_effects=False,
+                    )
+                )
+
+            def k_sat(x_):
+                return fx.min(fx.max(x_, fx.Float32(-448.0)), fx.Float32(448.0))
+
+            kq_r, kq_g = tid // 16, tid % 16
+            kq_v = fx.Vector(fx.ptr_load(qs + (kq_r * Q_PITCH + 4 * kq_g), result_type=fx.Vector.make_type(4, fx.BFloat16)))
+            kq_f = [fx.Float32(kq_v[e]) for e in range(4)]
+            kq_c = [k_op("v_mul_f32 $0, 0x49800008, $1", kq_f[e]) for e in range(4)]
+            kq_t = [k_op("v_sub_f32 $0, $1, $2", kq_c[e], kq_f[e]) for e in range(4)]
+            kq_h = [k_op("v_sub_f32 $0, $1, $2", kq_c[e], kq_t[e]) for e in range(4)]
+            kq_hw = fp8_pack4_any(*[k_sat(kq_h[e]) for e in range(4)])
+            kq_lw = fp8_pack4_any(*[k_sat(kq_f[e] - kq_h[e]) for e in range(4)])
+            # No barrier before the writes: row r's readers and writers are lanes 16 (r % 2) .. + 15 of one wave, whose
+            # LDS operations run in order, and no other wave reads the bf16 rows when Q is split
+            fx.ptr_store(fx.Int32(kq_hw), qs + (kq_r * Q_PITCH + 2 * kq_g))
+            fx.ptr_store(fx.Int32(kq_lw), qs + (kq_r * Q_PITCH + 32 + 2 * kq_g))
+            lds_barrier()
+
+            def k8_q(it):
+                """Tile ``it``'s (Q_hi, Q_lo) E4M3 operands from qs (row it 16 + l16, the K operand's dim order)."""
+                kq_p = qs + ((it * 16 + l16) * Q_PITCH + 8 * g2)  # (bf16 elements: byte 16 g2 of the row)
+                kq_w = [
+                    fx.Vector(fx.ptr_load(kq_p + off_, result_type=V4I)) for off_ in (0, 16, 32, 48)
+                ]  # hi dims 16 g2 .., hi dims 32 + 16 g2 .., lo dims 16 g2 .., lo dims 32 + 16 g2 ..
+                return (
+                    fx.Vector.from_elements([kq_w[0][e] for e in range(4)] + [kq_w[1][e] for e in range(4)], fx.Int32),
+                    fx.Vector.from_elements([kq_w[2][e] for e in range(4)] + [kq_w[3][e] for e in range(4)], fx.Int32),
+                )
+
+            for it in range_constexpr(NT):
+                kq_hl = k8_q(it)
+                qhk.append(kq_hl[0])
+                qlk.append(kq_hl[1])
+                c_row.append(qk_scale)
+        elif const_expr(F8):
             # (F8) row l16's Q as e4m3 at its amax / 448 (its 64 dims: this lane's 32 and lane l16 + 16 (1 - g2)'s),
             # one 8-word operand a tile in the K operand's dim order (16 g2 .., 32 + 16 g2 ..); c = the row's
             # amax / 448 x scale x log2 e
@@ -2230,7 +2283,10 @@ def run_kattn(c, o_flag=None):
                             sts = []
                             for kt in range_constexpr(KEY_TILES):
                                 st = fx.Vector.filled(8, 0.0, fx.Float32)
-                                if const_expr(F8):
+                                if const_expr(F8_QSPLIT):
+                                    st = wmma_fp8(kb8[kt], qhk[it], st)  # K Q_hi, then K Q_lo
+                                    st = wmma_fp8(kb8[kt], qlk[it], st)
+                                elif const_expr(F8):
                                     st = wmma_fp8(kb8[kt], qa8[it], st)
                                 else:
                                     for step in range_constexpr(2):
@@ -2353,7 +2409,7 @@ def run_kattn(c, o_flag=None):
                                 m_ref[it], fx.Float32(0.0)
                             )
                             if const_expr(F8):
-                                b8 = fx.Float32(8.0) - m_g  # (P biased by 2^8: e4m3's normal range)
+                                b8 = fx.Float32(4.0 if F8_QSPLIT else 8.0) - m_g  # (P biased by 2^8, 2^4 with Q split: e4m3's normal range)
                                 ps = [hw_exp2(fmath.fma(sc[it][j], c_row[it], b8)) for j in range(NV)]
                             elif const_expr(SFMA):
                                 ps = [hw_exp2(fmath.fma(sc[it][j], qk_scale, -m_g)) for j in range(NV)]

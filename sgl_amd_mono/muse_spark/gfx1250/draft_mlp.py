@@ -258,7 +258,7 @@ def knob_key() -> tuple:
     """The import-time knobs above that are set (``FDR_C1``, ``D8MLP``, ``FDR_CP``), as JIT cache key pairs to append
     to ``key_tuple``'s: none at their defaults, so the default keys are unchanged, and a cache shared between arms
     serves each arm its own kernels."""
-    kv = (("fdr_c1", FDR_C1), ("d8mlp", int(D8MLP)), ("fdr_cp", int(FDR_CP)), ("fdr_cts", int(FDR_CTS)), ("drh_bar", DRH_BAR), ("drh_ring3", int(DRH_RING3)), ("drh_pf1", int(DRH_PF1)), ("drh_actf", DRH_ACTF), ("drh_ctsp", int(DRH_CTSP)), ("dfr", DFR))
+    kv = (("fdr_c1", FDR_C1), ("d8mlp", int(D8MLP)), ("fdr_cp", int(FDR_CP)), ("fdr_cts", int(FDR_CTS)), ("drh_bar", DRH_BAR), ("drh_ring3", int(DRH_RING3)), ("drh_pf1", int(DRH_PF1)), ("drh_actf", DRH_ACTF), ("drh_ctsp", int(DRH_CTSP)), ("dfr", DFR), ("dl0t", int(DL0T)))
     return tuple((k, v) for k, v in kv if v)
 
 
@@ -434,6 +434,9 @@ DRH_CTSP = os.environ.get("SGLANG_AMD_MONO_MUSE_DRH_CTSP", "0") == "1"
 # gate / up and coefficient weights in the memory-side cache from D-attn's prefetch hook (``dfr_warm``): SCOPE_SE line
 # prefetches in the served saddr form, one contiguous slice of each matrix a CTA. Loads only: the bits are unchanged.
 DFR = int(os.environ.get("SGLANG_AMD_MONO_MUSE_DFR", "0"))
+# SGLANG_AMD_MONO_MUSE_DL0T=1 (bitwise): the draft block is [bonus, MASK x 7], so the draft kernel's layer-0 front
+# depends only on the bonus id; the kernel fills a per-token table and later steps read it (``draft_attn_half``).
+DL0T = os.environ.get("SGLANG_AMD_MONO_MUSE_DL0T", "0") == "1"
 assert 0 <= DFR < 256, DFR
 # Bit 8 (N, draft-numerics class #1, approved 12-25): in the D8 shapes (rows 8, TP 8, FDR_CP, no FDR_CTS / DRH_CTSP)
 # the coefficient GEMV of D-pre and D-MLP runs on u = bf16(sum w) (the fp32 sum res + x times the norm weight, no

@@ -17,7 +17,7 @@ from sgl_amd_mono.common.ops import peer_bases
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
-from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS, TP
+from sgl_amd_mono.muse_spark.gfx1250.config import FP8R, MAX_TOKENS, TP
 from sgl_amd_mono.muse_spark.gfx1250.device import DEV_GAP, FEW_GAP, OG_GAP, PEER_GAP, PIPE2, role_bid, step_tag
 from sgl_amd_mono.muse_spark.gfx1250.stages import post_attn
 from sgl_amd_mono.muse_spark.gfx1250.stages.post_attn import (
@@ -64,7 +64,8 @@ class K2Build(msgspec.Struct, frozen=True):
     fault_site: int = 0
     fault_after: int = 0
     trace: bool = False
-    fp8_pool: bool = False  # w_pool is a packed FP8 copy (codes, then fp32 row scales)
+    # (FP8R) w_pool is the packed W8A16 copy of the whole pooler (codes, then fp32 row scales); in the key
+    fp8_pool: bool = FP8R
     defer_k1: bool = (
         False  # the boundary also writes the next K1's first operand half (``k2_c1``)
     )
@@ -138,6 +139,8 @@ def k2_context(
         and not (key.pshard or key.bfree or key.pfirst or key.rlocal or key.fp8_pool)
     ), key
     assert not key.og_in or (post_attn.OG_ONCE and not key.og_tag), key
+    assert not key.fp8_pool or not (key.pshard or key.bfree or key.fold or post_attn.K2_PFT), (
+        "fp8_pool: the whole W8A16 pooler on every rank (no pshard / bfree / fold / K2_PFT)", key)
     assert not ((post_attn.O_SELF or post_attn.O_TILE) and key.fold), "O_SELF / O_TILE: not with the fold"
     assert not key.part_k2 or (post_attn.O_TILE and not key.og_in), "part_k2: O_TILE builds"
     # the fold's partials: two layer-parity copies of [source][token][FOLD_W] fp32 words a region, in K3's layout
@@ -228,6 +231,12 @@ def k2_context(
             )  # plain bf16 words, not a mailbox region
         else:
             c[region[3:]] = sreg(scratch, off, region)  # "k2_og" -> c["og"]
+    if key.fp8_pool:
+        # (FP8R) x as tagged pairs in the x buffers' bytes (xta: 16 B a column pair, xtv: 8 B)
+        H = post_attn.HIDDEN
+        assert key.tokens > 16 or (key.tokens * H * 8 <= layout["k2_xbuf"][1] and key.tokens * H * 4 <= layout["k2_xbuf2"][1]), key
+        c["xta"] = sreg(scratch, layout["k2_xbuf"][0], "k2_xbuf")
+        c["xtv"] = sreg(scratch, layout["k2_xbuf2"][0], "k2_xbuf2")
     return c
 
 
@@ -237,10 +246,11 @@ def build_k2(key: K2Build):
     S, W = key.tokens, key.npes
     assert 1 <= S <= MAX_TOKENS and 1 <= W <= guard.FLAG_WORDS
     # gfx1250: the BF16 pooler / router read in place (``pshard``: w_pool is the rank's
-    # contiguous row slice); the gfx950 FP8 pooler copy and the K-sharded boundary (its
-    # K-eighth copies) are not built
-    if key.fp8_pool or key.kshard:
-        raise NotImplementedError(f"gfx1250 K2: {key} (fp8_pool / kshard)")
+    # contiguous row slice), or (FP8R) the packed W8A16 copy of the whole pooler, without the K-sharded boundary
+    if key.kshard:
+        raise NotImplementedError(f"gfx1250 K2: {key} (kshard)")
+    assert key.fp8_pool == FP8R and not (key.fp8_pool and (key.pshard or key.bfree or key.fold)), (
+        "fp8_pool: SGLANG_AMD_MONO_MUSE_FP8R's replicated W8A16 pooler (no pshard / bfree / fold)", key)
     assert not key.bfree or key.pshard, key  # (bfree: the boundary CTAs' pred task, a pshard one)
     assert not key.kshard or (key.pshard and S == 8 and W == 8), (
         "the K-sharded boundary: 8 rows at TP 8"
